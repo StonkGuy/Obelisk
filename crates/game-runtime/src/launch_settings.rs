@@ -121,6 +121,23 @@ pub struct Settings {
     /// Linux-engine game in VR for maximum VR performance.
     #[serde(default)]
     pub vr_headless: bool,
+    /// Refresh rate of the Mac's main display in Hz when launch settings were
+    /// resolved in the GUI process, carried across the `.env_clear()` supervisor
+    /// boundary for display-matched smart frame pacing.
+    #[serde(default)]
+    pub display_rate: Option<u32>,
+    /// Host-process `OBELISK_METAL_HUD` override captured in the GUI process
+    /// before spawning the `.env_clear()` supervisor.
+    #[serde(default)]
+    pub host_metal_hud: Option<String>,
+    /// Host-process `OBELISK_METAL_HUD_LOG` override captured in the GUI process
+    /// before spawning the `.env_clear()` supervisor.
+    #[serde(default)]
+    pub host_metal_hud_log: Option<String>,
+    /// Host-process `OBELISK_SMART_PACING` override captured in the GUI process
+    /// before spawning the `.env_clear()` supervisor.
+    #[serde(default)]
+    pub host_smart_pacing: Option<String>,
 }
 
 /// How a game no profile names runs without choices: in Rosetta's Wine,
@@ -185,6 +202,25 @@ impl Settings {
             started.arguments.extend(dx11_args);
         }
         started
+    }
+
+    /// Captures host-process Metal HUD and smart frame-pacing overrides while
+    /// still in Obelisk's GUI process, before spawning `.env_clear()`
+    /// supervisors.
+    pub(crate) fn capture_host_overrides(&mut self) {
+        self.capture_host_overrides_from(|key| std::env::var(key).ok());
+    }
+
+    pub(crate) fn capture_host_overrides_from(&mut self, read: impl Fn(&str) -> Option<String>) {
+        if self.host_metal_hud.is_none() {
+            self.host_metal_hud = read(crate::metal_hud::OPT_IN);
+        }
+        if self.host_metal_hud_log.is_none() {
+            self.host_metal_hud_log = read(crate::metal_hud::TELEMETRY_OPT_IN);
+        }
+        if self.host_smart_pacing.is_none() {
+            self.host_smart_pacing = read(crate::wine::linux_engine::SMART_PACING_ENV);
+        }
     }
 }
 
@@ -633,6 +669,10 @@ impl Choices {
             locale: None,
             vr_mode,
             vr_headless: false,
+            display_rate: None,
+            host_metal_hud: None,
+            host_metal_hud_log: None,
+            host_smart_pacing: None,
         };
         settings.metalfx_spatial = self.metalfx_spatial
             && (offered.metalfx || settings.takes(GraphicsOption::MetalFxSpatial));
@@ -817,8 +857,10 @@ impl View {
         locale: Option<&str>,
         display_rate: Option<u32>,
     ) -> Self {
+        let display_rate = display_rate.filter(|&hz| hz > 0);
         let mut settings = choices.apply(profile);
         settings.locale = locale.map(str::to_owned);
+        settings.display_rate = display_rate;
         settings.frame_cap = choices
             .frame_cap
             .filter(|_| settings.takes(GraphicsOption::FrameCap))

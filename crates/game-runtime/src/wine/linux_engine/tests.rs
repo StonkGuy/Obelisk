@@ -1420,6 +1420,30 @@ exec /usr/bin/nc -lU "$4"
         "unset:unset"
     );
 
+    // Explicit --metal-hud off overrides inherited OBELISK_METAL_HUD=1.
+    run_launcher_of(
+        &runtime,
+        &root,
+        &["--metal-hud", "off"],
+        &[("OBELISK_METAL_HUD", "1"), ("OBELISK_METAL_HUD_LOG", "1")],
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+
+    // Mixed-case / whitespace OBELISK_METAL_HUD=" True " and '=' in OBELISK_APP_NAME work cleanly.
+    run_launcher_of(
+        &runtime,
+        &root,
+        &[],
+        &[("OBELISK_METAL_HUD", " True "), ("OBELISK_APP_NAME", "Game=Test")],
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "1:1"
+    );
+
     // Invalid --metal-hud value exits with 2.
     let status = Command::new("/bin/bash")
         .arg("-c")
@@ -1486,6 +1510,54 @@ fn smart_frame_pacing_matches_display_refresh_for_metalfx_and_respects_overrides
     let mut vr = fg.clone();
     vr.settings.vr_mode = crate::vr::VrMode::OpenXr;
     assert_eq!(effective_frame_cap(&vr, Some(60), None), None);
+
+    // Zero display_rate must never trigger <= 60 Hz Spatial cap of 0 Hz.
+    assert_eq!(effective_frame_cap(&spatial, Some(0), None), None);
+
+    // Supervisor handoff fields (`display_rate`, `host_smart_pacing`, `host_metal_hud*`)
+    // take effect even inside `.env_clear()` supervisors without GUI atomics or host env.
+    let mut fg_supervised = fg.clone();
+    fg_supervised.settings.display_rate = Some(120);
+    let fg_supervised_target = wine::target::<Plain>(
+        &fg_supervised,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(options(&fg_supervised_target, "--frame-rate"), ["120"]);
+    let fg_vars = options(&fg_supervised_target, "--env");
+    assert!(fg_vars.contains(&"NPT_WSD_PACING=latch"), "{fg_vars:?}");
+    assert!(fg_vars.contains(&"WINE_GL_FRAME_LOCK=120"), "{fg_vars:?}");
+
+    let mut spatial_60 = spatial.clone();
+    spatial_60.settings.display_rate = Some(60);
+    spatial_60.settings.host_metal_hud = Some("1".to_owned());
+    let spatial_target = wine::target::<Plain>(
+        &spatial_60,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(options(&spatial_target, "--frame-rate"), ["60"]);
+    assert_eq!(options(&spatial_target, "--metal-hud"), ["on"]);
+
+    let mut host_pacing = base.clone();
+    host_pacing.settings.host_smart_pacing = Some("72".to_owned());
+    host_pacing.settings.host_metal_hud_log = Some("1".to_owned());
+    let host_target = wine::target::<Plain>(
+        &host_pacing,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(options(&host_target, "--frame-rate"), ["72"]);
+    assert_eq!(options(&host_target, "--metal-hud"), ["log"]);
 
     // End-to-end wine::target emits --frame-rate and NPT_WSD_PACING=latch for FrameGen.
     let fg_target = wine::target::<Plain>(

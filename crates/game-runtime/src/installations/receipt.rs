@@ -91,13 +91,15 @@ impl<S: Storefront> Receipt<S> {
     /// Its launch settings, by its game's profile, the choices kept for it in
     /// Obelisk's `library` and the player's language.
     pub(crate) fn launch_settings(&self, library: &Path) -> crate::launch_settings::View {
-        crate::launch_settings::of(
+        let mut view = crate::launch_settings::of(
             library,
             S::profile_game(&self.product),
             Path::new(&self.directory),
             crate::native::player_locale().as_deref(),
             crate::launch_settings::display_rate(),
-        )
+        );
+        view.settings.capture_host_overrides();
+        view
     }
 
     /// Keeps `choices` as its player's launch settings in Obelisk's

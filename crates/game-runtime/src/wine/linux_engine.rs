@@ -98,24 +98,23 @@ pub(crate) const SMART_PACING_ENV: &str = "OBELISK_SMART_PACING";
 ///    Frame Generation is enabled, or when MetalFX Spatial is active on a
 ///    `<= 60 Hz` panel (preventing ~35% dropped uncapped DXMT frames from
 ///    contending with `wsd` on M2).
-fn effective_frame_cap(
-    config: &Config,
+pub(crate) fn effective_frame_cap_for(
+    vr_enabled: bool,
+    explicit_frame_cap: Option<u32>,
+    metalfx_framegen: bool,
+    metalfx_spatial: bool,
+    var_override: Option<&str>,
     display_rate: Option<u32>,
     env_override: Option<&str>,
 ) -> Option<u32> {
-    if config.settings.vr_mode.is_enabled() {
+    if vr_enabled {
         return None;
     }
-    if let Some(cap) = config.settings.frame_cap {
+    if let Some(cap) = explicit_frame_cap {
         return Some(cap);
     }
-    let override_raw = config
-        .settings
-        .variables
-        .get(SMART_PACING_ENV)
-        .map(String::as_str)
-        .or(env_override);
-    if let Some(raw) = override_raw {
+    let display_rate = display_rate.filter(|&hz| hz > 0);
+    if let Some(raw) = var_override.or(env_override) {
         let trimmed = raw.trim();
         let lower = trimmed.to_ascii_lowercase();
         if matches!(lower.as_str(), "0" | "off" | "false") {
@@ -130,15 +129,53 @@ fn effective_frame_cap(
             return Some(display_rate.unwrap_or(DEFAULT_SMART_PACE_HZ));
         }
     }
-    if config.settings.metalfx_framegen {
+    if metalfx_framegen {
         return Some(display_rate.unwrap_or(DEFAULT_SMART_PACE_HZ));
     }
-    if config.settings.metalfx_spatial
-        && display_rate.is_some_and(|hz| hz <= DEFAULT_SMART_PACE_HZ)
-    {
+    if metalfx_spatial && display_rate.is_some_and(|hz| hz <= DEFAULT_SMART_PACE_HZ) {
         return display_rate;
     }
     None
+}
+
+fn effective_frame_cap(
+    config: &Config,
+    display_rate: Option<u32>,
+    env_override: Option<&str>,
+) -> Option<u32> {
+    effective_frame_cap_for(
+        config.settings.vr_mode.is_enabled(),
+        config.settings.frame_cap,
+        config.settings.metalfx_framegen,
+        config.settings.metalfx_spatial,
+        config
+            .settings
+            .variables
+            .get(SMART_PACING_ENV)
+            .map(String::as_str),
+        display_rate,
+        env_override,
+    )
+}
+
+fn resolved_frame_cap(config: &Config) -> Option<u32> {
+    let process_pacing = if config.settings.host_smart_pacing.is_none() {
+        std::env::var(SMART_PACING_ENV).ok()
+    } else {
+        None
+    };
+    effective_frame_cap(
+        config,
+        config
+            .settings
+            .display_rate
+            .or_else(crate::launch_settings::display_rate),
+        config
+            .settings
+            .host_smart_pacing
+            .as_deref()
+            .or(process_pacing.as_deref()),
+    )
 }
 
 /// Voile's Linux engine (`voile-wine`).
@@ -530,9 +567,11 @@ impl Adapter for LinuxEngine {
         let guest = Guest::of(config, additions.steam_client);
         let executable = guest_path(game.install, &program).ok_or(Error::NotExecutable)?;
         let mut environment = environment;
-        let hud_mode = crate::metal_hud::resolve_mode(
+        let hud_mode = crate::metal_hud::resolve_mode_with_host(
             config.settings.performance_hud,
             Some(&config.settings.variables),
+            config.settings.host_metal_hud.as_deref(),
+            config.settings.host_metal_hud_log.as_deref(),
         );
         if hud_mode == crate::metal_hud::Mode::Off {
             for key in crate::metal_hud::ALL_KEYS {
@@ -593,12 +632,7 @@ impl Adapter for LinuxEngine {
         if !config.settings.game_mode {
             arguments.extend(["--game-mode".to_owned(), "off".to_owned()]);
         }
-        let pacing_override = std::env::var(SMART_PACING_ENV).ok();
-        if let Some(cap) = effective_frame_cap(
-            config,
-            crate::launch_settings::display_rate(),
-            pacing_override.as_deref(),
-        ) {
+        if let Some(cap) = resolved_frame_cap(config) {
             arguments.extend(["--frame-rate".to_owned(), cap.to_string()]);
         }
         match hud_mode {
@@ -813,12 +847,7 @@ fn guest_environment(config: &Config) -> Vec<(String, String)> {
     // wsd holds a game to its frame cap: Neptune's swapchain waits for it
     // even without vsync, and OpenGL asks for the same rate through
     // WINE_GL_FRAME_LOCK, which reads a value under 20 as a divisor.
-    let pacing_override = std::env::var(SMART_PACING_ENV).ok();
-    let frame_cap = effective_frame_cap(
-        config,
-        crate::launch_settings::display_rate(),
-        pacing_override.as_deref(),
-    )
+    let frame_cap = resolved_frame_cap(config)
     .into_iter()
     .flat_map(|cap| {
         let gl_frame_lock = (cap >= 20).then(|| ("WINE_GL_FRAME_LOCK".to_owned(), cap.to_string()));

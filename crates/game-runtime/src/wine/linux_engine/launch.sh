@@ -33,7 +33,7 @@ set -u
 unset DYLD_INSERT_LIBRARIES
 runtime=$1 home=$2 install=$3 cwd=$4
 shift 4
-graphics=dxmt wine_dir= render_percent= metalfx_spatial=off metalfx_framegen=off voice_processing=off headless=off game_mode=on frame_rate= metal_hud=off program= binds= guest_env=()
+graphics=dxmt wine_dir= render_percent= metalfx_spatial=off metalfx_framegen=off voice_processing=off headless=off game_mode=on frame_rate= metal_hud= program= binds= guest_env=()
 while [ $# -gt 0 ] && [ "$1" != "--" ]; do
     [ $# -ge 2 ] || exit 2
     case $1 in
@@ -68,16 +68,19 @@ shift
 # Disable Metal's Performance HUD by default so libMTLHud does not add an extra
 # synchronous Metal command buffer per frame inside wsd; only re-enable it for
 # wsd itself when explicitly opted in via --metal-hud or OBELISK_METAL_HUD*.
-if [ "$metal_hud" = off ]; then
-    case ${OBELISK_METAL_HUD:-0} in
-    1|true|TRUE|on|ON) metal_hud=on ;;
+if [ -z "$metal_hud" ]; then
+    hud_opt=$(printf '%s' "${OBELISK_METAL_HUD:-}" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -d '[:space:]')
+    hud_log_opt=$(printf '%s' "${OBELISK_METAL_HUD_LOG:-}" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -d '[:space:]')
+    case $hud_opt in
+    1|true|on) metal_hud=on ;;
     *)
-        case ${OBELISK_METAL_HUD_LOG:-0} in
-        1|true|TRUE|on|ON) metal_hud=log ;;
+        case $hud_log_opt in
+        1|true|on) metal_hud=log ;;
         esac
         ;;
     esac
 fi
+: "${metal_hud:=off}"
 hud_env=()
 case $metal_hud in
 on)
@@ -217,12 +220,14 @@ wsd_args=(--dir "$sockets")
 [ "$metalfx_spatial" = on ] && wsd_args+=(--metalfx-spatial)
 [ "$metalfx_framegen" = on ] && wsd_args+=(--metalfx-framegen)
 [ "$voice_processing" = on ] && wsd_args+=(--voice-processing)
-if [ "$headless" = on ]; then
-    wsd_args+=(--headless)
-    env ${hud_env[@]+"${hud_env[@]}"} WSD_HEADLESS=1 "$app/Contents/MacOS/wsd" "${wsd_args[@]}" &
-else
-    env ${hud_env[@]+"${hud_env[@]}"} "$app/Contents/MacOS/wsd" "${wsd_args[@]}" &
-fi
+[ "$headless" = on ] && wsd_args+=(--headless)
+(
+    for kv in ${hud_env[@]+"${hud_env[@]}"}; do
+        export "$kv"
+    done
+    [ "$headless" = on ] && export WSD_HEADLESS=1
+    exec "$app/Contents/MacOS/wsd" "${wsd_args[@]}"
+) &
 helpers+=($!)
 if [ "$graphics" = d3dmetal ]; then
     # D3DMetal is an Intel library: the Intel render server runs it under Rosetta. d3dmetal-native loads the
