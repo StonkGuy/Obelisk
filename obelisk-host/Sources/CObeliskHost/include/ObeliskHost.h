@@ -109,6 +109,10 @@ ObeliskSurfaceRef _Nullable obelisk_host_import_iosurface(
     uint32_t metalPixelFormat,
     uint64_t metalTextureUsage
 );
+/*
+ * Borrows `machPort`: the caller retains ownership of the Mach send right
+ * and remains responsible for calling mach_port_deallocate().
+ */
 ObeliskSurfaceRef _Nullable obelisk_host_import_iosurface_mach_port(
     ObeliskHostRef _Nonnull host,
     mach_port_t machPort,
@@ -154,15 +158,28 @@ bool obelisk_host_supports_frame_interpolator(ObeliskHostRef _Nonnull host);
 
 ObeliskScreenCacheRef _Nonnull obelisk_screen_cache_create(void);
 ObeliskScreenMetrics obelisk_screen_cache_metrics(ObeliskScreenCacheRef _Nonnull cache);
+void obelisk_screen_cache_set_display_id(ObeliskScreenCacheRef _Nonnull cache, uint32_t displayID);
 void obelisk_screen_cache_invalidate(ObeliskScreenCacheRef _Nonnull cache);
 void obelisk_screen_cache_destroy(ObeliskScreenCacheRef _Nullable cache);
 
 ObeliskAudioRouterRef _Nonnull obelisk_audio_router_create(void);
-dispatch_queue_t _Nonnull obelisk_audio_router_output_queue(ObeliskAudioRouterRef _Nonnull router);
-dispatch_queue_t _Nonnull obelisk_audio_router_input_queue(ObeliskAudioRouterRef _Nonnull router);
+/* Returns a retained dispatch_queue_t (+1); non-ARC C callers must call dispatch_release(). */
+dispatch_queue_t _Nullable obelisk_audio_router_copy_output_queue(
+    ObeliskAudioRouterRef _Nullable router
+) OS_OBJECT_RETURNS_RETAINED;
+/* Returns a retained dispatch_queue_t (+1); non-ARC C callers must call dispatch_release(). */
+dispatch_queue_t _Nullable obelisk_audio_router_copy_input_queue(
+    ObeliskAudioRouterRef _Nullable router
+) OS_OBJECT_RETURNS_RETAINED;
 void obelisk_audio_router_destroy(ObeliskAudioRouterRef _Nullable router);
 
+/*
+ * Single-producer / single-consumer (SPSC) lock-free PCM ring buffer.
+ * `write` must be called by at most one producer thread at a time; `read`
+ * must be called by at most one consumer thread at a time.
+ */
 ObeliskAudioRingRef _Nullable obelisk_audio_ring_create(size_t capacityFrames, uint32_t channels);
+size_t obelisk_audio_ring_capacity(ObeliskAudioRingRef _Nullable ring);
 size_t obelisk_audio_ring_write(
     ObeliskAudioRingRef _Nonnull ring,
     const int16_t *_Nonnull samples,
@@ -174,6 +191,11 @@ size_t obelisk_audio_ring_read(
     size_t maxFrames
 );
 size_t obelisk_audio_ring_available(ObeliskAudioRingRef _Nonnull ring);
+/*
+ * Resets immediately when producer and consumer are quiesced; if either side
+ * is active, schedules a consumer-side drain on the next read without risking
+ * unsigned index underflow.
+ */
 void obelisk_audio_ring_reset(ObeliskAudioRingRef _Nonnull ring);
 void obelisk_audio_ring_destroy(ObeliskAudioRingRef _Nullable ring);
 
@@ -197,8 +219,10 @@ typedef ObeliskScreenMetrics (^ObeliskScreenMetricsProvider)(void);
 
 @interface ObeliskScreenCache : NSObject
 @property (nonatomic, readonly) ObeliskScreenMetrics currentMetrics;
+@property (nonatomic, readonly) uint32_t targetDisplayID;
 - (instancetype)init;
 - (instancetype)initWithScreenProvider:(nullable ObeliskScreenMetricsProvider)provider NS_DESIGNATED_INITIALIZER;
+- (void)setTargetDisplayID:(uint32_t)displayID;
 - (void)invalidate;
 @end
 

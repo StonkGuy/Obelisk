@@ -8,6 +8,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #define CHECK(cond)                                                                                \
     do {                                                                                           \
@@ -501,6 +502,370 @@ static int test_zero_leak_teardown(void) {
     return 0;
 }
 
+static int test_coalescing_signals_and_delta_time_preservation(void) {
+    @autoreleasepool {
+        ObeliskMetalHost *host = [[ObeliskMetalHost alloc] init];
+        CHECK(host != nil);
+
+        ObeliskPresenterConfig cfg = obelisk_host_default_presenter_config();
+        cfg.refreshRateHz = 60.0;
+        cfg.enableFrameGen = true;
+        cfg.frameGenDropHysteresis = 1;
+        [host configurePresenter:cfg];
+
+        CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.drawableSize = CGSizeMake(128, 128);
+        [host attachMetalLayer:layer];
+        CHECK(layer.framebufferOnly == YES);
+        CHECK(layer.presentsWithTransaction == NO);
+
+        ObeliskImportedSurface *surf =
+            [host createPrivateBackbufferWithWidth:128 height:128 pixelFormat:MTLPixelFormatBGRA8Unorm];
+        CHECK(surf != nil);
+
+        // Hold GPU gate on frame 1 so frames 2 and 3 coalesce into pending slot.
+        uint64_t gateVal = [host nextSignalValue];
+        ObeliskPresentResult r1;
+        CHECK([host presentSurface:surf toLayer:layer deltaTimeSeconds:1.0 / 60.0 waitEventValue:gateVal result:&r1]);
+        CHECK(r1.succeeded && r1.presentedImmediately && r1.signalValue > 0);
+
+        ObeliskPresentResult r2;
+        CHECK([host presentSurface:surf toLayer:layer deltaTimeSeconds:1.0 / 30.0 waitEventValue:0 result:&r2]);
+        CHECK(r2.succeeded && !r2.presentedImmediately && r2.signalValue > 0);
+
+        ObeliskPresentResult r3;
+        CHECK([host presentSurface:surf toLayer:layer deltaTimeSeconds:1.0 / 30.0 waitEventValue:0 result:&r3]);
+        CHECK(r3.succeeded && !r3.presentedImmediately && r3.signalValue > r2.signalValue);
+
+        // Release gate, flush on 60Hz tick; pending 30fps dt (1/30) must be preserved so FG triggers.
+        host.sharedEvent.signaledValue = gateVal;
+        [host waitUntilIdle];
+        CHECK([host notifyDisplayLinkTickWithDeltaTime:1.0 / 60.0]);
+        [host waitUntilIdle];
+
+        ObeliskHostFrameStats stats = host.frameStats;
+        CHECK(stats.immediatePresents == 1);
+        CHECK(stats.displayLinkPresents == 1);
+        CHECK(stats.framesPresented == 2);
+        CHECK(stats.immediatePresents + stats.displayLinkPresents == stats.framesPresented);
+        CHECK(stats.fgHistoryAllocations == 1);
+        CHECK(host.fgHistoryTexture != nil);
+        CHECK(host.sharedEvent.signaledValue >= r3.signalValue);
+        [host shutdown];
+    }
+    printf("[PASS] test_coalescing_signals_and_delta_time_preservation\n");
+    return 0;
+}
+
+static int test_fg_history_reallocation_on_resize_and_format_change(void) {
+    @autoreleasepool {
+        ObeliskMetalHost *host = [[ObeliskMetalHost alloc] init];
+        CHECK(host != nil);
+
+        ObeliskPresenterConfig cfg = obelisk_host_default_presenter_config();
+        cfg.refreshRateHz = 60.0;
+        cfg.enableFrameGen = true;
+        cfg.frameGenDropHysteresis = 1;
+        [host configurePresenter:cfg];
+
+        ObeliskImportedSurface *s1 =
+            [host createPrivateBackbufferWithWidth:160 height:90 pixelFormat:MTLPixelFormatBGRA8Unorm];
+        id<MTLTexture> d1 = makeSharedReadbackTexture(host.device, 160, 90);
+        ObeliskPresentResult r1;
+        CHECK([host presentSurface:s1 toTexture:d1 deltaTimeSeconds:1.0 / 30.0 waitEventValue:0 result:&r1]);
+        CHECK(r1.allocatedFgHistory && r1.performedFgHistoryBlit);
+        CHECK(host.fgHistoryTexture.width == 160 && host.fgHistoryTexture.height == 90);
+
+        // Resize + pixel format change while FG is active must reallocate fgHistory.
+        ObeliskImportedSurface *s2 =
+            [host createPrivateBackbufferWithWidth:320 height:180 pixelFormat:MTLPixelFormatRGBA8Unorm];
+        MTLTextureDescriptor *d2Desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:320
+                                                              height:180
+                                                           mipmapped:NO];
+        d2Desc.storageMode = MTLStorageModeShared;
+        d2Desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        id<MTLTexture> d2 = [host.device newTextureWithDescriptor:d2Desc];
+        ObeliskPresentResult r2;
+        CHECK([host presentSurface:s2 toTexture:d2 deltaTimeSeconds:1.0 / 30.0 waitEventValue:0 result:&r2]);
+        CHECK(r2.allocatedFgHistory && r2.performedFgHistoryBlit);
+        CHECK(host.fgHistoryTexture.width == 320 && host.fgHistoryTexture.height == 180);
+        CHECK(host.fgHistoryTexture.pixelFormat == MTLPixelFormatRGBA8Unorm);
+        CHECK(host.frameStats.fgHistoryAllocations == 2);
+
+        [host waitUntilIdle];
+        [host shutdown];
+    }
+    printf("[PASS] test_fg_history_reallocation_on_resize_and_format_change\n");
+    return 0;
+}
+
+static int test_spatial_scaler_releases_textures_and_preserves_srgb_gamma(void) {
+    @autoreleasepool {
+        ObeliskMetalHost *host = [[ObeliskMetalHost alloc] init];
+        CHECK(host != nil);
+
+        ObeliskPresenterConfig cfg = obelisk_host_default_presenter_config();
+        cfg.enableSpatialScaling = true;
+        cfg.enableFrameGen = true;
+        [host configurePresenter:cfg];
+
+        // M1: framebufferOnly remains YES even with spatial + FG enabled.
+        CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.drawableSize = CGSizeMake(128, 128);
+        [host attachMetalLayer:layer];
+        CHECK(layer.framebufferOnly == YES);
+        CHECK(layer.presentsWithTransaction == NO);
+
+        // H5: MetalFX spatial scaler must not pin input/output textures after encoding.
+        __weak id<MTLTexture> weakSrcTex = nil;
+        @autoreleasepool {
+            ObeliskImportedSurface *src =
+                [host createPrivateBackbufferWithWidth:160 height:90 pixelFormat:MTLPixelFormatBGRA8Unorm];
+            weakSrcTex = src.texture;
+            MTLTextureDescriptor *outDesc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                   width:320
+                                                                  height:180
+                                                               mipmapped:NO];
+            outDesc.storageMode = MTLStorageModePrivate;
+            outDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            id<MTLTexture> dst = [host.device newTextureWithDescriptor:outDesc];
+            ObeliskPresentResult res;
+            CHECK([host presentSurface:src toTexture:dst deltaTimeSeconds:1.0 / 60.0 waitEventValue:0 result:&res]);
+            [host waitUntilIdle];
+            [host trimTransientResources];
+            src = nil;
+            dst = nil;
+        }
+        CHECK(weakSrcTex == nil);
+
+        // M1: BGRA8Unorm_sRGB -> BGRA8Unorm preserves sRGB mid-gray (~128, not linear ~55).
+        MTLTextureDescriptor *srgbDesc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB
+                                                               width:64
+                                                              height:64
+                                                           mipmapped:NO];
+        srgbDesc.storageMode = MTLStorageModeShared;
+        srgbDesc.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> srgbTex = [host.device newTextureWithDescriptor:srgbDesc];
+        uint8_t midGray[4] = {128, 128, 128, 255};
+        uint8_t row[64 * 4];
+        for (int i = 0; i < 64; i++) {
+            memcpy(row + i * 4, midGray, 4);
+        }
+        for (int y = 0; y < 64; y++) {
+            [srgbTex replaceRegion:MTLRegionMake2D(0, (NSUInteger)y, 64, 1)
+                       mipmapLevel:0
+                         withBytes:row
+                       bytesPerRow:64 * 4];
+        }
+        ObeliskImportedSurface *srgbSurf = [host importPrivateTexture:srgbTex];
+        id<MTLTexture> unormDst = makeSharedReadbackTexture(host.device, 64, 64);
+        ObeliskPresentResult srgbRes;
+        CHECK([host presentSurface:srgbSurf toTexture:unormDst deltaTimeSeconds:1.0 / 60.0 waitEventValue:0 result:&srgbRes]);
+        [host waitUntilIdle];
+        uint8_t outPx[4] = {0};
+        readCenterPixelBGRA(host.commandQueue, unormDst, outPx);
+        CHECK(outPx[0] >= 120 && outPx[0] <= 136);
+        CHECK(outPx[1] >= 120 && outPx[1] <= 136);
+        CHECK(outPx[2] >= 120 && outPx[2] <= 136);
+
+        [host shutdown];
+    }
+    printf("[PASS] test_spatial_scaler_releases_textures_and_preserves_srgb_gamma\n");
+    return 0;
+}
+
+static int test_validation_nonfinite_shutdown_and_screen_cache_fixes(void) {
+    @autoreleasepool {
+        // H6 + H8: Background-thread ObeliskScreenCache + dynamic 60->120Hz tracking + no shutdown invalidate.
+        __block double dynamicHz = 60.0;
+        ObeliskScreenCache *cache = [[ObeliskScreenCache alloc] initWithScreenProvider:^ObeliskScreenMetrics {
+            ObeliskScreenMetrics m = {
+                .backingScaleFactor = 2.0,
+                .refreshRateHz = dynamicHz,
+                .pixelWidth = 2560,
+                .pixelHeight = 1600,
+                .displayID = 1,
+            };
+            return m;
+        }];
+        uint64_t beforeBgQueries = cache.currentMetrics.screenQueryCount;
+        dispatch_semaphore_t bgDone = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            ObeliskScreenCache *bgCache = [[ObeliskScreenCache alloc] init];
+            [bgCache invalidate];
+            (void)bgCache.currentMetrics;
+            dispatch_semaphore_signal(bgDone);
+        });
+        CHECK(dispatch_semaphore_wait(bgDone, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+
+        ObeliskMetalHost *host = [[ObeliskMetalHost alloc] initWithDevice:nil screenCache:cache audioRouter:nil];
+        CHECK(host != nil);
+        // Default refreshRateHz is 0.0 so cache updates are never shadowed.
+        CHECK(host.presenterConfig.refreshRateHz == 0.0);
+
+        dynamicHz = 120.0;
+        [cache invalidate];
+        ObeliskImportedSurface *s =
+            [host createPrivateBackbufferWithWidth:64 height:64 pixelFormat:MTLPixelFormatBGRA8Unorm];
+        id<MTLTexture> d = makeSharedReadbackTexture(host.device, 64, 64);
+
+        // At 120Hz display, 1/60s (~16.67ms) is slower than refresh -> alreadyAtRefresh == NO.
+        ObeliskPresentResult r120;
+        CHECK([host presentSurface:s toTexture:d deltaTimeSeconds:1.0 / 60.0 waitEventValue:0 result:&r120]);
+        CHECK(!r120.alreadyAtRefresh);
+
+        // M4: NAN/INFINITY deltaTimeSeconds and refreshRateHz do not trigger false frame drops.
+        ObeliskPresenterConfig badCfg = obelisk_host_default_presenter_config();
+        badCfg.refreshRateHz = INFINITY;
+        badCfg.alreadyAtRefreshRatio = NAN;
+        [host configurePresenter:badCfg];
+        CHECK(host.presenterConfig.refreshRateHz == 0.0);
+        CHECK(host.presenterConfig.alreadyAtRefreshRatio > 0.0);
+        ObeliskPresentResult rNan;
+        CHECK([host presentSurface:s toTexture:d deltaTimeSeconds:NAN waitEventValue:0 result:&rNan]);
+        CHECK(rNan.alreadyAtRefresh);
+
+        // M2: Invalid dimensions / formats / IOSurface BPE mismatch / missing RenderTarget usage rejected.
+        CHECK([host createPrivateBackbufferWithWidth:0 height:64 pixelFormat:MTLPixelFormatBGRA8Unorm] == nil);
+        CHECK([host createPrivateBackbufferWithWidth:20000 height:64 pixelFormat:MTLPixelFormatBGRA8Unorm] == nil);
+        CHECK([host createPrivateBackbufferWithWidth:64 height:64 pixelFormat:MTLPixelFormatInvalid] == nil);
+
+        NSDictionary *props = @{
+            (id)kIOSurfaceWidth: @64,
+            (id)kIOSurfaceHeight: @64,
+            (id)kIOSurfaceBytesPerElement: @4,
+            (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
+        };
+        IOSurfaceRef ioSurf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+        CHECK(ioSurf != NULL);
+        CHECK([host importIOSurface:ioSurf pixelFormat:MTLPixelFormatRGBA16Float usage:MTLTextureUsageShaderRead] == nil);
+        CFRelease(ioSurf);
+
+        MTLTextureDescriptor *noRtDesc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:64
+                                                              height:64
+                                                           mipmapped:NO];
+        noRtDesc.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> noRtDst = [host.device newTextureWithDescriptor:noRtDesc];
+        ObeliskPresentResult rFail;
+        CHECK(![host presentSurface:s toTexture:noRtDst deltaTimeSeconds:1.0 / 60.0 waitEventValue:0 result:&rFail]);
+        CHECK(!rFail.succeeded);
+
+        // M4: Unsignaled waitEventValue unblocks immediately in shutdown (<< 5s timeout).
+        uint64_t stuckVal = [host nextSignalValue] + 1000;
+        ObeliskPresentResult rStuck;
+        CHECK([host presentSurface:s toTexture:d deltaTimeSeconds:1.0 / 60.0 waitEventValue:stuckVal result:&rStuck]);
+        uint64_t queriesBeforeShutdown = cache.currentMetrics.screenQueryCount;
+        CHECK(queriesBeforeShutdown == beforeBgQueries + 1);
+
+        CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+        [host shutdown];
+        CFAbsoluteTime elapsed = CFAbsoluteTimeGetCurrent() - t0;
+        CHECK(elapsed < 1.5);
+        // H6: shutdown must NOT call [_screenCache invalidate].
+        CHECK(cache.currentMetrics.screenQueryCount == queriesBeforeShutdown);
+    }
+    printf("[PASS] test_validation_nonfinite_shutdown_and_screen_cache_fixes\n");
+    return 0;
+}
+
+static int test_c_abi_audio_and_concurrent_ring_reset_and_property_races(void) {
+    // M3: C ABI copy_output_queue / copy_input_queue
+    CHECK(obelisk_audio_router_copy_output_queue(NULL) == nil);
+    CHECK(obelisk_audio_router_copy_input_queue(NULL) == nil);
+    ObeliskAudioRouterRef cRouter = obelisk_audio_router_create();
+    CHECK(cRouter != NULL);
+    dispatch_queue_t qOut = obelisk_audio_router_copy_output_queue(cRouter);
+    dispatch_queue_t qIn = obelisk_audio_router_copy_input_queue(cRouter);
+    CHECK(qOut != nil && qIn != nil && qOut != qIn);
+    qOut = nil;
+    qIn = nil;
+    obelisk_audio_router_destroy(cRouter);
+
+    // C2: Quiesced reset + concurrent SPSC + reset + available stress
+    ObeliskAudioRingRef ring = obelisk_audio_ring_create(64, 2);
+    CHECK(ring != NULL);
+    CHECK(obelisk_audio_ring_capacity(ring) == 64);
+    int16_t seed[32] = {0};
+    CHECK(obelisk_audio_ring_write(ring, seed, 16) == 16);
+    obelisk_audio_ring_reset(ring);
+    CHECK(obelisk_audio_ring_available(ring) == 0);
+
+    __block atomic_bool stop = false;
+    dispatch_group_t grp = dispatch_group_create();
+    dispatch_group_async(grp, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+        int16_t buf[32] = {1};
+        while (!atomic_load(&stop)) {
+            (void)obelisk_audio_ring_write(ring, buf, 16);
+        }
+    });
+    dispatch_group_async(grp, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+        int16_t out[32] = {0};
+        while (!atomic_load(&stop)) {
+            (void)obelisk_audio_ring_read(ring, out, 16);
+        }
+    });
+    dispatch_group_async(grp, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        for (int i = 0; i < 200; i++) {
+            obelisk_audio_ring_reset(ring);
+            size_t avail = obelisk_audio_ring_available(ring);
+            assert(avail <= 64);
+            usleep(100);
+        }
+        atomic_store(&stop, true);
+    });
+    dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+    obelisk_audio_ring_destroy(ring);
+
+    // C3: Concurrent fgHistoryTexture / metalLayer getters racing with configurePresenter/trim
+    @autoreleasepool {
+        ObeliskMetalHost *host = [[ObeliskMetalHost alloc] init];
+        ObeliskPresenterConfig cfg = obelisk_host_default_presenter_config();
+        cfg.refreshRateHz = 60.0;
+        cfg.enableFrameGen = true;
+        cfg.frameGenDropHysteresis = 1;
+        [host configurePresenter:cfg];
+
+        ObeliskImportedSurface *s =
+            [host createPrivateBackbufferWithWidth:64 height:64 pixelFormat:MTLPixelFormatBGRA8Unorm];
+        id<MTLTexture> d = makeSharedReadbackTexture(host.device, 64, 64);
+        __block atomic_bool doneRace = false;
+        dispatch_group_t rg = dispatch_group_create();
+        dispatch_group_async(rg, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+            while (!atomic_load(&doneRace)) {
+                @autoreleasepool {
+                    id<MTLTexture> t = host.fgHistoryTexture;
+                    CAMetalLayer *l = host.metalLayer;
+                    (void)t;
+                    (void)l;
+                }
+            }
+        });
+        for (int i = 0; i < 40; i++) {
+            @autoreleasepool {
+                CAMetalLayer *l = [CAMetalLayer layer];
+                l.drawableSize = CGSizeMake(64, 64);
+                [host attachMetalLayer:l];
+                [host presentSurface:s toTexture:d deltaTimeSeconds:1.0 / 30.0 waitEventValue:0 result:NULL];
+                [host trimTransientResources];
+                [host attachMetalLayer:nil];
+            }
+        }
+        atomic_store(&doneRace, true);
+        dispatch_group_wait(rg, DISPATCH_TIME_FOREVER);
+        [host waitUntilIdle];
+        [host shutdown];
+    }
+
+    printf("[PASS] test_c_abi_audio_and_concurrent_ring_reset_and_property_races\n");
+    return 0;
+}
+
 int main(void) {
     if (test_unified_queue_and_c_abi() != 0) return 1;
     if (test_layer_config_and_immediate_vs_coalesced_present() != 0) return 1;
@@ -510,6 +875,11 @@ int main(void) {
     if (test_screen_cache_invalidation_and_zero_hot_queries() != 0) return 1;
     if (test_split_audio_queues_and_ring_buffer() != 0) return 1;
     if (test_zero_leak_teardown() != 0) return 1;
+    if (test_coalescing_signals_and_delta_time_preservation() != 0) return 1;
+    if (test_fg_history_reallocation_on_resize_and_format_change() != 0) return 1;
+    if (test_spatial_scaler_releases_textures_and_preserves_srgb_gamma() != 0) return 1;
+    if (test_validation_nonfinite_shutdown_and_screen_cache_fixes() != 0) return 1;
+    if (test_c_abi_audio_and_concurrent_ring_reset_and_property_races() != 0) return 1;
     printf("ALL OBELISK HOST OBJC TESTS PASSED\n");
     return 0;
 }

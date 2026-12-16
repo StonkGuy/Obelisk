@@ -20,7 +20,7 @@ public struct PresenterConfiguration: Sendable, Equatable {
     public init(
         outputWidth: UInt32 = 0,
         outputHeight: UInt32 = 0,
-        refreshRateHz: Double = 60.0,
+        refreshRateHz: Double = 0.0,
         enableSpatialScaling: Bool = false,
         enableFrameGen: Bool = false,
         directScanoutPreferred: Bool = true,
@@ -194,6 +194,14 @@ public final class ScreenMetricsCache: @unchecked Sendable {
         ScreenMetrics(raw.currentMetrics)
     }
 
+    public var targetDisplayID: UInt32 {
+        raw.targetDisplayID
+    }
+
+    public func setTargetDisplayID(_ displayID: UInt32) {
+        raw.setTargetDisplayID(displayID)
+    }
+
     public func invalidate() {
         raw.invalidate()
     }
@@ -210,47 +218,55 @@ public final class AudioQueueRouter: @unchecked Sendable {
     public var inputQueue: DispatchQueue { raw.inputQueue }
 }
 
+/// Strict single-producer / single-consumer (SPSC) lock-free PCM ring buffer.
+/// At most one producer thread may call `write` and at most one consumer thread
+/// may call `read` concurrently.
 public final class AudioRingBuffer: @unchecked Sendable {
-    private var raw: ObeliskAudioRingRef?
+    private let raw: ObeliskAudioRingRef
+    public let channels: UInt32
+    public let capacityFrames: Int
 
     public init?(capacityFrames: Int, channels: UInt32) {
         guard capacityFrames > 0,
+              channels > 0,
               let ring = obelisk_audio_ring_create(capacityFrames, channels) else {
             return nil
         }
         self.raw = ring
+        self.channels = channels
+        self.capacityFrames = obelisk_audio_ring_capacity(ring)
     }
 
     deinit {
-        if let raw {
-            obelisk_audio_ring_destroy(raw)
-        }
+        obelisk_audio_ring_destroy(raw)
     }
 
     @discardableResult
     public func write(_ samples: [Int16], frames: Int) -> Int {
-        guard let raw, frames > 0 else { return 0 }
+        let availableInputFrames = samples.count / Int(channels)
+        let bounded = min(frames, availableInputFrames)
+        guard bounded > 0 else { return 0 }
         return samples.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return 0 }
-            return obelisk_audio_ring_write(raw, base, frames)
+            return obelisk_audio_ring_write(raw, base, bounded)
         }
     }
 
     public func read(into outSamples: inout [Int16], maxFrames: Int) -> Int {
-        guard let raw, maxFrames > 0 else { return 0 }
+        let availableOutputFrames = outSamples.count / Int(channels)
+        let bounded = min(maxFrames, availableOutputFrames)
+        guard bounded > 0 else { return 0 }
         return outSamples.withUnsafeMutableBufferPointer { buf in
             guard let base = buf.baseAddress else { return 0 }
-            return obelisk_audio_ring_read(raw, base, maxFrames)
+            return obelisk_audio_ring_read(raw, base, bounded)
         }
     }
 
     public var availableFrames: Int {
-        guard let raw else { return 0 }
-        return obelisk_audio_ring_available(raw)
+        obelisk_audio_ring_available(raw)
     }
 
     public func reset() {
-        guard let raw else { return }
         obelisk_audio_ring_reset(raw)
     }
 }

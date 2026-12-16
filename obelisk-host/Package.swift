@@ -21,9 +21,6 @@ let package = Package(
             name: "CObeliskHost",
             path: "Sources/CObeliskHost",
             publicHeadersPath: "include",
-            cSettings: [
-                .unsafeFlags(["-fobjc-arc", "-Wall", "-Wextra"]),
-            ],
             linkerSettings: [
                 .linkedFramework("Metal"),
                 .linkedFramework("MetalFX"),

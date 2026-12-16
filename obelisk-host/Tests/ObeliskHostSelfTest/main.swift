@@ -184,11 +184,31 @@ private func testScreenCacheAndSplitAudio() {
     audio.inputQueue.sync {}
 
     let ring = AudioRingBuffer(capacityFrames: 8, channels: 1)!
+    expect(ring.channels == 1 && ring.capacityFrames == 8, "ring stores channels and capacity")
     let wrote = ring.write([10, 20, 30, 40], frames: 4)
     expect(wrote == 4 && ring.availableFrames == 4, "ring write count")
     var out = [Int16](repeating: 0, count: 4)
     let read = ring.read(into: &out, maxFrames: 4)
     expect(read == 4 && out == [10, 20, 30, 40], "ring read contents")
+
+    // C1: stereo ring clamps write/read to Swift buffer bounds
+    let stereo = AudioRingBuffer(capacityFrames: 16, channels: 2)!
+    expect(stereo.channels == 2 && stereo.capacityFrames == 16, "stereo ring metadata")
+    let clampedWrote = stereo.write([1, 2, 3, 4], frames: 8) // only 2 stereo frames in array
+    expect(clampedWrote == 2 && stereo.availableFrames == 2, "stereo write clamped to array size")
+    var smallOut = [Int16](repeating: 0, count: 2) // room for 1 stereo frame
+    let clampedRead = stereo.read(into: &smallOut, maxFrames: 8)
+    expect(clampedRead == 1 && smallOut == [1, 2], "stereo read clamped to array size")
+    let emptyWrote = stereo.write([9], frames: 1)
+    expect(emptyWrote == 0, "sub-frame write returns 0")
+
+    // H8 + H6: default PresenterConfiguration tracks ScreenMetricsCache without shutdown invalidate
+    let defaultCfg = PresenterConfiguration()
+    expect(defaultCfg.refreshRateHz == 0.0, "default refreshRateHz follows active screen cache")
+    let hosted = UnifiedMetalHost(screenCache: cache)!
+    let countBefore = cache.currentMetrics.screenQueryCount
+    hosted.shutdown()
+    expect(cache.currentMetrics.screenQueryCount == countBefore, "shutdown does not invalidate screenCache")
     print("[PASS] Swift: screenCacheAndSplitAudio")
 }
 
