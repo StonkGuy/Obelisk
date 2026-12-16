@@ -1,0 +1,4 @@
+module CObeliskHost {
+    header "ObeliskHost.h"
+    export *
+}

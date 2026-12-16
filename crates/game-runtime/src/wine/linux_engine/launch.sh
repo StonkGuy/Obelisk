@@ -20,6 +20,8 @@
 #   --game-mode on|off        whether macOS turns Game Mode on while the game is full screen (default on)
 #   --frame-rate N            the most frames a second wsd shows the game, the screen's refresh rate over a whole
 #                             number of refreshes (default: every frame)
+#   --metal-hud off|on|log    whether wsd enables Metal's Performance HUD (default off; also OBELISK_METAL_HUD=1 or
+#                             OBELISK_METAL_HUD_LOG=1 for explicit opt-in)
 #   --program NAME            the file name of the game's program, for DXMT's per-game options
 #   --bind GUEST=HOST[:ro]    a folder the guest also sees, at GUEST, whose parent exists in the root
 #   --env NAME=VALUE          a variable of the guest
@@ -31,7 +33,7 @@ set -u
 unset DYLD_INSERT_LIBRARIES
 runtime=$1 home=$2 install=$3 cwd=$4
 shift 4
-graphics=dxmt wine_dir= render_percent= metalfx_spatial=off metalfx_framegen=off voice_processing=off headless=off game_mode=on frame_rate= program= binds= guest_env=()
+graphics=dxmt wine_dir= render_percent= metalfx_spatial=off metalfx_framegen=off voice_processing=off headless=off game_mode=on frame_rate= metal_hud=off program= binds= guest_env=()
 while [ $# -gt 0 ] && [ "$1" != "--" ]; do
     [ $# -ge 2 ] || exit 2
     case $1 in
@@ -44,6 +46,12 @@ while [ $# -gt 0 ] && [ "$1" != "--" ]; do
     --headless) headless=$2 ;;
     --game-mode) game_mode=$2 ;;
     --frame-rate) frame_rate=$2 ;;
+    --metal-hud)
+        case $2 in
+        on|off|log) metal_hud=$2 ;;
+        *) exit 2 ;;
+        esac
+        ;;
     --program) program=$2 ;;
     --bind) binds="$binds;$2" ;;
     --env) guest_env+=(--env "$2") ;;
@@ -56,6 +64,30 @@ while [ $# -gt 0 ] && [ "$1" != "--" ]; do
     shift 2
 done
 shift
+
+# Disable Metal's Performance HUD by default so libMTLHud does not add an extra
+# synchronous Metal command buffer per frame inside wsd; only re-enable it for
+# wsd itself when explicitly opted in via --metal-hud or OBELISK_METAL_HUD*.
+if [ "$metal_hud" = off ]; then
+    case ${OBELISK_METAL_HUD:-0} in
+    1|true|TRUE|on|ON) metal_hud=on ;;
+    *)
+        case ${OBELISK_METAL_HUD_LOG:-0} in
+        1|true|TRUE|on|ON) metal_hud=log ;;
+        esac
+        ;;
+    esac
+fi
+hud_env=()
+case $metal_hud in
+on)
+    hud_env=(MTL_HUD_ENABLED=1 MTL_HUD_LOG_ENABLED=1 MTL_HUD_OPACITY=1 MTL_HUD_DISABLE_MENU_BAR=1)
+    ;;
+log)
+    hud_env=(MTL_HUD_ENABLED=1 MTL_HUD_LOG_ENABLED=1 MTL_HUD_OPACITY=0 MTL_HUD_DISABLE_MENU_BAR=1)
+    ;;
+esac
+unset MTL_HUD_ENABLED MTL_HUD_LOG_ENABLED MTL_HUD_OPACITY MTL_HUD_DISABLE_MENU_BAR
 
 # The guest root has no time zone file: every program ran in UTC, and glibc looked for /etc/localtime again at each
 # localtime() (about 80 times a second in ELDEN RING, 1.9 us each instead of 0.04). The rule that ends the Mac's zone
@@ -187,9 +219,9 @@ wsd_args=(--dir "$sockets")
 [ "$voice_processing" = on ] && wsd_args+=(--voice-processing)
 if [ "$headless" = on ]; then
     wsd_args+=(--headless)
-    WSD_HEADLESS=1 "$app/Contents/MacOS/wsd" "${wsd_args[@]}" &
+    env ${hud_env[@]+"${hud_env[@]}"} WSD_HEADLESS=1 "$app/Contents/MacOS/wsd" "${wsd_args[@]}" &
 else
-    "$app/Contents/MacOS/wsd" "${wsd_args[@]}" &
+    env ${hud_env[@]+"${hud_env[@]}"} "$app/Contents/MacOS/wsd" "${wsd_args[@]}" &
 fi
 helpers+=($!)
 if [ "$graphics" = d3dmetal ]; then

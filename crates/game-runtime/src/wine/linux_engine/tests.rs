@@ -1295,3 +1295,215 @@ fn ready_runs_storefront_prerequisites_in_the_linux_engine_and_records_successes
     assert!(!second.contains("VC_redist.x64.exe"), "{second}");
     assert!(second.contains("fail.exe"), "{second}");
 }
+
+#[test]
+fn metal_hud_is_disabled_by_default_and_scoped_to_wsd_when_opted_in() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_directory, root) = installation();
+    let install = root.join("install");
+    fs::create_dir_all(&install).unwrap();
+    fs::write(install.join("Game.exe"), pe()).unwrap();
+
+    // Default: no --metal-hud flag and inherited MTL_HUD_ENABLED is stripped.
+    let config = linux_config(&root);
+    let target = wine::target::<Plain>(
+        &config,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::from([(crate::metal_hud::ENABLED.to_owned(), "1".to_owned())]),
+        None,
+    )
+    .unwrap();
+    assert!(options(&target, "--metal-hud").is_empty());
+    assert!(!target.environment.contains_key(crate::metal_hud::ENABLED));
+
+    // Launch Settings toggle emits --metal-hud on; log-only variable emits --metal-hud log.
+    let mut visible_cfg = linux_config(&root);
+    visible_cfg.settings.performance_hud = true;
+    let visible_target = wine::target::<Plain>(
+        &visible_cfg,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(options(&visible_target, "--metal-hud"), ["on"]);
+
+    let mut log_cfg = linux_config(&root);
+    log_cfg.settings.variables.insert(
+        crate::metal_hud::TELEMETRY_OPT_IN.to_owned(),
+        "1".to_owned(),
+    );
+    let log_target = wine::target::<Plain>(
+        &log_cfg,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(options(&log_target, "--metal-hud"), ["log"]);
+
+    // Verify launch.sh strips inherited MTL_HUD_ENABLED and isolates opt-in to wsd only.
+    let runtime = recording_runtime(&root);
+    let wsd = runtime.join("engine/wsd");
+    fs::write(
+        &wsd,
+        r#"#!/bin/sh
+printf '%s:%s\n' "${MTL_HUD_ENABLED-unset}" "${MTL_HUD_OPACITY-unset}" > "$OBELISK_TEST_ROOT/wsd-hud.txt"
+printf '%s\n' "$@" > "$OBELISK_TEST_ROOT/wsd.txt"
+exec /usr/bin/nc -lU "$2/wsd.sock"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wsd, fs::Permissions::from_mode(0o755)).unwrap();
+    let vtest = runtime.join("graphics/bin/virgl_test_server");
+    fs::write(
+        &vtest,
+        r#"#!/bin/sh
+printf '%s:%s\n' "${MTL_HUD_ENABLED-unset}" "${MTL_HUD_OPACITY-unset}" > "$OBELISK_TEST_ROOT/vtest-hud.txt"
+exec /usr/bin/nc -lU "$4"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&vtest, fs::Permissions::from_mode(0o755)).unwrap();
+
+    run_launcher_of(&runtime, &root, &[], &[("MTL_HUD_ENABLED", "1")]);
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("vtest-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+
+    run_launcher_of(&runtime, &root, &["--metal-hud", "on"], &[]);
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "1:1"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("vtest-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+
+    run_launcher_of(&runtime, &root, &[], &[("OBELISK_METAL_HUD", "1")]);
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "1:1"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("vtest-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+
+    run_launcher_of(&runtime, &root, &["--metal-hud", "log"], &[]);
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "1:0"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("vtest-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+
+    run_launcher_of(&runtime, &root, &[], &[("OBELISK_METAL_HUD_LOG", "1")]);
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "1:0"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("vtest-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+
+    // Invalid --metal-hud value exits with 2.
+    let status = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(LAUNCHER)
+        .arg("obelisk-linux-engine")
+        .arg(&runtime)
+        .arg(root.join("home"))
+        .arg(root.join("install"))
+        .arg("/opt/game")
+        .args(["--metal-hud", "invalid", "--", "/opt/game/Game.exe"])
+        .env_clear()
+        .env("TMPDIR", &root)
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+}
+
+#[test]
+fn smart_frame_pacing_matches_display_refresh_for_metalfx_and_respects_overrides() {
+    let (_directory, root) = installation();
+    let install = root.join("install");
+    fs::create_dir_all(&install).unwrap();
+    fs::write(install.join("Game.exe"), pe()).unwrap();
+
+    // Base config without MetalFX or explicit cap stays uncapped.
+    let base = linux_config(&root);
+    assert_eq!(effective_frame_cap(&base, Some(60), None), None);
+    assert_eq!(effective_frame_cap(&base, Some(120), None), None);
+
+    // MetalFX FrameGen auto-matches display refresh (falling back to 60 Hz when unknown).
+    let mut fg = linux_config(&root);
+    fg.settings.metalfx_framegen = true;
+    assert_eq!(effective_frame_cap(&fg, Some(60), None), Some(60));
+    assert_eq!(effective_frame_cap(&fg, Some(120), None), Some(120));
+    assert_eq!(effective_frame_cap(&fg, None, None), Some(60));
+
+    // MetalFX Spatial on a <= 60 Hz panel paces to panel refresh; > 60 Hz stays uncapped.
+    let mut spatial = linux_config(&root);
+    spatial.settings.metalfx_spatial = true;
+    assert_eq!(effective_frame_cap(&spatial, Some(60), None), Some(60));
+    assert_eq!(effective_frame_cap(&spatial, Some(120), None), None);
+
+    // Explicit OBELISK_SMART_PACING=0/off disables auto-pacing; =1 or Hz forces it.
+    assert_eq!(effective_frame_cap(&fg, Some(60), Some("0")), None);
+    assert_eq!(effective_frame_cap(&fg, Some(60), Some("off")), None);
+    assert_eq!(effective_frame_cap(&base, Some(60), Some("1")), Some(60));
+    assert_eq!(effective_frame_cap(&base, Some(120), Some("72")), Some(72));
+
+    // Per-game variable override beats host environment override.
+    let mut var_off = fg.clone();
+    var_off
+        .settings
+        .variables
+        .insert(SMART_PACING_ENV.to_owned(), "0".to_owned());
+    assert_eq!(effective_frame_cap(&var_off, Some(60), Some("1")), None);
+
+    // Explicit Launch Settings frame_cap always wins over smart pacing.
+    let mut explicit = fg.clone();
+    explicit.settings.frame_cap = Some(48);
+    assert_eq!(effective_frame_cap(&explicit, Some(60), Some("0")), Some(48));
+
+    // VR mode never applies desktop smart pacing.
+    let mut vr = fg.clone();
+    vr.settings.vr_mode = crate::vr::VrMode::OpenXr;
+    assert_eq!(effective_frame_cap(&vr, Some(60), None), None);
+
+    // End-to-end wine::target emits --frame-rate and NPT_WSD_PACING=latch for FrameGen.
+    let fg_target = wine::target::<Plain>(
+        &fg,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    let expected_rate = crate::launch_settings::display_rate()
+        .unwrap_or(60)
+        .to_string();
+    assert_eq!(options(&fg_target, "--frame-rate"), [expected_rate.as_str()]);
+    let vars = options(&fg_target, "--env");
+    assert!(vars.contains(&"NPT_WSD_PACING=latch"), "{vars:?}");
+    assert!(
+        vars.contains(&format!("WINE_GL_FRAME_LOCK={expected_rate}").as_str()),
+        "{vars:?}"
+    );
+}

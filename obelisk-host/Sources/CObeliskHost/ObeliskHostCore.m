@@ -1,0 +1,1011 @@
+#import "ObeliskHost.h"
+#import <os/lock.h>
+#include <math.h>
+#include <stdatomic.h>
+
+static NSString *const kObeliskPassthroughShaderSource =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "struct VSOut { float4 pos [[position]]; float2 uv; };\n"
+     "vertex VSOut obelisk_blit_vs(uint vid [[vertex_id]]) {\n"
+     "    float2 pos = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? -3.0 : 1.0);\n"
+     "    float2 uv  = float2((vid == 1) ? 2.0 :  0.0, (vid == 2) ?  2.0 : 0.0);\n"
+     "    VSOut o; o.pos = float4(pos, 0.0, 1.0); o.uv = uv; return o;\n"
+     "}\n"
+     "fragment half4 obelisk_blit_fs(VSOut in [[stage_in]], texture2d<half> tex [[texture(0)]]) {\n"
+     "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
+     "    return tex.sample(s, in.uv);\n"
+     "}\n";
+
+@interface _ObeliskInFlightState : NSObject {
+@public
+    atomic_uint_fast32_t inFlight;
+    dispatch_group_t group;
+}
+@end
+
+@implementation _ObeliskInFlightState
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        atomic_init(&inFlight, 0);
+        group = dispatch_group_create();
+    }
+    return self;
+}
+@end
+
+@interface ObeliskImportedSurface ()
+- (instancetype)initWithKind:(ObeliskSurfaceKind)kind
+                     texture:(id<MTLTexture>)texture
+                   ioSurface:(nullable IOSurfaceRef)ioSurface
+             zeroCopyPrivate:(BOOL)zeroCopyPrivate;
+@end
+
+@implementation ObeliskImportedSurface
+
+- (instancetype)initWithKind:(ObeliskSurfaceKind)kind
+                     texture:(id<MTLTexture>)texture
+                   ioSurface:(nullable IOSurfaceRef)ioSurface
+             zeroCopyPrivate:(BOOL)zeroCopyPrivate {
+    self = [super init];
+    if (self == nil) {
+        return nil;
+    }
+    _kind = kind;
+    _texture = texture;
+    _ioSurface = ioSurface != NULL ? (IOSurfaceRef)CFRetain(ioSurface) : NULL;
+    _width = (uint32_t)texture.width;
+    _height = (uint32_t)texture.height;
+    _zeroCopyPrivate = zeroCopyPrivate;
+    return self;
+}
+
+- (void)dealloc {
+    if (_ioSurface != NULL) {
+        CFRelease(_ioSurface);
+        _ioSurface = NULL;
+    }
+}
+
+@end
+
+@implementation ObeliskMetalHost {
+    os_unfair_lock _lock;
+    _ObeliskInFlightState *_inFlightState;
+    atomic_uint_fast64_t _nextSignal;
+    ObeliskPresenterConfig _config;
+    ObeliskHostFrameStats _stats;
+
+    id<MTLFXSpatialScaler> _spatialScaler;
+    MTLPixelFormat _spatialInputFormat;
+    MTLPixelFormat _spatialOutputFormat;
+    NSUInteger _spatialInputWidth;
+    NSUInteger _spatialInputHeight;
+    NSUInteger _spatialOutputWidth;
+    NSUInteger _spatialOutputHeight;
+
+    id<MTLTexture> _spatialInputTexture;
+    id<MTLTexture> _spatialOutputTexture;
+    id<MTLTexture> _fgHistoryTexture;
+    id<NSObject> _frameInterpolator;
+    id<MTLRenderPipelineState> _blitPipeline;
+    MTLPixelFormat _blitPipelineFormat;
+
+    ObeliskImportedSurface *_pendingSurface;
+    __weak CAMetalLayer *_pendingLayer;
+    double _pendingDeltaTimeSeconds;
+    uint64_t _pendingWaitEventValue;
+
+    uint32_t _belowRefreshStreak;
+    uint32_t _atRefreshStreak;
+    BOOL _shutDown;
+}
+
+@synthesize fgHistoryTexture = _fgHistoryTexture;
+@synthesize metalLayer = _metalLayer;
+
+ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
+    ObeliskPresenterConfig cfg = {
+        .outputWidth = 0,
+        .outputHeight = 0,
+        .refreshRateHz = 60.0,
+        .enableSpatialScaling = false,
+        .enableFrameGen = false,
+        .directScanoutPreferred = true,
+        .frameGenDropHysteresis = 3,
+        .frameGenRecoveryHysteresis = 12,
+        .alreadyAtRefreshRatio = 1.05,
+    };
+    return cfg;
+}
+
+- (instancetype)init {
+    return [self initWithDevice:nil screenCache:nil audioRouter:nil];
+}
+
+- (nullable instancetype)initWithDevice:(nullable id<MTLDevice>)device
+                            screenCache:(nullable ObeliskScreenCache *)screenCache
+                            audioRouter:(nullable ObeliskAudioRouter *)audioRouter {
+    self = [super init];
+    if (self == nil) {
+        return nil;
+    }
+
+    id<MTLDevice> dev = device ?: MTLCreateSystemDefaultDevice();
+    if (dev == nil) {
+        return nil;
+    }
+
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    if (queue == nil) {
+        return nil;
+    }
+    queue.label = @"com.zagrios.obelisk.host.unified-queue";
+
+    id<MTLSharedEvent> event = [dev newSharedEvent];
+    if (event == nil) {
+        return nil;
+    }
+    event.label = @"com.zagrios.obelisk.host.shared-event";
+
+    _lock = OS_UNFAIR_LOCK_INIT;
+    _device = dev;
+    _commandQueue = queue;
+    _sharedEvent = event;
+    _screenCache = screenCache ?: [[ObeliskScreenCache alloc] init];
+    _audioRouter = audioRouter ?: [[ObeliskAudioRouter alloc] init];
+    _inFlightState = [[_ObeliskInFlightState alloc] init];
+    atomic_init(&_nextSignal, 0);
+
+    _config = obelisk_host_default_presenter_config();
+    double cachedRate = _screenCache.currentMetrics.refreshRateHz;
+    if (cachedRate > 0.0) {
+        _config.refreshRateHz = cachedRate;
+    }
+    memset(&_stats, 0, sizeof(_stats));
+    return self;
+}
+
+- (void)dealloc {
+    [self shutdown];
+}
+
+- (uint64_t)nextSignalValue {
+    return atomic_fetch_add_explicit(&_nextSignal, 1, memory_order_relaxed) + 1;
+}
+
+- (ObeliskPresenterConfig)presenterConfig {
+    os_unfair_lock_lock(&_lock);
+    ObeliskPresenterConfig copy = _config;
+    os_unfair_lock_unlock(&_lock);
+    return copy;
+}
+
+- (void)configurePresenter:(ObeliskPresenterConfig)config {
+    if (config.frameGenDropHysteresis == 0) {
+        config.frameGenDropHysteresis = 3;
+    }
+    if (config.frameGenRecoveryHysteresis == 0) {
+        config.frameGenRecoveryHysteresis = 12;
+    }
+    if (config.alreadyAtRefreshRatio <= 0.0) {
+        config.alreadyAtRefreshRatio = 1.05;
+    }
+
+    os_unfair_lock_lock(&_lock);
+    _config = config;
+    if (!config.enableFrameGen) {
+        _belowRefreshStreak = 0;
+        _atRefreshStreak = 0;
+        _fgHistoryTexture = nil;
+        _frameInterpolator = nil;
+    }
+    if (!config.enableSpatialScaling) {
+        _spatialScaler = nil;
+        _spatialInputTexture = nil;
+        _spatialOutputTexture = nil;
+    }
+    CAMetalLayer *layer = _metalLayer;
+    if (layer != nil) {
+        layer.framebufferOnly = [self shouldUseFramebufferOnlyLocked];
+    }
+    os_unfair_lock_unlock(&_lock);
+}
+
+- (BOOL)shouldUseFramebufferOnlyLocked {
+    return !_config.enableSpatialScaling && !_config.enableFrameGen && _config.directScanoutPreferred;
+}
+
+- (void)attachMetalLayer:(nullable CAMetalLayer *)layer {
+    os_unfair_lock_lock(&_lock);
+    _metalLayer = layer;
+    if (layer != nil) {
+        layer.device = _device;
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        layer.maximumDrawableCount = 2;
+        layer.opaque = YES;
+        layer.displaySyncEnabled = YES;
+        layer.allowsNextDrawableTimeout = YES;
+        layer.framebufferOnly = [self shouldUseFramebufferOnlyLocked];
+    }
+    os_unfair_lock_unlock(&_lock);
+}
+
+- (BOOL)supportsSpatialScaler {
+    return [MTLFXSpatialScalerDescriptor supportsDevice:_device];
+}
+
+- (BOOL)supportsFrameInterpolator {
+    if (@available(macOS 26.0, *)) {
+        return [MTLFXFrameInterpolatorDescriptor supportsDevice:_device];
+    }
+    return NO;
+}
+
+- (nullable ObeliskImportedSurface *)createPrivateBackbufferWithWidth:(uint32_t)width
+                                                               height:(uint32_t)height
+                                                          pixelFormat:(MTLPixelFormat)pixelFormat {
+    if (width == 0 || height == 0 || pixelFormat == MTLPixelFormatInvalid) {
+        return nil;
+    }
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixelFormat
+                                                                                    width:width
+                                                                                   height:height
+                                                                                mipmapped:NO];
+    desc.storageMode = MTLStorageModePrivate;
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> tex = [_device newTextureWithDescriptor:desc];
+    if (tex == nil) {
+        return nil;
+    }
+    tex.label = @"ObeliskHost.PrivateBackbuffer";
+    return [self importPrivateTexture:tex];
+}
+
+- (nullable ObeliskImportedSurface *)importPrivateTexture:(id<MTLTexture>)texture {
+    if (texture == nil || texture.device != _device) {
+        return nil;
+    }
+    BOOL isPrivate = (texture.storageMode == MTLStorageModePrivate);
+    if (isPrivate) {
+        os_unfair_lock_lock(&_lock);
+        _stats.zeroCopyPrivateImports += 1;
+        os_unfair_lock_unlock(&_lock);
+    }
+    return [[ObeliskImportedSurface alloc] initWithKind:OBELISK_SURFACE_PRIVATE_TEXTURE
+                                                texture:texture
+                                              ioSurface:NULL
+                                        zeroCopyPrivate:isPrivate];
+}
+
+- (nullable ObeliskImportedSurface *)importIOSurface:(IOSurfaceRef)surface
+                                         pixelFormat:(MTLPixelFormat)pixelFormat
+                                               usage:(MTLTextureUsage)usage {
+    if (surface == NULL || pixelFormat == MTLPixelFormatInvalid) {
+        return nil;
+    }
+    size_t width = IOSurfaceGetWidth(surface);
+    size_t height = IOSurfaceGetHeight(surface);
+    if (width == 0 || height == 0) {
+        return nil;
+    }
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixelFormat
+                                                                                    width:width
+                                                                                   height:height
+                                                                                mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = usage != 0 ? usage : (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+    id<MTLTexture> tex = [_device newTextureWithDescriptor:desc iosurface:surface plane:0];
+    if (tex == nil) {
+        return nil;
+    }
+    tex.label = @"ObeliskHost.ImportedIOSurface";
+    os_unfair_lock_lock(&_lock);
+    _stats.iosurfaceImports += 1;
+    os_unfair_lock_unlock(&_lock);
+    return [[ObeliskImportedSurface alloc] initWithKind:OBELISK_SURFACE_IOSURFACE
+                                                texture:tex
+                                              ioSurface:surface
+                                        zeroCopyPrivate:NO];
+}
+
+- (nullable ObeliskImportedSurface *)importIOSurfaceMachPort:(mach_port_t)port
+                                                 pixelFormat:(MTLPixelFormat)pixelFormat
+                                                       usage:(MTLTextureUsage)usage {
+    if (port == MACH_PORT_NULL) {
+        return nil;
+    }
+    IOSurfaceRef surface = IOSurfaceLookupFromMachPort(port);
+    if (surface == NULL) {
+        return nil;
+    }
+    ObeliskImportedSurface *imported = [self importIOSurface:surface pixelFormat:pixelFormat usage:usage];
+    CFRelease(surface);
+    return imported;
+}
+
+- (nullable id<MTLFXSpatialScaler>)spatialScalerLockedForInput:(id<MTLTexture>)src
+                                                        output:(id<MTLTexture>)dst {
+    if (![MTLFXSpatialScalerDescriptor supportsDevice:_device]) {
+        return nil;
+    }
+    if (_spatialScaler != nil &&
+        _spatialInputWidth == src.width &&
+        _spatialInputHeight == src.height &&
+        _spatialOutputWidth == dst.width &&
+        _spatialOutputHeight == dst.height &&
+        _spatialInputFormat == src.pixelFormat &&
+        _spatialOutputFormat == dst.pixelFormat) {
+        return _spatialScaler;
+    }
+
+    MTLFXSpatialScalerDescriptor *desc = [[MTLFXSpatialScalerDescriptor alloc] init];
+    desc.inputWidth = src.width;
+    desc.inputHeight = src.height;
+    desc.outputWidth = dst.width;
+    desc.outputHeight = dst.height;
+    desc.colorTextureFormat = src.pixelFormat;
+    desc.outputTextureFormat = dst.pixelFormat;
+    desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+
+    id<MTLFXSpatialScaler> scaler = [desc newSpatialScalerWithDevice:_device];
+    if (scaler == nil) {
+        return nil;
+    }
+    _spatialScaler = scaler;
+    _spatialInputWidth = src.width;
+    _spatialInputHeight = src.height;
+    _spatialOutputWidth = dst.width;
+    _spatialOutputHeight = dst.height;
+    _spatialInputFormat = src.pixelFormat;
+    _spatialOutputFormat = dst.pixelFormat;
+    _spatialInputTexture = nil;
+    _spatialOutputTexture = nil;
+    return _spatialScaler;
+}
+
+- (void)ensureFrameInterpolatorLockedForSource:(id<MTLTexture>)src destination:(id<MTLTexture>)dst {
+    if (_frameInterpolator != nil) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        if (![MTLFXFrameInterpolatorDescriptor supportsDevice:_device]) {
+            return;
+        }
+        MTLFXFrameInterpolatorDescriptor *desc = [[MTLFXFrameInterpolatorDescriptor alloc] init];
+        desc.colorTextureFormat = src.pixelFormat;
+        desc.outputTextureFormat = dst.pixelFormat;
+        desc.depthTextureFormat = MTLPixelFormatDepth32Float;
+        desc.motionTextureFormat = MTLPixelFormatRG16Float;
+        desc.uiTextureFormat = MTLPixelFormatInvalid;
+        desc.inputWidth = src.width;
+        desc.inputHeight = src.height;
+        desc.outputWidth = dst.width;
+        desc.outputHeight = dst.height;
+        id<MTLFXFrameInterpolator> interp = [desc newFrameInterpolatorWithDevice:_device];
+        _frameInterpolator = interp;
+    }
+}
+
+- (nullable id<MTLTexture>)ensurePrivateTextureLocked:(__strong id<MTLTexture> _Nonnull *)slot
+                                                width:(NSUInteger)width
+                                               height:(NSUInteger)height
+                                          pixelFormat:(MTLPixelFormat)pixelFormat
+                                                usage:(MTLTextureUsage)usage
+                                                label:(NSString *)label {
+    id<MTLTexture> existing = *slot;
+    if (existing != nil &&
+        existing.width == width &&
+        existing.height == height &&
+        existing.pixelFormat == pixelFormat &&
+        (existing.usage & usage) == usage) {
+        return existing;
+    }
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixelFormat
+                                                                                    width:width
+                                                                                   height:height
+                                                                                mipmapped:NO];
+    desc.storageMode = MTLStorageModePrivate;
+    desc.usage = usage;
+    id<MTLTexture> tex = [_device newTextureWithDescriptor:desc];
+    tex.label = label;
+    *slot = tex;
+    return tex;
+}
+
+- (nullable id<MTLRenderPipelineState>)ensureBlitPipelineLockedForFormat:(MTLPixelFormat)pixelFormat {
+    if (_blitPipeline != nil && _blitPipelineFormat == pixelFormat) {
+        return _blitPipeline;
+    }
+    NSError *err = nil;
+    id<MTLLibrary> lib = [_device newLibraryWithSource:kObeliskPassthroughShaderSource options:nil error:&err];
+    if (lib == nil) {
+        return nil;
+    }
+    id<MTLFunction> vs = [lib newFunctionWithName:@"obelisk_blit_vs"];
+    id<MTLFunction> fs = [lib newFunctionWithName:@"obelisk_blit_fs"];
+    if (vs == nil || fs == nil) {
+        return nil;
+    }
+    MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+    desc.vertexFunction = vs;
+    desc.fragmentFunction = fs;
+    desc.colorAttachments[0].pixelFormat = pixelFormat;
+    id<MTLRenderPipelineState> pso = [_device newRenderPipelineStateWithDescriptor:desc error:&err];
+    if (pso == nil) {
+        return nil;
+    }
+    _blitPipeline = pso;
+    _blitPipelineFormat = pixelFormat;
+    return _blitPipeline;
+}
+
+- (void)encodeCopyFrom:(id<MTLTexture>)src
+                    to:(id<MTLTexture>)dst
+         commandBuffer:(id<MTLCommandBuffer>)cb {
+    if (src.width == dst.width && src.height == dst.height && src.pixelFormat == dst.pixelFormat) {
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        blit.label = @"ObeliskHost.DirectBlit";
+        [blit copyFromTexture:src
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(src.width, src.height, 1)
+                    toTexture:dst
+             destinationSlice:0
+             destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        return;
+    }
+
+    id<MTLRenderPipelineState> pso = [self ensureBlitPipelineLockedForFormat:dst.pixelFormat];
+    if (pso == nil) {
+        return;
+    }
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = dst;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    enc.label = @"ObeliskHost.PassthroughQuad";
+    [enc setRenderPipelineState:pso];
+    [enc setFragmentTexture:src atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+}
+
+- (BOOL)presentInternalSurface:(ObeliskImportedSurface *)surface
+                       toLayer:(nullable CAMetalLayer *)layer
+                     toTexture:(nullable id<MTLTexture>)explicitDst
+              deltaTimeSeconds:(double)deltaTimeSeconds
+                waitEventValue:(uint64_t)waitEventValue
+            isDisplayLinkFlush:(BOOL)isFlush
+                        result:(nullable ObeliskPresentResult *)outResult {
+    ObeliskPresentResult res;
+    memset(&res, 0, sizeof(res));
+
+    if (surface == nil || (layer == nil && explicitDst == nil)) {
+        if (outResult != NULL) {
+            *outResult = res;
+        }
+        return NO;
+    }
+
+    os_unfair_lock_lock(&_lock);
+    if (_shutDown) {
+        os_unfair_lock_unlock(&_lock);
+        if (outResult != NULL) {
+            *outResult = res;
+        }
+        return NO;
+    }
+
+    if (layer != nil && !isFlush) {
+        uint32_t busy = atomic_load_explicit(&_inFlightState->inFlight, memory_order_acquire);
+        if (busy > 0 || _pendingSurface != nil) {
+            _pendingSurface = surface;
+            _pendingLayer = layer;
+            _pendingDeltaTimeSeconds = deltaTimeSeconds;
+            _pendingWaitEventValue = waitEventValue;
+            _stats.displayLinkPresents += 1;
+            res.succeeded = YES;
+            res.presentedImmediately = NO;
+            os_unfair_lock_unlock(&_lock);
+            if (outResult != NULL) {
+                *outResult = res;
+            }
+            return YES;
+        }
+    }
+
+    id<CAMetalDrawable> drawable = nil;
+    id<MTLTexture> dst = explicitDst;
+    if (layer != nil) {
+        if (layer.device != _device) {
+            layer.device = _device;
+            layer.maximumDrawableCount = 2;
+        }
+        drawable = [layer nextDrawable];
+        if (drawable == nil) {
+            os_unfair_lock_unlock(&_lock);
+            if (outResult != NULL) {
+                *outResult = res;
+            }
+            return NO;
+        }
+        dst = drawable.texture;
+    }
+
+    id<MTLTexture> src = surface.texture;
+    id<MTLCommandBuffer> cb = [_commandQueue commandBuffer];
+    if (cb == nil) {
+        os_unfair_lock_unlock(&_lock);
+        if (outResult != NULL) {
+            *outResult = res;
+        }
+        return NO;
+    }
+    cb.label = @"ObeliskHost.Present";
+
+    if (waitEventValue > 0) {
+        [cb encodeWaitForEvent:_sharedEvent value:waitEventValue];
+    }
+
+    // Evaluate alreadyAtRefresh BEFORE allocating or blitting fgHistory so 60 fps
+    // steady playback pays zero extra GPU blit and zero transient VRAM.
+    double refreshHz = _config.refreshRateHz > 0.0 ? _config.refreshRateHz : _screenCache.currentMetrics.refreshRateHz;
+    if (refreshHz <= 0.0) {
+        refreshHz = 60.0;
+    }
+    double ratio = _config.alreadyAtRefreshRatio > 0.0 ? _config.alreadyAtRefreshRatio : 1.05;
+    double targetInterval = 1.0 / refreshHz;
+    BOOL alreadyAtRefresh = (deltaTimeSeconds <= 0.0) || (deltaTimeSeconds <= (targetInterval * ratio));
+    res.alreadyAtRefresh = alreadyAtRefresh;
+
+    if (_config.enableFrameGen) {
+        if (alreadyAtRefresh) {
+            _belowRefreshStreak = 0;
+            _atRefreshStreak += 1;
+            _stats.fgHistoryBlitsSkippedAtRefresh += 1;
+            if (_fgHistoryTexture != nil && _atRefreshStreak >= _config.frameGenRecoveryHysteresis) {
+                _fgHistoryTexture = nil;
+                _frameInterpolator = nil;
+            }
+        } else {
+            _atRefreshStreak = 0;
+            _belowRefreshStreak += 1;
+            if (_fgHistoryTexture == nil && _belowRefreshStreak >= _config.frameGenDropHysteresis) {
+                _fgHistoryTexture = [self ensurePrivateTextureLocked:&_fgHistoryTexture
+                                                               width:src.width
+                                                              height:src.height
+                                                         pixelFormat:src.pixelFormat
+                                                               usage:MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget
+                                                               label:@"ObeliskHost.FgHistory"];
+                if (_fgHistoryTexture != nil) {
+                    _stats.fgHistoryAllocations += 1;
+                    res.allocatedFgHistory = YES;
+                }
+                [self ensureFrameInterpolatorLockedForSource:src destination:dst];
+            }
+            if (_fgHistoryTexture != nil &&
+                _fgHistoryTexture.width == src.width &&
+                _fgHistoryTexture.height == src.height &&
+                _fgHistoryTexture.pixelFormat == src.pixelFormat) {
+                id<MTLBlitCommandEncoder> fgBlit = [cb blitCommandEncoder];
+                fgBlit.label = @"ObeliskHost.FgHistoryBlit";
+                [fgBlit copyFromTexture:src
+                            sourceSlice:0
+                            sourceLevel:0
+                           sourceOrigin:MTLOriginMake(0, 0, 0)
+                             sourceSize:MTLSizeMake(src.width, src.height, 1)
+                              toTexture:_fgHistoryTexture
+                       destinationSlice:0
+                       destinationLevel:0
+                      destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [fgBlit endEncoding];
+                _stats.fgHistoryBlits += 1;
+                res.performedFgHistoryBlit = YES;
+            }
+        }
+    }
+
+    BOOL shouldSpatialScale = _config.enableSpatialScaling &&
+                              (src.width != dst.width || src.height != dst.height);
+    id<MTLFXSpatialScaler> scaler = shouldSpatialScale
+        ? [self spatialScalerLockedForInput:src output:dst]
+        : nil;
+
+    if (scaler != nil) {
+        MTLTextureUsage reqIn = scaler.colorTextureUsage;
+        MTLTextureUsage reqOut = scaler.outputTextureUsage;
+
+        id<MTLTexture> scalerInput = src;
+        if (src.storageMode == MTLStorageModePrivate && (src.usage & reqIn) == reqIn) {
+            res.usedDirectMetalFXInput = YES;
+            _stats.directMetalFXInputs += 1;
+        } else {
+            scalerInput = [self ensurePrivateTextureLocked:&_spatialInputTexture
+                                                     width:src.width
+                                                    height:src.height
+                                               pixelFormat:src.pixelFormat
+                                                     usage:reqIn | MTLTextureUsageShaderRead
+                                                     label:@"ObeliskHost.SpatialInput"];
+            if (scalerInput != nil) {
+                [self encodeCopyFrom:src to:scalerInput commandBuffer:cb];
+            }
+        }
+
+        BOOL directOut = (dst.storageMode == MTLStorageModePrivate) && ((dst.usage & reqOut) == reqOut);
+        id<MTLTexture> scalerOutput = directOut
+            ? dst
+            : [self ensurePrivateTextureLocked:&_spatialOutputTexture
+                                         width:dst.width
+                                        height:dst.height
+                                   pixelFormat:dst.pixelFormat
+                                         usage:reqOut | MTLTextureUsageShaderRead
+                                         label:@"ObeliskHost.SpatialOutput"];
+
+        if (scalerInput != nil && scalerOutput != nil) {
+            scaler.inputContentWidth = src.width;
+            scaler.inputContentHeight = src.height;
+            scaler.colorTexture = scalerInput;
+            scaler.outputTexture = scalerOutput;
+            [scaler encodeToCommandBuffer:cb];
+            if (!directOut) {
+                [self encodeCopyFrom:scalerOutput to:dst commandBuffer:cb];
+            }
+            res.usedSpatialScaler = YES;
+            _stats.spatialScaledPresents += 1;
+        } else {
+            [self encodeCopyFrom:src to:dst commandBuffer:cb];
+            res.usedDirectScanout = YES;
+            _stats.directScanoutPresents += 1;
+        }
+    } else {
+        [self encodeCopyFrom:src to:dst commandBuffer:cb];
+        res.usedDirectScanout = YES;
+        _stats.directScanoutPresents += 1;
+    }
+
+    uint64_t signalValue = [self nextSignalValue];
+    [cb encodeSignalEvent:_sharedEvent value:signalValue];
+    res.signalValue = signalValue;
+
+    if (drawable != nil) {
+        [cb presentDrawable:drawable];
+    }
+
+    _ObeliskInFlightState *flight = _inFlightState;
+    atomic_fetch_add_explicit(&flight->inFlight, 1, memory_order_acq_rel);
+    dispatch_group_enter(flight->group);
+    [cb addCompletedHandler:^(__unused id<MTLCommandBuffer> completed) {
+        atomic_fetch_sub_explicit(&flight->inFlight, 1, memory_order_acq_rel);
+        dispatch_group_leave(flight->group);
+    }];
+
+    _stats.framesPresented += 1;
+    if (!isFlush) {
+        _stats.immediatePresents += 1;
+    }
+    res.succeeded = YES;
+    res.presentedImmediately = !isFlush;
+    os_unfair_lock_unlock(&_lock);
+
+    [cb commit];
+
+    if (outResult != NULL) {
+        *outResult = res;
+    }
+    return YES;
+}
+
+- (BOOL)presentSurface:(ObeliskImportedSurface *)surface
+               toLayer:(CAMetalLayer *)layer
+      deltaTimeSeconds:(double)deltaTimeSeconds
+        waitEventValue:(uint64_t)waitEventValue
+                result:(nullable ObeliskPresentResult *)outResult {
+    return [self presentInternalSurface:surface
+                                toLayer:layer
+                              toTexture:nil
+                       deltaTimeSeconds:deltaTimeSeconds
+                         waitEventValue:waitEventValue
+                     isDisplayLinkFlush:NO
+                                 result:outResult];
+}
+
+- (BOOL)presentSurface:(ObeliskImportedSurface *)surface
+             toTexture:(id<MTLTexture>)destinationTexture
+      deltaTimeSeconds:(double)deltaTimeSeconds
+        waitEventValue:(uint64_t)waitEventValue
+                result:(nullable ObeliskPresentResult *)outResult {
+    return [self presentInternalSurface:surface
+                                toLayer:nil
+                              toTexture:destinationTexture
+                       deltaTimeSeconds:deltaTimeSeconds
+                         waitEventValue:waitEventValue
+                     isDisplayLinkFlush:NO
+                                 result:outResult];
+}
+
+- (BOOL)notifyDisplayLinkTickWithDeltaTime:(double)deltaTimeSeconds {
+    os_unfair_lock_lock(&_lock);
+    ObeliskImportedSurface *surface = _pendingSurface;
+    CAMetalLayer *layer = _pendingLayer;
+    double dt = deltaTimeSeconds > 0.0 ? deltaTimeSeconds : _pendingDeltaTimeSeconds;
+    uint64_t waitVal = _pendingWaitEventValue;
+    _pendingSurface = nil;
+    _pendingLayer = nil;
+    _pendingDeltaTimeSeconds = 0.0;
+    _pendingWaitEventValue = 0;
+    os_unfair_lock_unlock(&_lock);
+
+    if (surface == nil || layer == nil) {
+        return NO;
+    }
+    return [self presentInternalSurface:surface
+                                toLayer:layer
+                              toTexture:nil
+                       deltaTimeSeconds:dt
+                         waitEventValue:waitVal
+                     isDisplayLinkFlush:YES
+                                 result:NULL];
+}
+
+- (void)trimTransientResources {
+    os_unfair_lock_lock(&_lock);
+    _fgHistoryTexture = nil;
+    _frameInterpolator = nil;
+    _spatialInputTexture = nil;
+    _spatialOutputTexture = nil;
+    _belowRefreshStreak = 0;
+    _atRefreshStreak = 0;
+    os_unfair_lock_unlock(&_lock);
+}
+
+- (ObeliskHostFrameStats)frameStats {
+    os_unfair_lock_lock(&_lock);
+    ObeliskHostFrameStats copy = _stats;
+    copy.inFlightFrames = (uint32_t)atomic_load_explicit(&_inFlightState->inFlight, memory_order_acquire);
+    copy.hasFgHistoryAllocated = (_fgHistoryTexture != nil);
+    os_unfair_lock_unlock(&_lock);
+    return copy;
+}
+
+- (void)waitUntilIdle {
+    _ObeliskInFlightState *flight = _inFlightState;
+    if (flight != nil) {
+        dispatch_group_wait(flight->group, DISPATCH_TIME_FOREVER);
+    }
+}
+
+- (void)shutdown {
+    os_unfair_lock_lock(&_lock);
+    if (_shutDown) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
+    _shutDown = YES;
+    _pendingSurface = nil;
+    _pendingLayer = nil;
+    _metalLayer = nil;
+    _spatialScaler = nil;
+    _spatialInputTexture = nil;
+    _spatialOutputTexture = nil;
+    _fgHistoryTexture = nil;
+    _frameInterpolator = nil;
+    _blitPipeline = nil;
+    os_unfair_lock_unlock(&_lock);
+
+    [self waitUntilIdle];
+    [_screenCache invalidate];
+}
+
+@end
+
+ObeliskHostRef obelisk_host_create(void) {
+    ObeliskMetalHost *host = [[ObeliskMetalHost alloc] init];
+    if (host == nil) {
+        return NULL;
+    }
+    return (__bridge_retained ObeliskHostRef)host;
+}
+
+void obelisk_host_destroy(ObeliskHostRef host) {
+    if (host == NULL) {
+        return;
+    }
+    ObeliskMetalHost *obj = (__bridge_transfer ObeliskMetalHost *)host;
+    [obj shutdown];
+}
+
+void *obelisk_host_device_raw(ObeliskHostRef host) {
+    ObeliskMetalHost *obj = (__bridge ObeliskMetalHost *)host;
+    return (__bridge void *)obj.device;
+}
+
+void *obelisk_host_command_queue_raw(ObeliskHostRef host) {
+    ObeliskMetalHost *obj = (__bridge ObeliskMetalHost *)host;
+    return (__bridge void *)obj.commandQueue;
+}
+
+void *obelisk_host_shared_event_raw(ObeliskHostRef host) {
+    ObeliskMetalHost *obj = (__bridge ObeliskMetalHost *)host;
+    return (__bridge void *)obj.sharedEvent;
+}
+
+uint64_t obelisk_host_next_signal_value(ObeliskHostRef host) {
+    ObeliskMetalHost *obj = (__bridge ObeliskMetalHost *)host;
+    return [obj nextSignalValue];
+}
+
+void obelisk_host_wait_idle(ObeliskHostRef host) {
+    ObeliskMetalHost *obj = (__bridge ObeliskMetalHost *)host;
+    [obj waitUntilIdle];
+}
+
+ObeliskSurfaceRef obelisk_host_create_private_backbuffer(
+    ObeliskHostRef host,
+    uint32_t width,
+    uint32_t height,
+    uint32_t metalPixelFormat
+) {
+    ObeliskMetalHost *obj = (__bridge ObeliskMetalHost *)host;
+    ObeliskImportedSurface *surface = [obj createPrivateBackbufferWithWidth:width
+                                                                    height:height
+                                                               pixelFormat:(MTLPixelFormat)metalPixelFormat];
+    if (surface == nil) {
+        return NULL;
+    }
+    return (__bridge_retained ObeliskSurfaceRef)surface;
+}
+
+ObeliskSurfaceRef obelisk_host_import_private_texture(
+    ObeliskHostRef host,
+    void *metalTexturePtr
+) {
+    ObeliskMetalHost *obj = (__bridge ObeliskMetalHost *)host;
+    id<MTLTexture> tex = (__bridge id<MTLTexture>)metalTexturePtr;
+    ObeliskImportedSurface *surface = [obj importPrivateTexture:tex];
+    if (surface == nil) {
+        return NULL;
+    }
+    return (__bridge_retained ObeliskSurfaceRef)surface;
+}
+
+ObeliskSurfaceRef obelisk_host_import_iosurface(
+    ObeliskHostRef host,
+    IOSurfaceRef ioSurface,
+    uint32_t metalPixelFormat,
+    uint64_t metalTextureUsage
+) {
+    ObeliskMetalHost *obj = (__bridge ObeliskMetalHost *)host;
+    ObeliskImportedSurface *surface = [obj importIOSurface:ioSurface
+                                               pixelFormat:(MTLPixelFormat)metalPixelFormat
+                                                     usage:(MTLTextureUsage)metalTextureUsage];
+    if (surface == nil) {
+        return NULL;
+    }
+    return (__bridge_retained ObeliskSurfaceRef)surface;
+}
+
+ObeliskSurfaceRef obelisk_host_import_iosurface_mach_port(
+    ObeliskHostRef host,
+    mach_port_t machPort,
+    uint32_t metalPixelFormat,
+    uint64_t metalTextureUsage
+) {
+    ObeliskMetalHost *obj = (__bridge ObeliskMetalHost *)host;
+    ObeliskImportedSurface *surface = [obj importIOSurfaceMachPort:machPort
+                                                       pixelFormat:(MTLPixelFormat)metalPixelFormat
+                                                             usage:(MTLTextureUsage)metalTextureUsage];
+    if (surface == nil) {
+        return NULL;
+    }
+    return (__bridge_retained ObeliskSurfaceRef)surface;
+}
+
+void *obelisk_surface_texture_raw(ObeliskSurfaceRef surface) {
+    ObeliskImportedSurface *obj = (__bridge ObeliskImportedSurface *)surface;
+    return (__bridge void *)obj.texture;
+}
+
+bool obelisk_surface_is_zero_copy_private(ObeliskSurfaceRef surface) {
+    ObeliskImportedSurface *obj = (__bridge ObeliskImportedSurface *)surface;
+    return obj.isZeroCopyPrivate ? true : false;
+}
+
+uint32_t obelisk_surface_width(ObeliskSurfaceRef surface) {
+    ObeliskImportedSurface *obj = (__bridge ObeliskImportedSurface *)surface;
+    return obj.width;
+}
+
+uint32_t obelisk_surface_height(ObeliskSurfaceRef surface) {
+    ObeliskImportedSurface *obj = (__bridge ObeliskImportedSurface *)surface;
+    return obj.height;
+}
+
+void obelisk_surface_release(ObeliskSurfaceRef surface) {
+    if (surface == NULL) {
+        return;
+    }
+    ObeliskImportedSurface *obj = (__bridge_transfer ObeliskImportedSurface *)surface;
+    (void)obj;
+}
+
+void obelisk_host_configure_presenter(ObeliskHostRef host, ObeliskPresenterConfig config) {
+    ObeliskMetalHost *obj = (__bridge ObeliskMetalHost *)host;
+    [obj configurePresenter:config];
+}
+
+void obelisk_host_attach_metal_layer(ObeliskHostRef host, void *caMetalLayerPtr) {
+    ObeliskMetalHost *obj = (__bridge ObeliskMetalHost *)host;
+    CAMetalLayer *layer = (__bridge CAMetalLayer *)caMetalLayerPtr;
+    [obj attachMetalLayer:layer];
+}
+
+ObeliskPresentResult obelisk_host_present_to_layer(
+    ObeliskHostRef host,
+    ObeliskSurfaceRef surface,
+    void *caMetalLayerPtr,
+    double deltaTimeSeconds,
+    uint64_t waitEventValue
+) {
+    ObeliskMetalHost *obj = (__bridge ObeliskMetalHost *)host;
+    ObeliskImportedSurface *surf = (__bridge ObeliskImportedSurface *)surface;
+    CAMetalLayer *layer = (__bridge CAMetalLayer *)caMetalLayerPtr;
+    ObeliskPresentResult result;
+    memset(&result, 0, sizeof(result));
+    [obj presentSurface:surf
+                toLayer:layer
+       deltaTimeSeconds:deltaTimeSeconds
+         waitEventValue:waitEventValue
+                 result:&result];
+    return result;
+}
+
+ObeliskPresentResult obelisk_host_present_to_texture(
+    ObeliskHostRef host,
+    ObeliskSurfaceRef surface,
+    void *destinationTexturePtr,
+    double deltaTimeSeconds,
+    uint64_t waitEventValue
+) {
+    ObeliskMetalHost *obj = (__bridge ObeliskMetalHost *)host;
+    ObeliskImportedSurface *surf = (__bridge ObeliskImportedSurface *)surface;
+    id<MTLTexture> dst = (__bridge id<MTLTexture>)destinationTexturePtr;
+    ObeliskPresentResult result;
+    memset(&result, 0, sizeof(result));
+    [obj presentSurface:surf
+              toTexture:dst
+       deltaTimeSeconds:deltaTimeSeconds
+         waitEventValue:waitEventValue
+                 result:&result];
+    return result;
+}
+
+bool obelisk_host_notify_display_link_tick(ObeliskHostRef host, double deltaTimeSeconds) {
+    ObeliskMetalHost *obj = (__bridge ObeliskMetalHost *)host;
+    return [obj notifyDisplayLinkTickWithDeltaTime:deltaTimeSeconds] ? true : false;
+}
+
+void obelisk_host_trim_transient_resources(ObeliskHostRef host) {
+    ObeliskMetalHost *obj = (__bridge ObeliskMetalHost *)host;
+    [obj trimTransientResources];
+}
+
+ObeliskHostFrameStats obelisk_host_get_frame_stats(ObeliskHostRef host) {
+    ObeliskMetalHost *obj = (__bridge ObeliskMetalHost *)host;
+    return obj.frameStats;
+}
+
+bool obelisk_host_supports_spatial_scaler(ObeliskHostRef host) {
+    ObeliskMetalHost *obj = (__bridge ObeliskMetalHost *)host;
+    return obj.supportsSpatialScaler ? true : false;
+}
+
+bool obelisk_host_supports_frame_interpolator(ObeliskHostRef host) {
+    ObeliskMetalHost *obj = (__bridge ObeliskMetalHost *)host;
+    return obj.supportsFrameInterpolator ? true : false;
+}

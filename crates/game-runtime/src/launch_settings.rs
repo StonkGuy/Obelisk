@@ -736,6 +736,7 @@ fn first_time_choices(game: profile::Game<'_>) -> Choices {
             metalfx_spatial: true,
             metalfx_framegen: true,
             low_latency: true,
+            frame_cap: Some(DISPLAY_FRAME_CAP),
             ..Choices::default()
         }
     } else {
