@@ -668,14 +668,14 @@ ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
     return YES;
 }
 
-- (BOOL)presentInternalSurface:(ObeliskImportedSurface *)surface
-                       toLayer:(nullable CAMetalLayer *)layer
-                     toTexture:(nullable id<MTLTexture>)explicitDst
-              deltaTimeSeconds:(double)deltaTimeSeconds
-                waitEventValue:(uint64_t)waitEventValue
-            pendingSignalValue:(uint64_t)pendingSignalValue
-            isDisplayLinkFlush:(BOOL)isFlush
-                        result:(nullable ObeliskPresentResult *)outResult {
+- (BOOL)presentLockedSurface:(ObeliskImportedSurface *)surface
+                     toLayer:(nullable CAMetalLayer *)layer
+                   toTexture:(nullable id<MTLTexture>)explicitDst
+            deltaTimeSeconds:(double)deltaTimeSeconds
+              waitEventValue:(uint64_t)waitEventValue
+          pendingSignalValue:(uint64_t)pendingSignalValue
+          isDisplayLinkFlush:(BOOL)isFlush
+                      result:(nullable ObeliskPresentResult *)outResult {
     ObeliskPresentResult res;
     memset(&res, 0, sizeof(res));
 
@@ -693,12 +693,9 @@ ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
         return NO;
     }
 
-    pthread_mutex_lock(&_presentMutex);
-
     os_unfair_lock_lock(&_lock);
     if (_shutDown) {
         os_unfair_lock_unlock(&_lock);
-        pthread_mutex_unlock(&_presentMutex);
         if (outResult != NULL) {
             *outResult = res;
         }
@@ -727,7 +724,6 @@ ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
                     [sigCb commit];
                 }
             }
-            pthread_mutex_unlock(&_presentMutex);
 
             res.succeeded = YES;
             res.presentedImmediately = NO;
@@ -776,7 +772,6 @@ ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
         [self configureMetalLayer:layer forceAttachDefaults:NO];
         drawable = [layer nextDrawable];
         if (drawable == nil) {
-            pthread_mutex_unlock(&_presentMutex);
             if (outResult != NULL) {
                 *outResult = res;
             }
@@ -788,7 +783,6 @@ ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
     id<MTLTexture> src = surface.texture;
     id<MTLCommandBuffer> cb = [_commandQueue commandBuffer];
     if (cb == nil) {
-        pthread_mutex_unlock(&_presentMutex);
         if (outResult != NULL) {
             *outResult = res;
         }
@@ -974,7 +968,6 @@ ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
     }
 
     if (!encodedCopyOk) {
-        pthread_mutex_unlock(&_presentMutex);
         if (outResult != NULL) {
             memset(outResult, 0, sizeof(*outResult));
         }
@@ -994,7 +987,6 @@ ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
     os_unfair_lock_lock(&_lock);
     if (_shutDown) {
         os_unfair_lock_unlock(&_lock);
-        pthread_mutex_unlock(&_presentMutex);
         if (outResult != NULL) {
             memset(outResult, 0, sizeof(*outResult));
         }
@@ -1056,7 +1048,6 @@ ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
     os_unfair_lock_unlock(&_lock);
 
     [cb commit];
-    pthread_mutex_unlock(&_presentMutex);
 
     if (outResult != NULL) {
         *outResult = res;
@@ -1069,14 +1060,17 @@ ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
       deltaTimeSeconds:(double)deltaTimeSeconds
         waitEventValue:(uint64_t)waitEventValue
                 result:(nullable ObeliskPresentResult *)outResult {
-    return [self presentInternalSurface:surface
-                                toLayer:layer
-                              toTexture:nil
-                       deltaTimeSeconds:deltaTimeSeconds
-                         waitEventValue:waitEventValue
-                     pendingSignalValue:0
-                     isDisplayLinkFlush:NO
-                                 result:outResult];
+    pthread_mutex_lock(&_presentMutex);
+    BOOL ok = [self presentLockedSurface:surface
+                                 toLayer:layer
+                               toTexture:nil
+                        deltaTimeSeconds:deltaTimeSeconds
+                          waitEventValue:waitEventValue
+                      pendingSignalValue:0
+                      isDisplayLinkFlush:NO
+                                  result:outResult];
+    pthread_mutex_unlock(&_presentMutex);
+    return ok;
 }
 
 - (BOOL)presentSurface:(ObeliskImportedSurface *)surface
@@ -1084,14 +1078,17 @@ ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
       deltaTimeSeconds:(double)deltaTimeSeconds
         waitEventValue:(uint64_t)waitEventValue
                 result:(nullable ObeliskPresentResult *)outResult {
-    return [self presentInternalSurface:surface
-                                toLayer:nil
-                              toTexture:destinationTexture
-                       deltaTimeSeconds:deltaTimeSeconds
-                         waitEventValue:waitEventValue
-                     pendingSignalValue:0
-                     isDisplayLinkFlush:NO
-                                 result:outResult];
+    pthread_mutex_lock(&_presentMutex);
+    BOOL ok = [self presentLockedSurface:surface
+                                 toLayer:nil
+                               toTexture:destinationTexture
+                        deltaTimeSeconds:deltaTimeSeconds
+                          waitEventValue:waitEventValue
+                      pendingSignalValue:0
+                      isDisplayLinkFlush:NO
+                                  result:outResult];
+    pthread_mutex_unlock(&_presentMutex);
+    return ok;
 }
 
 - (BOOL)notifyDisplayLinkTickWithDeltaTime:(double)deltaTimeSeconds {
@@ -1104,9 +1101,9 @@ ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
     uint64_t waitVal = _pendingWaitEventValue;
     uint64_t pendingSig = _pendingSignalValue;
     os_unfair_lock_unlock(&_lock);
-    pthread_mutex_unlock(&_presentMutex);
 
     if (shutDown || surface == nil || layer == nil) {
+        pthread_mutex_unlock(&_presentMutex);
         return NO;
     }
 
@@ -1114,14 +1111,16 @@ ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
         ? pendingDt
         : ((isfinite(deltaTimeSeconds) && deltaTimeSeconds > 0.0) ? deltaTimeSeconds : 0.0);
 
-    return [self presentInternalSurface:surface
-                                toLayer:layer
-                              toTexture:nil
-                       deltaTimeSeconds:dt
-                         waitEventValue:waitVal
-                     pendingSignalValue:pendingSig
-                     isDisplayLinkFlush:YES
-                                 result:NULL];
+    BOOL ok = [self presentLockedSurface:surface
+                                 toLayer:layer
+                               toTexture:nil
+                        deltaTimeSeconds:dt
+                          waitEventValue:waitVal
+                      pendingSignalValue:pendingSig
+                      isDisplayLinkFlush:YES
+                                  result:NULL];
+    pthread_mutex_unlock(&_presentMutex);
+    return ok;
 }
 
 - (void)trimTransientResources {
@@ -1188,13 +1187,14 @@ ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
     if (unblockWait > 0 && _sharedEvent.signaledValue < unblockWait) {
         _sharedEvent.signaledValue = unblockWait;
     }
-    if (pendingSig > 0 && _sharedEvent.signaledValue < pendingSig) {
-        _sharedEvent.signaledValue = pendingSig;
-    }
 
     _ObeliskInFlightState *flight = _inFlightState;
     if (flight != nil) {
         dispatch_group_wait(flight->group, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    }
+
+    if (pendingSig > 0 && _sharedEvent.signaledValue < pendingSig) {
+        _sharedEvent.signaledValue = pendingSig;
     }
 }
 
