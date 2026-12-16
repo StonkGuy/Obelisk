@@ -1854,9 +1854,11 @@ enum NeptuneShare {
             }
         }
 
-        let reqBytes = e.stride * e.height
+        let (reqBytes, mulOverflow) = e.stride.multipliedReportingOverflow(by: e.height)
+        let (totalBytes, addOverflow) = e.delta.addingReportingOverflow(reqBytes)
         guard (e.delta == 0 || e.machToken == 0),
-              e.stride >= e.width * 4, e.mappedSize >= e.delta + reqBytes,
+              e.stride >= e.width * 4, !mulOverflow, !addOverflow,
+              e.mappedSize >= totalBytes,
               let base = e.base,
               let buf = device.makeBuffer(bytesNoCopy: base, length: e.mappedSize, options: .storageModeShared, deallocator: { ptr, len in
                   munmap(ptr, len)
@@ -11411,8 +11413,21 @@ let micQueue = DispatchQueue(label: "mic.estado")
 var micSent: Bool? = nil
 native.onConnect = { [prev = native.onConnect] in AdaptiveRelease.shared.reset(); prev?(); micQueue.async { micSent = nil } }
 atexit { alvr.stop(); VRRecorder.shared.stopSync(); MicOut.shared.restoreDefaultInput() }
-signal(SIGTERM) { _ in MicOut.markShmInactiveOnSignal(); _exit(0) }
-signal(SIGINT) { _ in MicOut.markShmInactiveOnSignal(); _exit(0) }
+signal(SIGTERM, SIG_IGN)
+signal(SIGINT, SIG_IGN)
+let termSignalSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: DispatchQueue.global(qos: .userInitiated))
+let intSignalSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: DispatchQueue.global(qos: .userInitiated))
+let handleShutdownSignal: @Sendable () -> Void = {
+    MicOut.markShmInactiveOnSignal()
+    alvr.stop()
+    VRRecorder.shared.stopSync()
+    MicOut.shared.restoreDefaultInput()
+    _exit(0)
+}
+termSignalSource.setEventHandler(handler: handleShutdownSignal)
+intSignalSource.setEventHandler(handler: handleShutdownSignal)
+termSignalSource.resume()
+intSignalSource.resume()
 let micTimer = DispatchSource.makeTimerSource(queue: micQueue)
 micTimer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
 micTimer.setEventHandler {
