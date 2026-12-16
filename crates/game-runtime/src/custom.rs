@@ -341,6 +341,22 @@ pub fn launch_custom(
             arguments.extend(["--metal-hud".to_owned(), "on".to_owned()]);
         }
 
+        let smart_pacing_off = config
+            .environment
+            .get(crate::wine::linux_engine::SMART_PACING_ENV)
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false"
+                )
+            });
+        let auto_pace = config.metalfx_framegen && !smart_pacing_off;
+        if auto_pace {
+            let cap = launch_settings::display_rate().unwrap_or(60);
+            arguments.push("--frame-rate".to_owned());
+            arguments.push(cap.to_string());
+        }
+
         for (k, v) in [
             ("HOME", "/home/user"),
             ("USER", "user"),
@@ -351,6 +367,10 @@ pub fn launch_custom(
         ] {
             arguments.push("--env".to_owned());
             arguments.push(format!("{k}={v}"));
+        }
+        if auto_pace {
+            arguments.push("--env".to_owned());
+            arguments.push("NPT_WSD_PACING=latch".to_owned());
         }
 
         for (k, v) in &config.environment {

@@ -1437,3 +1437,73 @@ exec /usr/bin/nc -lU "$4"
         .unwrap();
     assert_eq!(status.code(), Some(2));
 }
+
+#[test]
+fn smart_frame_pacing_matches_display_refresh_for_metalfx_and_respects_overrides() {
+    let (_directory, root) = installation();
+    let install = root.join("install");
+    fs::create_dir_all(&install).unwrap();
+    fs::write(install.join("Game.exe"), pe()).unwrap();
+
+    // Base config without MetalFX or explicit cap stays uncapped.
+    let base = linux_config(&root);
+    assert_eq!(effective_frame_cap(&base, Some(60), None), None);
+    assert_eq!(effective_frame_cap(&base, Some(120), None), None);
+
+    // MetalFX FrameGen auto-matches display refresh (falling back to 60 Hz when unknown).
+    let mut fg = linux_config(&root);
+    fg.settings.metalfx_framegen = true;
+    assert_eq!(effective_frame_cap(&fg, Some(60), None), Some(60));
+    assert_eq!(effective_frame_cap(&fg, Some(120), None), Some(120));
+    assert_eq!(effective_frame_cap(&fg, None, None), Some(60));
+
+    // MetalFX Spatial on a <= 60 Hz panel paces to panel refresh; > 60 Hz stays uncapped.
+    let mut spatial = linux_config(&root);
+    spatial.settings.metalfx_spatial = true;
+    assert_eq!(effective_frame_cap(&spatial, Some(60), None), Some(60));
+    assert_eq!(effective_frame_cap(&spatial, Some(120), None), None);
+
+    // Explicit OBELISK_SMART_PACING=0/off disables auto-pacing; =1 or Hz forces it.
+    assert_eq!(effective_frame_cap(&fg, Some(60), Some("0")), None);
+    assert_eq!(effective_frame_cap(&fg, Some(60), Some("off")), None);
+    assert_eq!(effective_frame_cap(&base, Some(60), Some("1")), Some(60));
+    assert_eq!(effective_frame_cap(&base, Some(120), Some("72")), Some(72));
+
+    // Per-game variable override beats host environment override.
+    let mut var_off = fg.clone();
+    var_off
+        .settings
+        .variables
+        .insert(SMART_PACING_ENV.to_owned(), "0".to_owned());
+    assert_eq!(effective_frame_cap(&var_off, Some(60), Some("1")), None);
+
+    // Explicit Launch Settings frame_cap always wins over smart pacing.
+    let mut explicit = fg.clone();
+    explicit.settings.frame_cap = Some(48);
+    assert_eq!(effective_frame_cap(&explicit, Some(60), Some("0")), Some(48));
+
+    // VR mode never applies desktop smart pacing.
+    let mut vr = fg.clone();
+    vr.settings.vr_mode = crate::vr::VrMode::OpenXr;
+    assert_eq!(effective_frame_cap(&vr, Some(60), None), None);
+
+    // End-to-end wine::target emits --frame-rate and NPT_WSD_PACING=latch for FrameGen.
+    let fg_target = wine::target::<Plain>(
+        &fg,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    let expected_rate = crate::launch_settings::display_rate()
+        .unwrap_or(60)
+        .to_string();
+    assert_eq!(options(&fg_target, "--frame-rate"), [expected_rate.as_str()]);
+    let vars = options(&fg_target, "--env");
+    assert!(vars.contains(&"NPT_WSD_PACING=latch"), "{vars:?}");
+    assert!(
+        vars.contains(&format!("WINE_GL_FRAME_LOCK={expected_rate}").as_str()),
+        "{vars:?}"
+    );
+}
