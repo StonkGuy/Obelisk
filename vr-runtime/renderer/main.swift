@@ -105,7 +105,10 @@ final class Foveator {
     static let shared: Foveator? = Foveator()
     let dev: MTLDevice, queue: MTLCommandQueue, pipe: MTLRenderPipelineState, copyPipe: MTLRenderPipelineState, quadPipe: MTLRenderPipelineState, lut: MTLTexture
     let eyesNv12Pipe: MTLComputePipelineState, sbsNv12Pipe: MTLComputePipelineState, bgraNv12Pipe: MTLComputePipelineState, fovNv12Pipe: MTLComputePipelineState
+    let eyesBinFovNv12Pipe: MTLComputePipelineState, sbsBinFovNv12Pipe: MTLComputePipelineState
     let cache: CVMetalTextureCache
+    private var binKey: SIMD4<Int> = .zero
+    private var bxLBuf: MTLBuffer?, bxRBuf: MTLBuffer?, byBuf: MTLBuffer?
     private var src: MTLTexture?
     private let sourceMipLevels: Int
     init?() {
@@ -178,19 +181,153 @@ final class Foveator {
                              constant float4 &p [[buffer(0)]]) {
             return sampleFov(src, lut, p, in.pos.xy);
         }
-        // Rec.709 video-range (limited range: Y in [16,235], Cb/Cr in [16,240]) for zero-conversion VideoToolbox NV12
-        static inline float rgbToY709(float3 c) {
-            return clamp(0.06274510 + dot(c, float3(0.18258588, 0.61423059, 0.06200706)), 0.06274510, 0.92156863);
+        // Branch-free minimax Estrin polynomial in v^(1/4) matching sRGB OETF to <= 0.0008 in fp16 (applied only to linear inputs)
+        static inline half3 to_srgb3(half3 v) {
+            half3 vc = clamp(v, half3(0.0h), half3(1.0h));
+            half3 s2 = sqrt(vc);
+            half3 s1 = sqrt(s2);
+            half3 lin = 12.92h * vc;
+            half3 lo = fma(half3(0.25830078h), s1, half3(-0.07196045h));
+            half3 hi = fma(half3(-0.13439941h), s1, half3(0.94775391h));
+            half3 gam = fma(hi, s2, lo);
+            return select(lin, gam, vc >= half3(0.0031308h));
         }
-        static inline float2 rgbToUV709(float3 c) {
-            float cb = 0.50196078 + dot(c, float3(-0.10064373, -0.33857195,  0.43921569));
-            float cr = 0.50196078 + dot(c, float3( 0.43921569, -0.39894216, -0.04027352));
-            return clamp(float2(cb, cr), float2(0.06274510), float2(0.94117647));
+        // Rec.709 video-range (limited range: Y in [16,235], Cb/Cr in [16,240]) in fp16
+        static inline half rgbToY709(half3 c) {
+            return clamp(0.06274510h + dot(c, half3(0.18258588h, 0.61423059h, 0.06200706h)), 0.06274510h, 0.92156863h);
         }
-        kernel void eyes_to_nv12(texture2d<float, access::sample> eyeL [[texture(0)]],
-                                 texture2d<float, access::sample> eyeR [[texture(1)]],
-                                 texture2d<float, access::write> dstY [[texture(2)]],
-                                 texture2d<float, access::write> dstUV [[texture(3)]],
+        static inline half2 rgbToUV709(half3 c) {
+            half cb = 0.50196078h + dot(c, half3(-0.10064373h, -0.33857195h,  0.43921569h));
+            half cr = 0.50196078h + dot(c, half3( 0.43921569h, -0.39894216h, -0.04027352h));
+            return clamp(half2(cb, cr), half2(0.06274510h), half2(0.94117647h));
+        }
+        constexpr sampler box_sampler(coord::pixel, address::clamp_to_edge, filter::linear);
+        static inline half3 eval_bin_pixel(texture2d<half, access::sample> src,
+                                           uint b0, uint b1, uint b2, uint b3,
+                                           uint xOff, uint isLinear) {
+            uint xmin = min(b0, b1);
+            uint xmax = max(max(b0, b1), xmin + 1u);
+            uint ymin = min(b2, b3);
+            uint ymax = max(max(b2, b3), ymin + 1u);
+            uint dx = xmax - xmin;
+            uint dy = ymax - ymin;
+            half3 colour = half3(0.0h);
+            if (dx == 1u && dy == 1u) {
+                colour = src.read(uint2(xOff + xmin, ymin)).rgb;
+            } else if (dx <= 4u && dy <= 4u) {
+                float xf = float(xOff + xmin);
+                float yf = float(ymin);
+                float x0 = xf + 0.5f * float(min(dx, 2u));
+                float y0 = yf + 0.5f * float(min(dy, 2u));
+                if (dx <= 2u && dy <= 2u) {
+                    colour = src.sample(box_sampler, float2(x0, y0)).rgb;
+                } else if (dy <= 2u) {
+                    float x1 = xf + 2.0f + 0.5f * float(dx - 2u);
+                    half3 s0 = src.sample(box_sampler, float2(x0, y0)).rgb;
+                    half3 s1 = src.sample(box_sampler, float2(x1, y0)).rgb;
+                    colour = (dx == 4u) ? (s0 + s1) * 0.5h : fma(half3(2.0h), s0, s1) * half3(1.0h / 3.0h);
+                } else if (dx <= 2u) {
+                    float y1 = yf + 2.0f + 0.5f * float(dy - 2u);
+                    half3 s0 = src.sample(box_sampler, float2(x0, y0)).rgb;
+                    half3 s1 = src.sample(box_sampler, float2(x0, y1)).rgb;
+                    colour = (dy == 4u) ? (s0 + s1) * 0.5h : fma(half3(2.0h), s0, s1) * half3(1.0h / 3.0h);
+                } else {
+                    float x1 = xf + 2.0f + 0.5f * float(dx - 2u);
+                    float y1 = yf + 2.0f + 0.5f * float(dy - 2u);
+                    half3 s00 = src.sample(box_sampler, float2(x0, y0)).rgb;
+                    half3 s10 = src.sample(box_sampler, float2(x1, y0)).rgb;
+                    half3 s01 = src.sample(box_sampler, float2(x0, y1)).rgb;
+                    half3 s11 = src.sample(box_sampler, float2(x1, y1)).rgb;
+                    half wx1 = half(dx - 2u), wy1 = half(dy - 2u);
+                    half3 r0 = fma(half3(2.0h), s00, wx1 * s10);
+                    half3 r1 = fma(half3(2.0h), s01, wx1 * s11);
+                    colour = fma(half3(2.0h), r0, wy1 * r1) * (1.0h / half(dx * dy));
+                }
+            } else {
+                uint xstep = max((dx + 3u) >> 2, 1u);
+                uint ystep = max((dy + 3u) >> 2, 1u);
+                uint count = 0u;
+                for (uint y = ymin; y < ymax; y += ystep) {
+                    for (uint x = xmin; x < xmax; x += xstep) {
+                        colour += src.read(uint2(xOff + x, y)).rgb;
+                        ++count;
+                    }
+                }
+                colour *= (1.0h / half(max(count, 1u)));
+            }
+            return isLinear != 0u ? to_srgb3(colour) : colour;
+        }
+        struct BinFovArgs {
+            uint eyeW;
+            uint eyeH;
+            uint srcEyeW;
+            uint srcEyeH;
+            uint isLinear;
+            uint pad;
+        };
+        kernel void eyes_bin_fov_nv12(texture2d<half, access::sample> eyeL [[texture(0)]],
+                                      texture2d<half, access::sample> eyeR [[texture(1)]],
+                                      texture2d<half, access::write> dstY [[texture(2)]],
+                                      texture2d<half, access::write> dstUV [[texture(3)]],
+                                      device const uint *bxL [[buffer(0)]],
+                                      device const uint *bxR [[buffer(1)]],
+                                      device const uint *by [[buffer(2)]],
+                                      constant BinFovArgs &args [[buffer(3)]],
+                                      uint2 gid [[thread_position_in_grid]]) {
+            uint hw = dstUV.get_width(), hh = dstUV.get_height();
+            if (gid.x >= hw || gid.y >= hh) return;
+            uint x0 = gid.x * 2u, y0 = gid.y * 2u;
+            uint eyeW = dstY.get_width() / 2u;
+            bool rightEye = (x0 >= eyeW);
+            uint ex0 = rightEye ? (x0 - eyeW) : x0;
+            device const uint *bx = rightEye ? bxR : bxL;
+            uint bx0 = bx[ex0], bx1 = bx[ex0 + 1u], bx2 = bx[ex0 + 2u];
+            uint by0 = by[y0], by1 = by[y0 + 1u], by2 = by[y0 + 2u];
+            texture2d<half, access::sample> src = rightEye ? eyeR : eyeL;
+            half3 c00 = eval_bin_pixel(src, bx0, bx1, by0, by1, 0u, args.isLinear);
+            half3 c10 = eval_bin_pixel(src, bx1, bx2, by0, by1, 0u, args.isLinear);
+            half3 c01 = eval_bin_pixel(src, bx0, bx1, by1, by2, 0u, args.isLinear);
+            half3 c11 = eval_bin_pixel(src, bx1, bx2, by1, by2, 0u, args.isLinear);
+            dstY.write(half4(rgbToY709(c00), 0.0h, 0.0h, 1.0h), uint2(x0, y0));
+            dstY.write(half4(rgbToY709(c10), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0));
+            dstY.write(half4(rgbToY709(c01), 0.0h, 0.0h, 1.0h), uint2(x0, y0 + 1u));
+            dstY.write(half4(rgbToY709(c11), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0 + 1u));
+            half2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25h);
+            dstUV.write(half4(uv.x, uv.y, 0.0h, 1.0h), gid);
+        }
+        kernel void sbs_bin_fov_nv12(texture2d<half, access::sample> sbs [[texture(0)]],
+                                     texture2d<half, access::write> dstY [[texture(1)]],
+                                     texture2d<half, access::write> dstUV [[texture(2)]],
+                                     device const uint *bxL [[buffer(0)]],
+                                     device const uint *bxR [[buffer(1)]],
+                                     device const uint *by [[buffer(2)]],
+                                     constant BinFovArgs &args [[buffer(3)]],
+                                     uint2 gid [[thread_position_in_grid]]) {
+            uint hw = dstUV.get_width(), hh = dstUV.get_height();
+            if (gid.x >= hw || gid.y >= hh) return;
+            uint x0 = gid.x * 2u, y0 = gid.y * 2u;
+            uint eyeW = dstY.get_width() / 2u;
+            bool rightEye = (x0 >= eyeW);
+            uint ex0 = rightEye ? (x0 - eyeW) : x0;
+            uint xOff = rightEye ? args.srcEyeW : 0u;
+            device const uint *bx = rightEye ? bxR : bxL;
+            uint bx0 = bx[ex0], bx1 = bx[ex0 + 1u], bx2 = bx[ex0 + 2u];
+            uint by0 = by[y0], by1 = by[y0 + 1u], by2 = by[y0 + 2u];
+            half3 c00 = eval_bin_pixel(sbs, bx0, bx1, by0, by1, xOff, args.isLinear);
+            half3 c10 = eval_bin_pixel(sbs, bx1, bx2, by0, by1, xOff, args.isLinear);
+            half3 c01 = eval_bin_pixel(sbs, bx0, bx1, by1, by2, xOff, args.isLinear);
+            half3 c11 = eval_bin_pixel(sbs, bx1, bx2, by1, by2, xOff, args.isLinear);
+            dstY.write(half4(rgbToY709(c00), 0.0h, 0.0h, 1.0h), uint2(x0, y0));
+            dstY.write(half4(rgbToY709(c10), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0));
+            dstY.write(half4(rgbToY709(c01), 0.0h, 0.0h, 1.0h), uint2(x0, y0 + 1u));
+            dstY.write(half4(rgbToY709(c11), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0 + 1u));
+            half2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25h);
+            dstUV.write(half4(uv.x, uv.y, 0.0h, 1.0h), gid);
+        }
+        kernel void eyes_to_nv12(texture2d<half, access::sample> eyeL [[texture(0)]],
+                                 texture2d<half, access::sample> eyeR [[texture(1)]],
+                                 texture2d<half, access::write> dstY [[texture(2)]],
+                                 texture2d<half, access::write> dstUV [[texture(3)]],
                                  uint2 gid [[thread_position_in_grid]]) {
             uint hw = dstUV.get_width(), hh = dstUV.get_height();
             if (gid.x >= hw || gid.y >= hh) return;
@@ -199,13 +336,13 @@ final class Foveator {
             uint fullH = dstY.get_height();
             bool rightEye = (x0 >= eyeW);
             uint ex0 = rightEye ? (x0 - eyeW) : x0;
-            float invW = 1.0 / float(eyeW), invH = 1.0 / float(fullH);
+            float invW = 1.0f / float(eyeW), invH = 1.0f / float(fullH);
             constexpr sampler smp(filter::linear, address::clamp_to_edge);
-            float2 u00 = float2((float(ex0) + 0.5) * invW, (float(y0) + 0.5) * invH);
-            float2 u10 = float2((float(ex0 + 1u) + 0.5) * invW, (float(y0) + 0.5) * invH);
-            float2 u01 = float2((float(ex0) + 0.5) * invW, (float(y0 + 1u) + 0.5) * invH);
-            float2 u11 = float2((float(ex0 + 1u) + 0.5) * invW, (float(y0 + 1u) + 0.5) * invH);
-            float3 c00, c10, c01, c11;
+            float2 u00 = float2((float(ex0) + 0.5f) * invW, (float(y0) + 0.5f) * invH);
+            float2 u10 = float2((float(ex0 + 1u) + 0.5f) * invW, (float(y0) + 0.5f) * invH);
+            float2 u01 = float2((float(ex0) + 0.5f) * invW, (float(y0 + 1u) + 0.5f) * invH);
+            float2 u11 = float2((float(ex0 + 1u) + 0.5f) * invW, (float(y0 + 1u) + 0.5f) * invH);
+            half3 c00, c10, c01, c11;
             if (rightEye) {
                 c00 = eyeR.sample(smp, u00).rgb; c10 = eyeR.sample(smp, u10).rgb;
                 c01 = eyeR.sample(smp, u01).rgb; c11 = eyeR.sample(smp, u11).rgb;
@@ -213,18 +350,18 @@ final class Foveator {
                 c00 = eyeL.sample(smp, u00).rgb; c10 = eyeL.sample(smp, u10).rgb;
                 c01 = eyeL.sample(smp, u01).rgb; c11 = eyeL.sample(smp, u11).rgb;
             }
-            dstY.write(float4(rgbToY709(c00), 0, 0, 1), uint2(x0, y0));
-            dstY.write(float4(rgbToY709(c10), 0, 0, 1), uint2(x0 + 1u, y0));
-            dstY.write(float4(rgbToY709(c01), 0, 0, 1), uint2(x0, y0 + 1u));
-            dstY.write(float4(rgbToY709(c11), 0, 0, 1), uint2(x0 + 1u, y0 + 1u));
-            float2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25);
-            dstUV.write(float4(uv.x, uv.y, 0, 1), gid);
+            dstY.write(half4(rgbToY709(c00), 0.0h, 0.0h, 1.0h), uint2(x0, y0));
+            dstY.write(half4(rgbToY709(c10), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0));
+            dstY.write(half4(rgbToY709(c01), 0.0h, 0.0h, 1.0h), uint2(x0, y0 + 1u));
+            dstY.write(half4(rgbToY709(c11), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0 + 1u));
+            half2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25h);
+            dstUV.write(half4(uv.x, uv.y, 0.0h, 1.0h), gid);
         }
         // Zero-blit fast path: sample directly from side-by-side shared game texture into Rec.709 NV12
         // dims = (ew, eh, srcW, srcH)
-        kernel void sbs_to_nv12(texture2d<float, access::sample> sbs [[texture(0)]],
-                                texture2d<float, access::write> dstY [[texture(1)]],
-                                texture2d<float, access::write> dstUV [[texture(2)]],
+        kernel void sbs_to_nv12(texture2d<half, access::sample> sbs [[texture(0)]],
+                                texture2d<half, access::write> dstY [[texture(1)]],
+                                texture2d<half, access::write> dstUV [[texture(2)]],
                                 constant uint4 &dims [[buffer(0)]],
                                 uint2 gid [[thread_position_in_grid]]) {
             uint hw = dstUV.get_width(), hh = dstUV.get_height();
@@ -235,62 +372,62 @@ final class Foveator {
             uint eye = (x0 >= outEyeW) ? 1u : 0u;
             uint ex0 = eye ? (x0 - outEyeW) : x0;
             float ew = float(dims.x), eh = float(dims.y);
-            float invSrcW = 1.0 / float(dims.z), invSrcH = 1.0 / float(dims.w);
+            float invSrcW = 1.0f / float(dims.z), invSrcH = 1.0f / float(dims.w);
             float sx = ew / float(outEyeW), sy = eh / float(outH);
             float baseX = float(eye * dims.x);
             constexpr sampler smp(filter::linear, address::clamp_to_edge);
-            float u0 = (baseX + (float(ex0) + 0.5) * sx) * invSrcW;
-            float u1 = (baseX + (float(ex0 + 1u) + 0.5) * sx) * invSrcW;
-            float v0 = ((float(y0) + 0.5) * sy) * invSrcH;
-            float v1 = ((float(y0 + 1u) + 0.5) * sy) * invSrcH;
-            float3 c00 = sbs.sample(smp, float2(u0, v0)).rgb;
-            float3 c10 = sbs.sample(smp, float2(u1, v0)).rgb;
-            float3 c01 = sbs.sample(smp, float2(u0, v1)).rgb;
-            float3 c11 = sbs.sample(smp, float2(u1, v1)).rgb;
-            dstY.write(float4(rgbToY709(c00), 0, 0, 1), uint2(x0, y0));
-            dstY.write(float4(rgbToY709(c10), 0, 0, 1), uint2(x0 + 1u, y0));
-            dstY.write(float4(rgbToY709(c01), 0, 0, 1), uint2(x0, y0 + 1u));
-            dstY.write(float4(rgbToY709(c11), 0, 0, 1), uint2(x0 + 1u, y0 + 1u));
-            float2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25);
-            dstUV.write(float4(uv.x, uv.y, 0, 1), gid);
+            float u0 = (baseX + (float(ex0) + 0.5f) * sx) * invSrcW;
+            float u1 = (baseX + (float(ex0 + 1u) + 0.5f) * sx) * invSrcW;
+            float v0 = ((float(y0) + 0.5f) * sy) * invSrcH;
+            float v1 = ((float(y0 + 1u) + 0.5f) * sy) * invSrcH;
+            half3 c00 = sbs.sample(smp, float2(u0, v0)).rgb;
+            half3 c10 = sbs.sample(smp, float2(u1, v0)).rgb;
+            half3 c01 = sbs.sample(smp, float2(u0, v1)).rgb;
+            half3 c11 = sbs.sample(smp, float2(u1, v1)).rgb;
+            dstY.write(half4(rgbToY709(c00), 0.0h, 0.0h, 1.0h), uint2(x0, y0));
+            dstY.write(half4(rgbToY709(c10), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0));
+            dstY.write(half4(rgbToY709(c01), 0.0h, 0.0h, 1.0h), uint2(x0, y0 + 1u));
+            dstY.write(half4(rgbToY709(c11), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0 + 1u));
+            half2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25h);
+            dstUV.write(half4(uv.x, uv.y, 0.0h, 1.0h), gid);
         }
-        kernel void bgra_to_nv12(texture2d<float, access::read> src [[texture(0)]],
-                                 texture2d<float, access::write> dstY [[texture(1)]],
-                                 texture2d<float, access::write> dstUV [[texture(2)]],
+        kernel void bgra_to_nv12(texture2d<half, access::read> src [[texture(0)]],
+                                 texture2d<half, access::write> dstY [[texture(1)]],
+                                 texture2d<half, access::write> dstUV [[texture(2)]],
                                  uint2 gid [[thread_position_in_grid]]) {
             uint hw = dstUV.get_width(), hh = dstUV.get_height();
             if (gid.x >= hw || gid.y >= hh) return;
             uint x0 = gid.x * 2u, y0 = gid.y * 2u;
-            float3 c00 = src.read(uint2(x0, y0)).rgb;
-            float3 c10 = src.read(uint2(x0 + 1u, y0)).rgb;
-            float3 c01 = src.read(uint2(x0, y0 + 1u)).rgb;
-            float3 c11 = src.read(uint2(x0 + 1u, y0 + 1u)).rgb;
-            dstY.write(float4(rgbToY709(c00), 0, 0, 1), uint2(x0, y0));
-            dstY.write(float4(rgbToY709(c10), 0, 0, 1), uint2(x0 + 1u, y0));
-            dstY.write(float4(rgbToY709(c01), 0, 0, 1), uint2(x0, y0 + 1u));
-            dstY.write(float4(rgbToY709(c11), 0, 0, 1), uint2(x0 + 1u, y0 + 1u));
-            float2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25);
-            dstUV.write(float4(uv.x, uv.y, 0, 1), gid);
+            half3 c00 = src.read(uint2(x0, y0)).rgb;
+            half3 c10 = src.read(uint2(x0 + 1u, y0)).rgb;
+            half3 c01 = src.read(uint2(x0, y0 + 1u)).rgb;
+            half3 c11 = src.read(uint2(x0 + 1u, y0 + 1u)).rgb;
+            dstY.write(half4(rgbToY709(c00), 0.0h, 0.0h, 1.0h), uint2(x0, y0));
+            dstY.write(half4(rgbToY709(c10), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0));
+            dstY.write(half4(rgbToY709(c01), 0.0h, 0.0h, 1.0h), uint2(x0, y0 + 1u));
+            dstY.write(half4(rgbToY709(c11), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0 + 1u));
+            half2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25h);
+            dstUV.write(half4(uv.x, uv.y, 0.0h, 1.0h), gid);
         }
         kernel void ffov_nv12(texture2d<float> src [[texture(0)]],
                               texture2d<float, access::read> lut [[texture(1)]],
-                              texture2d<float, access::write> dstY [[texture(2)]],
-                              texture2d<float, access::write> dstUV [[texture(3)]],
+                              texture2d<half, access::write> dstY [[texture(2)]],
+                              texture2d<half, access::write> dstUV [[texture(3)]],
                               constant float4 &p [[buffer(0)]],
                               uint2 gid [[thread_position_in_grid]]) {
             uint hw = dstUV.get_width(), hh = dstUV.get_height();
             if (gid.x >= hw || gid.y >= hh) return;
             uint x0 = gid.x * 2u, y0 = gid.y * 2u;
-            float3 c00 = sampleFov(src, lut, p, float2(float(x0) + 0.5, float(y0) + 0.5)).rgb;
-            float3 c10 = sampleFov(src, lut, p, float2(float(x0 + 1u) + 0.5, float(y0) + 0.5)).rgb;
-            float3 c01 = sampleFov(src, lut, p, float2(float(x0) + 0.5, float(y0 + 1u) + 0.5)).rgb;
-            float3 c11 = sampleFov(src, lut, p, float2(float(x0 + 1u) + 0.5, float(y0 + 1u) + 0.5)).rgb;
-            dstY.write(float4(rgbToY709(c00), 0, 0, 1), uint2(x0, y0));
-            dstY.write(float4(rgbToY709(c10), 0, 0, 1), uint2(x0 + 1u, y0));
-            dstY.write(float4(rgbToY709(c01), 0, 0, 1), uint2(x0, y0 + 1u));
-            dstY.write(float4(rgbToY709(c11), 0, 0, 1), uint2(x0 + 1u, y0 + 1u));
-            float2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25);
-            dstUV.write(float4(uv.x, uv.y, 0, 1), gid);
+            half3 c00 = half3(sampleFov(src, lut, p, float2(float(x0) + 0.5f, float(y0) + 0.5f)).rgb);
+            half3 c10 = half3(sampleFov(src, lut, p, float2(float(x0 + 1u) + 0.5f, float(y0) + 0.5f)).rgb);
+            half3 c01 = half3(sampleFov(src, lut, p, float2(float(x0) + 0.5f, float(y0 + 1u) + 0.5f)).rgb);
+            half3 c11 = half3(sampleFov(src, lut, p, float2(float(x0 + 1u) + 0.5f, float(y0 + 1u) + 0.5f)).rgb);
+            dstY.write(half4(rgbToY709(c00), 0.0h, 0.0h, 1.0h), uint2(x0, y0));
+            dstY.write(half4(rgbToY709(c10), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0));
+            dstY.write(half4(rgbToY709(c01), 0.0h, 0.0h, 1.0h), uint2(x0, y0 + 1u));
+            dstY.write(half4(rgbToY709(c11), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0 + 1u));
+            half2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25h);
+            dstUV.write(half4(uv.x, uv.y, 0.0h, 1.0h), gid);
         }
         """
         do {
@@ -318,6 +455,8 @@ final class Foveator {
             sbsNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "sbs_to_nv12")!)
             bgraNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "bgra_to_nv12")!)
             fovNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "ffov_nv12")!)
+            eyesBinFovNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "eyes_bin_fov_nv12")!)
+            sbsBinFovNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "sbs_bin_fov_nv12")!)
         } catch { print("ERROR (foveated encoding): \(error)"); return nil }
         let ld = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: 1024, height: 3, mipmapped: false)
         ld.usage = .shaderRead
@@ -379,6 +518,52 @@ final class Foveator {
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: fmt, width: w, height: h, mipmapped: false)
         td.usage = usage; td.storageMode = mode
         return dev.makeTexture(descriptor: td)
+    }
+    private struct BinFovArgs {
+        var eyeW: UInt32
+        var eyeH: UInt32
+        var srcEyeW: UInt32
+        var srcEyeH: UInt32
+        var isLinear: UInt32
+        var pad: UInt32
+    }
+    private func buildBinEdges(outDim: Int, srcDim: Int, center: Double) -> [UInt32] {
+        let E = FOVEA.cumulative(center), tot = E.last ?? 1.0, n = E.count - 1
+        var edges = [UInt32](repeating: 0, count: outDim + 1)
+        var j = 0
+        var prev: UInt32 = 0
+        for i in 0...outDim {
+            let e = (Double(i) / Double(max(outDim, 1))) * tot
+            while j < n - 1 && E[j + 1] < e { j += 1 }
+            let a = E[j], b = E[j + 1], k = b > a ? (e - a) / (b - a) : 0.0
+            let t = (Double(j) + k) / Double(n)
+            var px = UInt32(max(0, min(srcDim, Int((t * Double(srcDim)).rounded(.down)))))
+            if i == outDim { px = UInt32(srcDim) }
+            if px < prev { px = prev }
+            edges[i] = px
+            prev = px
+        }
+        return edges
+    }
+    private func ensureBinTables(srcEyeW: Int, srcEyeH: Int, outEyeW: Int, outH: Int) -> (MTLBuffer, MTLBuffer, MTLBuffer)? {
+        let key = SIMD4<Int>(srcEyeW, srcEyeH, outEyeW, outH)
+        if binKey == key, let l = bxLBuf, let r = bxRBuf, let y = byBuf {
+            return (l, r, y)
+        }
+        let bL = buildBinEdges(outDim: outEyeW, srcDim: srcEyeW, center: FOVEA.cx[0])
+        let bR = buildBinEdges(outDim: outEyeW, srcDim: srcEyeW, center: FOVEA.cx[1])
+        let bY = buildBinEdges(outDim: outH, srcDim: srcEyeH, center: FOVEA.cy)
+        guard let bufL = dev.makeBuffer(bytes: bL, length: bL.count * 4, options: .storageModeShared),
+              let bufR = dev.makeBuffer(bytes: bR, length: bR.count * 4, options: .storageModeShared),
+              let bufY = dev.makeBuffer(bytes: bY, length: bY.count * 4, options: .storageModeShared) else {
+            return nil
+        }
+        binKey = key
+        bxLBuf = bufL; bxRBuf = bufR; byBuf = bufY
+        return (bufL, bufR, bufY)
+    }
+    private func isLinearPixelFormat(_ fmt: MTLPixelFormat) -> Bool {
+        fmt == .rgba16Float || fmt == .rgba32Float || fmt == .bgra8Unorm_srgb || fmt == .rgba8Unorm_srgb
     }
     private func scaler(_ iw: Int, _ ih: Int, _ ow: Int, _ oh: Int, _ fmt: MTLPixelFormat) -> MTLFXSpatialScaler? {
         let k = "\(iw)x\(ih)>\(ow)x\(oh)/\(fmt.rawValue)"
@@ -470,12 +655,69 @@ final class Foveator {
         let outW = CVPixelBufferGetWidth(pb), outH = CVPixelBufferGetHeight(pb)
         let fullCoverage = rects.count >= 2 && rects[0].z > 0.999 && rects[0].w > 0.999 && rects[1].z > 0.999 && rects[1].w > 0.999
         let needsMetalFX = !skipMacUpscale && (outW / 2 > ew + 8 || outH > eh + 8)
-        // Zero-blit single-pass fast path: sample directly from the shared NEPTUNE_DMTX texture into NV12
-        // without copying into intermediate eyeIn[0..1] textures or launching a second cbFill command buffer.
-        if isNv12 && !FOVEA.on && quads.isEmpty && fullCoverage && !needsMetalFX && (outW % 4 == 0) && (outH % 2 == 0)
+        // Zero-blit single-pass fast path (both unfoveated SBS and foveated integer bx/by bin table dispatch):
+        // sample directly from the shared game texture into NV12 without intermediate eyeIn blit, source pass, or mipmaps.
+        let useBinFov = FOVEA.on && !VRRecorder.shared.isRecording
+        if isNv12 && (!FOVEA.on || useBinFov) && quads.isEmpty && fullCoverage && !needsMetalFX && (outW % 4 == 0) && (outH % 2 == 0)
             && src.usage.contains(.shaderRead) && (src.pixelFormat == view || src.usage.contains(.pixelFormatView)) {
+            let sTexForBin: MTLTexture? = useBinFov ? src : ((src.pixelFormat == view) ? src : src.makeTextureView(pixelFormat: view))
+            if let sTex = sTexForBin,
+               let bins = useBinFov ? ensureBinTables(srcEyeW: ew, srcEyeH: eh, outEyeW: outW / 2, outH: outH) : nil,
+               useBinFov {
+                let writeAttrs = [kCVMetalTextureUsage as String: MTLTextureUsage.shaderWrite.rawValue] as CFDictionary
+                var cvtY: CVMetalTexture?, cvtUV: CVMetalTexture?
+                let ry = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .r8Unorm, outW, outH, 0, &cvtY)
+                let ruv = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .rg8Unorm, outW / 2, outH / 2, 1, &cvtUV)
+                if ry == kCVReturnSuccess, ruv == kCVReturnSuccess, let cy = cvtY, let cuv = cvtUV,
+                   let ty = CVMetalTextureGetTexture(cy), let tuv = CVMetalTextureGetTexture(cuv),
+                   let cb = queue.makeCommandBuffer() {
+                    var bArgs = BinFovArgs(eyeW: UInt32(outW / 2), eyeH: UInt32(outH),
+                                           srcEyeW: UInt32(ew), srcEyeH: UInt32(eh),
+                                           isLinear: isLinearPixelFormat(sTex.pixelFormat) ? 1 : 0, pad: 0)
+                    dispatchNv12(cb, pipe: sbsBinFovNv12Pipe, w: outW, h: outH) { ce in
+                        ce.setTexture(sTex, index: 0)
+                        ce.setTexture(ty, index: 1)
+                        ce.setTexture(tuv, index: 2)
+                        ce.setBuffer(bins.0, offset: 0, index: 0)
+                        ce.setBuffer(bins.1, offset: 0, index: 1)
+                        ce.setBuffer(bins.2, offset: 0, index: 2)
+                        ce.setBytes(&bArgs, length: MemoryLayout<BinFovArgs>.stride, index: 3)
+                    }
+                    let keepRefs: [AnyObject] = [cy, cuv, sTex]
+                    if let onComplete {
+                        cb.addCompletedHandler { [weak self] doneCb in
+                            withExtendedLifetime(keepRefs) { }
+                            onSourceRead?()
+                            let gpuMs = doneCb.gpuEndTime > doneCb.gpuStartTime ? (doneCb.gpuEndTime - doneCb.gpuStartTime) * 1000 : 0
+                            if let self {
+                                self.lastGpuMs = gpuMs
+                                if doneCb.status == .error {
+                                    self.fail("la GPU dio un error: \(doneCb.error.map { "\($0)" } ?? "?")")
+                                    onComplete(false, gpuMs)
+                                    return
+                                }
+                                self.okFrames += 1
+                                if self.okFrames == 1 {
+                                    print("[juego] Imagen del juego en la GPU: \(ew)x\(eh) por ojo → \(outW)x\(outH) (NV12 foveado fp16 directo por bins, sin blit ni mipmaps)")
+                                }
+                            }
+                            onComplete(doneCb.status != .error, gpuMs)
+                        }
+                        cb.commit()
+                        return true
+                    }
+                    cb.commit()
+                    cb.waitUntilCompleted()
+                    withExtendedLifetime(keepRefs) { }
+                    onSourceRead?()
+                    lastGpuMs = cb.gpuEndTime > cb.gpuStartTime ? (cb.gpuEndTime - cb.gpuStartTime) * 1000 : 0
+                    if cb.status == .error { fail("la GPU dio un error: \(cb.error.map { "\($0)" } ?? "?")"); return false }
+                    okFrames += 1
+                    return true
+                }
+            }
             let srcSample: MTLTexture? = (src.pixelFormat == view) ? src : src.makeTextureView(pixelFormat: view)
-            if let sTex = srcSample {
+            if !useBinFov, let sTex = srcSample {
                 let writeAttrs = [kCVMetalTextureUsage as String: MTLTextureUsage.shaderWrite.rawValue] as CFDictionary
                 var cvtY: CVMetalTexture?, cvtUV: CVMetalTexture?
                 let ry = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .r8Unorm, outW, outH, 0, &cvtY)
@@ -564,10 +806,13 @@ final class Foveator {
         let outW = CVPixelBufferGetWidth(pb), outH = CVPixelBufferGetHeight(pb)
         let isNv12 = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         let fullCoverage = rects.count >= 2 && rects[0].z > 0.999 && rects[0].w > 0.999 && rects[1].z > 0.999 && rects[1].w > 0.999
+        let directBinFovBins = (isNv12 && FOVEA.on && quads.isEmpty && fullCoverage && !VRRecorder.shared.isRecording && (outW % 4 == 0) && (outH % 2 == 0))
+            ? ensureBinTables(srcEyeW: ew, srcEyeH: eh, outEyeW: outW / 2, outH: outH) : nil
+        let directBinFov = directBinFovBins != nil
         let directEyesNv12 = isNv12 && !FOVEA.on && quads.isEmpty && fullCoverage && (outW % 4 == 0) && (outH % 2 == 0)
         let directToDst = !isNv12 && !FOVEA.on && outW == SW && outH == SH
-        let fullTex: MTLTexture? = (directToDst || directEyesNv12) ? nil : source(SW, SH, .bgra8Unorm)
-        if !(directToDst || directEyesNv12) && fullTex == nil { fail("no se pudo crear la imagen completa"); return false }
+        let fullTex: MTLTexture? = (directToDst || directEyesNv12 || directBinFov) ? nil : source(SW, SH, .bgra8Unorm)
+        if !(directToDst || directEyesNv12 || directBinFov) && fullTex == nil { fail("no se pudo crear la imagen completa"); return false }
 
         var keepRefs: [AnyObject] = []
         var dstBgra: MTLTexture? = nil
@@ -630,7 +875,21 @@ final class Foveator {
         if let onFilled { cbFill.addCompletedHandler { _ in onFilled() } }
         if linearEyes == nil { cbFill.commit() }
 
-        if directEyesNv12, let ty = dstY, let tuv = dstUV {
+        if directBinFov, let bins = directBinFovBins, let ty = dstY, let tuv = dstUV {
+            var bArgs = BinFovArgs(eyeW: UInt32(outW / 2), eyeH: UInt32(outH),
+                                   srcEyeW: UInt32(draw[0].0.width), srcEyeH: UInt32(draw[0].0.height),
+                                   isLinear: isLinearPixelFormat(draw[0].0.pixelFormat) ? 1 : 0, pad: 0)
+            dispatchNv12(cb, pipe: eyesBinFovNv12Pipe, w: outW, h: outH) { ce in
+                ce.setTexture(draw[0].0, index: 0)
+                ce.setTexture(draw[1].0, index: 1)
+                ce.setTexture(ty, index: 2)
+                ce.setTexture(tuv, index: 3)
+                ce.setBuffer(bins.0, offset: 0, index: 0)
+                ce.setBuffer(bins.1, offset: 0, index: 1)
+                ce.setBuffer(bins.2, offset: 0, index: 2)
+                ce.setBytes(&bArgs, length: MemoryLayout<BinFovArgs>.stride, index: 3)
+            }
+        } else if directEyesNv12, let ty = dstY, let tuv = dstUV {
             // Single compute pass: eyeL + eyeR -> Rec.709 video-range NV12 directly (zero intermediate BGRA texture, zero VideoToolbox conversion!)
             dispatchNv12(cb, pipe: eyesNv12Pipe, w: outW, h: outH) { ce in
                 ce.setTexture(draw[0].0, index: 0)
