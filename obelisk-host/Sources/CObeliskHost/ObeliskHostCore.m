@@ -176,6 +176,7 @@ static uint32_t obeliskSrgbBlitMode(MTLPixelFormat srcFmt, MTLPixelFormat dstFmt
 
     uint32_t _belowRefreshStreak;
     uint32_t _atRefreshStreak;
+    uint64_t _resourceEpoch;
     BOOL _shutDown;
 }
 
@@ -301,6 +302,9 @@ ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
         _spatialScaler = nil;
         _spatialInputTexture = nil;
         _spatialOutputTexture = nil;
+    }
+    if (!config.enableFrameGen || !config.enableSpatialScaling) {
+        _resourceEpoch += 1;
     }
     os_unfair_lock_unlock(&_lock);
 }
@@ -759,6 +763,7 @@ ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
     MTLPixelFormat blitFmt = _blitPipelineFormat;
     uint32_t belowStreak = _belowRefreshStreak;
     uint32_t atStreak = _atRefreshStreak;
+    uint64_t resourceEpoch = _resourceEpoch;
     if (waitEventValue > _maxWaitEventValue) {
         _maxWaitEventValue = waitEventValue;
     }
@@ -993,27 +998,29 @@ ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
         return NO;
     }
 
-    _spatialScaler = spatialScaler;
-    _spatialInputFormat = spInFmt;
-    _spatialOutputFormat = spOutFmt;
-    _spatialInputWidth = spInW;
-    _spatialInputHeight = spInH;
-    _spatialOutputWidth = spOutW;
-    _spatialOutputHeight = spOutH;
-    _spatialInputTexture = spInTex;
-    _spatialOutputTexture = spOutTex;
-    _fgHistoryTexture = fgHistory;
-    _frameInterpolator = frameInterp;
-    _interpInputFormat = interpInFmt;
-    _interpOutputFormat = interpOutFmt;
-    _interpInputWidth = interpInW;
-    _interpInputHeight = interpInH;
-    _interpOutputWidth = interpOutW;
-    _interpOutputHeight = interpOutH;
-    _blitPipeline = blitPso;
-    _blitPipelineFormat = blitFmt;
-    _belowRefreshStreak = belowStreak;
-    _atRefreshStreak = atStreak;
+    if (_resourceEpoch == resourceEpoch) {
+        _spatialScaler = spatialScaler;
+        _spatialInputFormat = spInFmt;
+        _spatialOutputFormat = spOutFmt;
+        _spatialInputWidth = spInW;
+        _spatialInputHeight = spInH;
+        _spatialOutputWidth = spOutW;
+        _spatialOutputHeight = spOutH;
+        _spatialInputTexture = spInTex;
+        _spatialOutputTexture = spOutTex;
+        _fgHistoryTexture = fgHistory;
+        _frameInterpolator = frameInterp;
+        _interpInputFormat = interpInFmt;
+        _interpOutputFormat = interpOutFmt;
+        _interpInputWidth = interpInW;
+        _interpInputHeight = interpInH;
+        _interpOutputWidth = interpOutW;
+        _interpOutputHeight = interpOutH;
+        _blitPipeline = blitPso;
+        _blitPipelineFormat = blitFmt;
+        _belowRefreshStreak = belowStreak;
+        _atRefreshStreak = atStreak;
+    }
 
     _stats.fgHistoryAllocations += addFgAllocations;
     _stats.fgHistoryBlits += addFgBlits;
@@ -1125,6 +1132,7 @@ ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
 
 - (void)trimTransientResources {
     os_unfair_lock_lock(&_lock);
+    _resourceEpoch += 1;
     _fgHistoryTexture = nil;
     _frameInterpolator = nil;
     _spatialInputTexture = nil;
@@ -1168,6 +1176,7 @@ ObeliskPresenterConfig obelisk_host_default_presenter_config(void) {
         return;
     }
     _shutDown = YES;
+    _resourceEpoch += 1;
     uint64_t unblockWait = _maxWaitEventValue;
     uint64_t pendingSig = _pendingSignalValue;
     _pendingSurface = nil;

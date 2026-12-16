@@ -866,6 +866,114 @@ static int test_c_abi_audio_and_concurrent_ring_reset_and_property_races(void) {
     return 0;
 }
 
+@interface _ObeliskHookedScreenCache : ObeliskScreenCache
+@property (nonatomic, copy, nullable) void (^onMetricsRead)(void);
+@end
+
+@implementation _ObeliskHookedScreenCache
+- (ObeliskScreenMetrics)currentMetrics {
+    void (^hook)(void) = self.onMetricsRead;
+    if (hook != nil) {
+        hook();
+    }
+    return [super currentMetrics];
+}
+@end
+
+static int test_resource_epoch_prevents_stale_resurrection(void) {
+    @autoreleasepool {
+        _ObeliskHookedScreenCache *cache = [[_ObeliskHookedScreenCache alloc] initWithScreenProvider:^ObeliskScreenMetrics {
+            ObeliskScreenMetrics m = {
+                .backingScaleFactor = 2.0,
+                .refreshRateHz = 60.0,
+                .pixelWidth = 2560,
+                .pixelHeight = 1600,
+                .displayID = 1,
+            };
+            return m;
+        }];
+        ObeliskMetalHost *host = [[ObeliskMetalHost alloc] initWithDevice:nil screenCache:cache audioRouter:nil];
+        CHECK(host != nil);
+
+        ObeliskImportedSurface *src =
+            [host createPrivateBackbufferWithWidth:128 height:128 pixelFormat:MTLPixelFormatBGRA8Unorm];
+        id<MTLTexture> dst = makeSharedReadbackTexture(host.device, 128, 128);
+        CHECK(src != nil && dst != nil);
+
+        // Case A: configurePresenter(enableFrameGen: false) mid-present must not resurrect fgHistory.
+        ObeliskPresenterConfig fgCfg = obelisk_host_default_presenter_config();
+        fgCfg.refreshRateHz = 60.0;
+        fgCfg.enableFrameGen = true;
+        fgCfg.frameGenDropHysteresis = 1;
+        [host configurePresenter:fgCfg];
+
+        __weak id<MTLTexture> weakFg = nil;
+        @autoreleasepool {
+            ObeliskPresentResult rSeed;
+            CHECK([host presentSurface:src toTexture:dst deltaTimeSeconds:1.0 / 30.0 waitEventValue:0 result:&rSeed]);
+            weakFg = host.fgHistoryTexture;
+            CHECK(weakFg != nil);
+            CHECK(host.frameStats.hasFgHistoryAllocated);
+        }
+
+        __weak _ObeliskHookedScreenCache *weakCache = cache;
+        cache.onMetricsRead = ^{
+            weakCache.onMetricsRead = nil;
+            ObeliskPresenterConfig disabledCfg = obelisk_host_default_presenter_config();
+            disabledCfg.refreshRateHz = 60.0;
+            disabledCfg.enableFrameGen = false;
+            [host configurePresenter:disabledCfg];
+        };
+
+        @autoreleasepool {
+            ObeliskPresentResult rRace;
+            CHECK([host presentSurface:src toTexture:dst deltaTimeSeconds:1.0 / 30.0 waitEventValue:0 result:&rRace]);
+            CHECK(rRace.succeeded);
+        }
+        [host waitUntilIdle];
+        CHECK(host.fgHistoryTexture == nil);
+        CHECK(!host.frameStats.hasFgHistoryAllocated);
+        CHECK(weakFg == nil);
+
+        // Case B: trimTransientResources mid-present must not resurrect fgHistory or belowRefreshStreak.
+        fgCfg.frameGenDropHysteresis = 2;
+        [host configurePresenter:fgCfg];
+        for (int i = 0; i < 2; i++) {
+            ObeliskPresentResult rWarm;
+            CHECK([host presentSurface:src toTexture:dst deltaTimeSeconds:1.0 / 30.0 waitEventValue:0 result:&rWarm]);
+        }
+        CHECK(host.fgHistoryTexture != nil);
+
+        cache.onMetricsRead = ^{
+            weakCache.onMetricsRead = nil;
+            [host trimTransientResources];
+        };
+        @autoreleasepool {
+            ObeliskPresentResult rTrimRace;
+            CHECK([host presentSurface:src toTexture:dst deltaTimeSeconds:1.0 / 30.0 waitEventValue:0 result:&rTrimRace]);
+            CHECK(rTrimRace.succeeded);
+        }
+        [host waitUntilIdle];
+        CHECK(host.fgHistoryTexture == nil);
+        CHECK(!host.frameStats.hasFgHistoryAllocated);
+
+        ObeliskPresentResult r1;
+        CHECK([host presentSurface:src toTexture:dst deltaTimeSeconds:1.0 / 30.0 waitEventValue:0 result:&r1]);
+        CHECK(!r1.allocatedFgHistory);
+        CHECK(host.fgHistoryTexture == nil);
+
+        ObeliskPresentResult r2;
+        CHECK([host presentSurface:src toTexture:dst deltaTimeSeconds:1.0 / 30.0 waitEventValue:0 result:&r2]);
+        CHECK(r2.allocatedFgHistory);
+        CHECK(host.fgHistoryTexture != nil);
+
+        [host waitUntilIdle];
+        [host shutdown];
+    }
+    printf("[PASS] test_resource_epoch_prevents_stale_resurrection\n");
+    return 0;
+}
+
 int main(void) {
     if (test_unified_queue_and_c_abi() != 0) return 1;
     if (test_layer_config_and_immediate_vs_coalesced_present() != 0) return 1;
@@ -880,6 +988,7 @@ int main(void) {
     if (test_spatial_scaler_releases_textures_and_preserves_srgb_gamma() != 0) return 1;
     if (test_validation_nonfinite_shutdown_and_screen_cache_fixes() != 0) return 1;
     if (test_c_abi_audio_and_concurrent_ring_reset_and_property_races() != 0) return 1;
+    if (test_resource_epoch_prevents_stale_resurrection() != 0) return 1;
     printf("ALL OBELISK HOST OBJC TESTS PASSED\n");
     return 0;
 }
