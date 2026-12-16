@@ -262,8 +262,11 @@ pub fn launch_custom(
             .map_err(map_launch_error)?;
 
             let mut host_env = crate::native::environment(&locations.home);
-            if config.performance_hud {
-                host_env.insert(crate::metal_hud::ENABLED.to_owned(), "1".to_owned());
+            for key in crate::metal_hud::ALL_KEYS {
+                host_env.remove(key);
+            }
+            for (name, value) in crate::metal_hud::environment(config.performance_hud) {
+                host_env.insert(name.to_owned(), value.to_owned());
             }
 
             let target = wine::target::<PlainCustom>(
@@ -334,6 +337,9 @@ pub fn launch_custom(
         if config.metalfx_framegen {
             arguments.extend(["--metalfx-framegen".to_owned(), "on".to_owned()]);
         }
+        if config.performance_hud {
+            arguments.extend(["--metal-hud".to_owned(), "on".to_owned()]);
+        }
 
         for (k, v) in [
             ("HOME", "/home/user"),
@@ -363,8 +369,8 @@ pub fn launch_custom(
         command.current_dir(&install_dir);
         command.env_clear();
         command.envs(crate::native::environment(&locations.home));
-        if config.performance_hud {
-            command.env(crate::metal_hud::ENABLED, "1");
+        for (name, value) in crate::metal_hud::environment(config.performance_hud) {
+            command.env(name, value);
         }
         command.env(
             crate::wine::linux_engine::APP_NAME,

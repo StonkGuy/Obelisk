@@ -468,6 +468,15 @@ impl Adapter for LinuxEngine {
         let guest = Guest::of(config, additions.steam_client);
         let executable = guest_path(game.install, &program).ok_or(Error::NotExecutable)?;
         let mut environment = environment;
+        let hud_mode = crate::metal_hud::resolve_mode(
+            config.settings.performance_hud,
+            Some(&config.settings.variables),
+        );
+        if hud_mode == crate::metal_hud::Mode::Off {
+            for key in crate::metal_hud::ALL_KEYS {
+                environment.remove(key);
+            }
+        }
         environment.insert(
             APP_NAME.to_owned(),
             super::app_name(game.title, &launched.executable),
@@ -524,6 +533,15 @@ impl Adapter for LinuxEngine {
         }
         if let Some(cap) = config.settings.frame_cap {
             arguments.extend(["--frame-rate".to_owned(), cap.to_string()]);
+        }
+        match hud_mode {
+            crate::metal_hud::Mode::Visible => {
+                arguments.extend(["--metal-hud".to_owned(), "on".to_owned()]);
+            }
+            crate::metal_hud::Mode::LogOnly => {
+                arguments.extend(["--metal-hud".to_owned(), "log".to_owned()]);
+            }
+            crate::metal_hud::Mode::Off => {}
         }
         // DXMT picks its fixes for a game by its program's name, which its
         // render server, outside the guest, cannot see.

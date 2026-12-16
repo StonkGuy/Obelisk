@@ -1295,3 +1295,145 @@ fn ready_runs_storefront_prerequisites_in_the_linux_engine_and_records_successes
     assert!(!second.contains("VC_redist.x64.exe"), "{second}");
     assert!(second.contains("fail.exe"), "{second}");
 }
+
+#[test]
+fn metal_hud_is_disabled_by_default_and_scoped_to_wsd_when_opted_in() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_directory, root) = installation();
+    let install = root.join("install");
+    fs::create_dir_all(&install).unwrap();
+    fs::write(install.join("Game.exe"), pe()).unwrap();
+
+    // Default: no --metal-hud flag and inherited MTL_HUD_ENABLED is stripped.
+    let config = linux_config(&root);
+    let target = wine::target::<Plain>(
+        &config,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::from([(crate::metal_hud::ENABLED.to_owned(), "1".to_owned())]),
+        None,
+    )
+    .unwrap();
+    assert!(options(&target, "--metal-hud").is_empty());
+    assert!(!target.environment.contains_key(crate::metal_hud::ENABLED));
+
+    // Launch Settings toggle emits --metal-hud on; log-only variable emits --metal-hud log.
+    let mut visible_cfg = linux_config(&root);
+    visible_cfg.settings.performance_hud = true;
+    let visible_target = wine::target::<Plain>(
+        &visible_cfg,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(options(&visible_target, "--metal-hud"), ["on"]);
+
+    let mut log_cfg = linux_config(&root);
+    log_cfg.settings.variables.insert(
+        crate::metal_hud::TELEMETRY_OPT_IN.to_owned(),
+        "1".to_owned(),
+    );
+    let log_target = wine::target::<Plain>(
+        &log_cfg,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(options(&log_target, "--metal-hud"), ["log"]);
+
+    // Verify launch.sh strips inherited MTL_HUD_ENABLED and isolates opt-in to wsd only.
+    let runtime = recording_runtime(&root);
+    let wsd = runtime.join("engine/wsd");
+    fs::write(
+        &wsd,
+        r#"#!/bin/sh
+printf '%s:%s\n' "${MTL_HUD_ENABLED-unset}" "${MTL_HUD_OPACITY-unset}" > "$OBELISK_TEST_ROOT/wsd-hud.txt"
+printf '%s\n' "$@" > "$OBELISK_TEST_ROOT/wsd.txt"
+exec /usr/bin/nc -lU "$2/wsd.sock"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wsd, fs::Permissions::from_mode(0o755)).unwrap();
+    let vtest = runtime.join("graphics/bin/virgl_test_server");
+    fs::write(
+        &vtest,
+        r#"#!/bin/sh
+printf '%s:%s\n' "${MTL_HUD_ENABLED-unset}" "${MTL_HUD_OPACITY-unset}" > "$OBELISK_TEST_ROOT/vtest-hud.txt"
+exec /usr/bin/nc -lU "$4"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&vtest, fs::Permissions::from_mode(0o755)).unwrap();
+
+    run_launcher_of(&runtime, &root, &[], &[("MTL_HUD_ENABLED", "1")]);
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("vtest-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+
+    run_launcher_of(&runtime, &root, &["--metal-hud", "on"], &[]);
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "1:1"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("vtest-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+
+    run_launcher_of(&runtime, &root, &[], &[("OBELISK_METAL_HUD", "1")]);
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "1:1"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("vtest-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+
+    run_launcher_of(&runtime, &root, &["--metal-hud", "log"], &[]);
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "1:0"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("vtest-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+
+    run_launcher_of(&runtime, &root, &[], &[("OBELISK_METAL_HUD_LOG", "1")]);
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "1:0"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("vtest-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+
+    // Invalid --metal-hud value exits with 2.
+    let status = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(LAUNCHER)
+        .arg("obelisk-linux-engine")
+        .arg(&runtime)
+        .arg(root.join("home"))
+        .arg(root.join("install"))
+        .arg("/opt/game")
+        .args(["--metal-hud", "invalid", "--", "/opt/game/Game.exe"])
+        .env_clear()
+        .env("TMPDIR", &root)
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+}

@@ -1,12 +1,13 @@
-//! The frames a game presented, as Metal's Performance HUD reports them. Every
-//! game starts with the HUD on, invisible unless its player shows it; once per
-//! second Metal then writes a `metal-HUD:` line to the presenting process's
-//! standard error, which the game's log keeps. Read once the game has exited,
-//! those lines give its frame rate whatever runs it: Rosetta's Wine, the Linux
-//! engine's wsd or a native build.
+//! The frames a game presented, as Metal's Performance HUD reports them. Metal's
+//! Performance HUD is disabled by default (removing `libMTLHud`'s extra
+//! synchronous Metal command buffer per frame inside `wsd`), and is enabled only
+//! when requested in Launch Settings or explicitly opted in via
+//! `OBELISK_METAL_HUD=1` / `OBELISK_METAL_HUD_LOG=1`; once per second Metal then
+//! writes a `metal-HUD:` line to the presenting process's standard error, which
+//! the game's log keeps.
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::File,
     io::{self, BufRead, BufReader},
     path::Path,
@@ -20,16 +21,106 @@ pub(crate) const LOG_ENABLED: &str = "MTL_HUD_LOG_ENABLED";
 pub(crate) const OPACITY: &str = "MTL_HUD_OPACITY";
 /// Leaves the HUD's menu out.
 pub(crate) const DISABLE_MENU_BAR: &str = "MTL_HUD_DISABLE_MENU_BAR";
+/// Explicit opt-in environment variable enabling the visible Metal Performance HUD.
+pub(crate) const OPT_IN: &str = "OBELISK_METAL_HUD";
+/// Explicit opt-in environment variable enabling invisible Metal HUD log telemetry.
+pub(crate) const TELEMETRY_OPT_IN: &str = "OBELISK_METAL_HUD_LOG";
+/// All Metal HUD environment keys managed by Obelisk.
+pub(crate) const ALL_KEYS: [&str; 4] = [ENABLED, LOG_ENABLED, OPACITY, DISABLE_MENU_BAR];
+
+/// Whether Metal Performance HUD is off, visible, or logging invisibly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Off,
+    Visible,
+    LogOnly,
+}
+
+fn is_truthy(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "on"
+    )
+}
+
+fn is_falsy(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off"
+    )
+}
+
+/// Resolves the Metal Performance HUD mode from Launch Settings, per-game
+/// variables, and optional host environment overrides.
+pub(crate) fn mode_from_sources(
+    shown: bool,
+    variables: Option<&BTreeMap<String, String>>,
+    env_visible: Option<&str>,
+    env_log: Option<&str>,
+) -> Mode {
+    if shown {
+        return Mode::Visible;
+    }
+    if let Some(vars) = variables {
+        if let Some(val) = vars.get(OPT_IN).or_else(|| vars.get(ENABLED)) {
+            if is_truthy(val) {
+                return Mode::Visible;
+            }
+            if is_falsy(val) {
+                return Mode::Off;
+            }
+        }
+        if let Some(val) = vars.get(TELEMETRY_OPT_IN)
+            && is_truthy(val)
+        {
+            return Mode::LogOnly;
+        }
+    }
+    if env_visible.is_some_and(is_truthy) {
+        return Mode::Visible;
+    }
+    if env_log.is_some_and(is_truthy) {
+        return Mode::LogOnly;
+    }
+    Mode::Off
+}
+
+/// Resolves the Metal Performance HUD mode from Launch Settings, per-game
+/// variables, and the current process environment.
+pub(crate) fn resolve_mode(shown: bool, variables: Option<&BTreeMap<String, String>>) -> Mode {
+    let env_visible = std::env::var(OPT_IN).ok();
+    let env_log = std::env::var(TELEMETRY_OPT_IN).ok();
+    mode_from_sources(
+        shown,
+        variables,
+        env_visible.as_deref(),
+        env_log.as_deref(),
+    )
+}
+
+/// Environment variables for `mode`.
+pub(crate) fn environment_for(mode: Mode) -> Vec<(&'static str, &'static str)> {
+    match mode {
+        Mode::Off => Vec::new(),
+        Mode::Visible => vec![
+            (ENABLED, "1"),
+            (LOG_ENABLED, "1"),
+            (OPACITY, "1"),
+            (DISABLE_MENU_BAR, "1"),
+        ],
+        Mode::LogOnly => vec![
+            (ENABLED, "1"),
+            (LOG_ENABLED, "1"),
+            (OPACITY, "0"),
+            (DISABLE_MENU_BAR, "1"),
+        ],
+    }
+}
 
 /// What turns the HUD on for a process, without its menu: over the game when
-/// `shown`, else invisible.
-pub(crate) fn environment(shown: bool) -> [(&'static str, &'static str); 4] {
-    [
-        (ENABLED, "1"),
-        (LOG_ENABLED, "1"),
-        (OPACITY, if shown { "1" } else { "0" }),
-        (DISABLE_MENU_BAR, "1"),
-    ]
+/// `shown`, else empty so `libMTLHud` stays disabled by default.
+pub(crate) fn environment(shown: bool) -> Vec<(&'static str, &'static str)> {
+    environment_for(if shown { Mode::Visible } else { Mode::Off })
 }
 
 const MARKER: &[u8] = b"metal-HUD: ";
