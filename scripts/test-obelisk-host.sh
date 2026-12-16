@@ -119,11 +119,17 @@ env -i PATH=/usr/bin:/bin TMPDIR="$TMP_ROOT" OBELISK_TEST_ROOT="$TMP_ROOT" \
 [ "$(cat "$TMP_ROOT/vtest-hud.txt")" = "unset:unset" ]
 
 # M6: explicit --metal-hud off overrides inherited OBELISK_METAL_HUD*=1
-env -i PATH=/usr/bin:/bin TMPDIR="$TMP_ROOT" OBELISK_TEST_ROOT="$TMP_ROOT"     OBELISK_METAL_HUD=1 OBELISK_METAL_HUD_LOG=1     /bin/bash "$LAUNCH_SH" "$MOCK_RT" "$TMP_ROOT/home" "$TMP_ROOT/install" /opt/game     --metal-hud off -- /opt/game/Game.exe
+env -i PATH=/usr/bin:/bin TMPDIR="$TMP_ROOT" OBELISK_TEST_ROOT="$TMP_ROOT" \
+    OBELISK_METAL_HUD=1 OBELISK_METAL_HUD_LOG=1 \
+    /bin/bash "$LAUNCH_SH" "$MOCK_RT" "$TMP_ROOT/home" "$TMP_ROOT/install" /opt/game \
+    --metal-hud off -- /opt/game/Game.exe
 [ "$(cat "$TMP_ROOT/wsd-hud.txt")" = "unset:unset" ]
 
 # M6: mixed-case / whitespace OBELISK_METAL_HUD & H7: '=' in OBELISK_APP_NAME
-env -i PATH=/usr/bin:/bin TMPDIR="$TMP_ROOT" OBELISK_TEST_ROOT="$TMP_ROOT"     OBELISK_METAL_HUD=" True " OBELISK_APP_NAME="Game=Test"     /bin/bash "$LAUNCH_SH" "$MOCK_RT" "$TMP_ROOT/home" "$TMP_ROOT/install" /opt/game     -- /opt/game/Game.exe
+env -i PATH=/usr/bin:/bin TMPDIR="$TMP_ROOT" OBELISK_TEST_ROOT="$TMP_ROOT" \
+    OBELISK_METAL_HUD=" True " OBELISK_APP_NAME="Game=Test" \
+    /bin/bash "$LAUNCH_SH" "$MOCK_RT" "$TMP_ROOT/home" "$TMP_ROOT/install" /opt/game \
+    -- /opt/game/Game.exe
 [ "$(cat "$TMP_ROOT/wsd-hud.txt")" = "1:1" ]
 [ "$(cat "$TMP_ROOT/vtest-hud.txt")" = "unset:unset" ]
 echo "[PASS] launch.sh HUD isolation & frame-rate forwarding"

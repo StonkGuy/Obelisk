@@ -143,6 +143,7 @@ pub(crate) fn environment_for(mode: Mode) -> Vec<(&'static str, &'static str)> {
 
 /// What turns the HUD on for a process, without its menu: over the game when
 /// `shown`, else empty so `libMTLHud` stays disabled by default.
+#[cfg(test)]
 pub(crate) fn environment(shown: bool) -> Vec<(&'static str, &'static str)> {
     environment_for(if shown { Mode::Visible } else { Mode::Off })
 }

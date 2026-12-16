@@ -1003,7 +1003,7 @@ pub(crate) async fn a_windows_launch_readies_its_prefix_before_it_asks_for_a_cre
         handed.request["config"],
         library.wire_config(&receipt, Some(&prefix))
     );
-    let settings = crate::launch_settings::of(
+    let mut settings = crate::launch_settings::of(
         &locations.library,
         L::GAME,
         Path::new(&receipt.directory),
@@ -1011,6 +1011,7 @@ pub(crate) async fn a_windows_launch_readies_its_prefix_before_it_asks_for_a_cre
         crate::launch_settings::display_rate(),
     )
     .settings;
+    settings.capture_host_overrides();
     assert_eq!(
         handed.request["wine"],
         json!({
