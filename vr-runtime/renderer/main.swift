@@ -8430,7 +8430,8 @@ final class MicOut {
     private var shmBase: UnsafeMutableRawPointer? = nil
     private var shmWriteFrames: UInt64 = 0
     private let useLegacyAudioQueue = env["OBELISK_VR_MIC_LEGACY"] == "1"
-    private static let shmActiveAddr = Atomic<UInt>(0)
+    private var sessionGen: UInt64 = 0
+    private var shutDown = false
 
     private static func findDeviceID(uid targetUID: String) -> AudioDeviceID? {
         var addr = AudioObjectPropertyAddress(
@@ -8484,53 +8485,71 @@ final class MicOut {
         ) == noErr
     }
 
-    static func markShmInactiveOnSignal() {
-        let addr = shmActiveAddr.exchange(0, ordering: .acquiring)
-        if addr != 0, let p = UnsafeMutablePointer<Atomic<UInt32>>(bitPattern: addr) {
-            p.pointee.store(0, ordering: .releasing)
-        }
-    }
-
     func setSessionActive(_ active: Bool) {
-        let legacyPresent = active ? (Self.findDeviceID(uid: "VRminMic_2_UID") != nil) : false
         lock.lock()
+        if active && shutDown {
+            lock.unlock()
+            return
+        }
         let wasActive = routedActive
         if active {
             failed = false   // permitir reintentar si el usuario instaló VRminMic.driver mientras corría
-            hasLegacyMicDevice = legacyPresent
         }
         routedActive = active
-        let prevSaved = savedInputDevice
-        lock.unlock()
-
         if active && !wasActive {
+            sessionGen &+= 1
+            let gen = sessionGen
+            lock.unlock()
+
+            let legacyPresent = Self.findDeviceID(uid: "VRminMic_2_UID") != nil
             lock.lock()
+            guard routedActive && !shutDown && sessionGen == gen else {
+                lock.unlock()
+                return
+            }
+            hasLegacyMicDevice = legacyPresent
             ensureShmOpenLocked()
             setShmActiveLocked(true)
             lock.unlock()
+
             guard let vrMicID = Self.findDeviceID(uid: "VRminMic_UID") else { return }
             let cur = Self.currentDefaultInput()
             if cur != vrMicID {
                 lock.lock()
+                guard routedActive && !shutDown && sessionGen == gen else {
+                    lock.unlock()
+                    return
+                }
                 if savedInputDevice == nil, let cur { savedInputDevice = cur }
                 lock.unlock()
                 if Self.setDefaultInput(vrMicID) {
-                    print("[mic] Switched macOS input to VRmin Mic (Quest headset microphone)")
+                    lock.lock()
+                    let shouldUndo = !routedActive || shutDown
+                    lock.unlock()
+                    if shouldUndo, let cur {
+                        _ = Self.setDefaultInput(cur)
+                    } else {
+                        print("[mic] Switched macOS input to VRmin Mic (Quest headset microphone)")
+                    }
                 }
             }
         } else if !active && wasActive {
-            lock.lock()
+            sessionGen &+= 1
             setShmActiveLocked(false)
+            let prevSaved = savedInputDevice
             savedInputDevice = nil
             hasLegacyMicDevice = false
             rd = 0; wr = 0; count = 0; primed = false; started = false
             let oldQ = q; q = nil
             lock.unlock()
+
             if let prev = prevSaved {
                 _ = Self.setDefaultInput(prev)
                 print("[mic] Restored previous macOS microphone input")
             }
             if let oldQ { aq.async { AudioQueueDispose(oldQ, true) } }
+        } else {
+            lock.unlock()
         }
     }
 
@@ -8543,6 +8562,8 @@ final class MicOut {
 
     func restoreDefaultInput() {
         lock.lock()
+        shutDown = true
+        sessionGen &+= 1
         setShmActiveLocked(false)
         let prev = savedInputDevice
         savedInputDevice = nil
@@ -8594,7 +8615,6 @@ final class MicOut {
         u32[7] = 0
         a64[6].store(DispatchTime.now().uptimeNanoseconds, ordering: .releasing)
         a32[6].store(1, ordering: .releasing)
-        Self.shmActiveAddr.store(UInt(bitPattern: base + 24), ordering: .releasing)
         shmFd = fd
         shmBase = base
     }
@@ -8604,7 +8624,6 @@ final class MicOut {
         let a32 = base.assumingMemoryBound(to: Atomic<UInt32>.self)
         a32[6].store(active ? 1 : 0, ordering: .releasing)
         if !active {
-            Self.shmActiveAddr.store(0, ordering: .releasing)
             munmap(base, shmTotalBytes)
             Darwin.close(shmFd)
             shmBase = nil
@@ -11415,15 +11434,18 @@ native.onConnect = { [prev = native.onConnect] in AdaptiveRelease.shared.reset()
 atexit { alvr.stop(); VRRecorder.shared.stopSync(); MicOut.shared.restoreDefaultInput() }
 signal(SIGTERM, SIG_IGN)
 signal(SIGINT, SIG_IGN)
-let termSignalSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: DispatchQueue.global(qos: .userInitiated))
-let intSignalSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: DispatchQueue.global(qos: .userInitiated))
+let shutdownQueue = DispatchQueue(label: "vr.shutdown", qos: .userInitiated)
+var shuttingDown = false
 let handleShutdownSignal: @Sendable () -> Void = {
-    MicOut.markShmInactiveOnSignal()
+    guard !shuttingDown else { return }
+    shuttingDown = true
+    MicOut.shared.restoreDefaultInput()
     alvr.stop()
     VRRecorder.shared.stopSync()
-    MicOut.shared.restoreDefaultInput()
     _exit(0)
 }
+let termSignalSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: shutdownQueue)
+let intSignalSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: shutdownQueue)
 termSignalSource.setEventHandler(handler: handleShutdownSignal)
 intSignalSource.setEventHandler(handler: handleShutdownSignal)
 termSignalSource.resume()
