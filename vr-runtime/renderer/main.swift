@@ -96,6 +96,188 @@ let SW = EYE * 2, SH = EYE_H                          // lo que dibuja el juego 
 let W = FOVEA.on ? round16(Double(EYE) * FOVEA.ratio(0.5)) * 2 : SW   // lo que se codifica y se manda
 let H = FOVEA.on ? round16(Double(EYE_H) * FOVEA.ratio(FOVEA.cy)) : SH
 
+/// Watches a config file and its parent directory via kqueue vnode events to eliminate 1 Hz lstat polling.
+final class VnodeWatcher: @unchecked Sendable {
+    private let path: String
+    private let dirPath: String
+    private let queue = DispatchQueue(label: "vr.vnode.watch", qos: .utility)
+    private let lock = NSLock()
+    private var fileSource: DispatchSourceFileSystemObject?
+    private var dirSource: DispatchSourceFileSystemObject?
+    private var fileInode: UInt64 = 0
+    private var dirty = true
+    private var active = false
+
+    init(path: String) {
+        self.path = path
+        let parent = (path as NSString).deletingLastPathComponent
+        self.dirPath = parent.isEmpty ? "." : parent
+        setupWatchers()
+    }
+
+    deinit {
+        fileSource?.cancel()
+        dirSource?.cancel()
+    }
+
+    func markDirty() {
+        lock.lock()
+        dirty = true
+        lock.unlock()
+    }
+
+    func takeDirty() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if !active { return true }
+        let d = dirty
+        dirty = false
+        return d
+    }
+
+    private func setupWatchers() {
+        let dirFd = Darwin.open(dirPath, O_EVTONLY)
+        if dirFd >= 0 {
+            let src = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: dirFd,
+                eventMask: [.write, .rename, .delete, .revoke],
+                queue: queue
+            )
+            src.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.markDirty()
+                self.rearmFileWatcherIfNeeded()
+            }
+            src.setCancelHandler { Darwin.close(dirFd) }
+            lock.lock()
+            dirSource = src
+            active = true
+            lock.unlock()
+            src.resume()
+        }
+        armFileWatcher()
+    }
+
+    private func currentInode() -> UInt64 {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return 0 }
+        return UInt64(st.st_ino)
+    }
+
+    private func rearmFileWatcherIfNeeded() {
+        let ino = currentInode()
+        lock.lock()
+        let needsRearm = (fileSource == nil && ino != 0) || (ino != 0 && ino != fileInode)
+        lock.unlock()
+        if needsRearm {
+            armFileWatcher()
+        }
+    }
+
+    private func armFileWatcher() {
+        let fd = Darwin.open(path, O_EVTONLY)
+        guard fd >= 0 else {
+            lock.lock()
+            let old = fileSource
+            fileSource = nil
+            fileInode = 0
+            lock.unlock()
+            old?.cancel()
+            return
+        }
+        var st = stat()
+        let ino: UInt64 = fstat(fd, &st) == 0 ? UInt64(st.st_ino) : 0
+        let src = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .extend, .attrib, .rename, .delete, .revoke],
+            queue: queue
+        )
+        src.setEventHandler { [weak self, weak src] in
+            guard let self else { return }
+            self.markDirty()
+            if let flags = src?.data, flags.contains(.rename) || flags.contains(.delete) || flags.contains(.revoke) {
+                self.armFileWatcher()
+            }
+        }
+        src.setCancelHandler { Darwin.close(fd) }
+        lock.lock()
+        let old = fileSource
+        fileSource = src
+        fileInode = ino
+        active = true
+        lock.unlock()
+        old?.cancel()
+        src.resume()
+    }
+}
+
+/// Checks whether any running process executable path or argv contains `needle` via proc_listpids + KERN_PROCARGS2.
+func processRunningMatching(_ needle: String, caseInsensitive: Bool = false) -> Bool {
+    let target = caseInsensitive ? needle.lowercased() : needle
+    let byteCount = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+    guard byteCount > 0 else { return false }
+    let cap = Int(byteCount) / MemoryLayout<pid_t>.stride + 64
+    var pids = [pid_t](repeating: 0, count: cap)
+    let actualBytes = pids.withUnsafeMutableBytes { buf -> Int32 in
+        proc_listpids(UInt32(PROC_ALL_PIDS), 0, buf.baseAddress, Int32(buf.count))
+    }
+    guard actualBytes > 0 else { return false }
+    let count = Int(actualBytes) / MemoryLayout<pid_t>.stride
+
+    var argMax: Int32 = 0
+    var argMaxSize = MemoryLayout<Int32>.size
+    var mibArgMax: [Int32] = [CTL_KERN, KERN_ARGMAX]
+    if sysctl(&mibArgMax, 2, &argMax, &argMaxSize, nil, 0) != 0 || argMax <= 0 {
+        argMax = 262_144
+    }
+    var argBuf = [UInt8](repeating: 0, count: min(Int(argMax), 262_144))
+    var pathBuf = [CChar](repeating: 0, count: 4096)
+
+    for i in 0..<count {
+        let pid = pids[i]
+        guard pid > 0 else { continue }
+        var size = argBuf.count
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        let ok = argBuf.withUnsafeMutableBytes { raw in
+            sysctl(&mib, 3, raw.baseAddress, &size, nil, 0) == 0
+        }
+        if ok && size > MemoryLayout<Int32>.size {
+            let matched = argBuf.withUnsafeBytes { raw -> Bool in
+                let argc = raw.loadUnaligned(fromByteOffset: 0, as: Int32.self)
+                let bytes = raw.bindMemory(to: UInt8.self)
+                var pos = MemoryLayout<Int32>.size
+                let end = min(size, bytes.count)
+                func nextCString() -> String? {
+                    while pos < end && bytes[pos] == 0 { pos += 1 }
+                    guard pos < end else { return nil }
+                    let start = pos
+                    while pos < end && bytes[pos] != 0 { pos += 1 }
+                    let s = String(decoding: bytes[start..<pos], as: UTF8.self)
+                    pos += 1
+                    return s
+                }
+                if let execPath = nextCString() {
+                    let hay = caseInsensitive ? execPath.lowercased() : execPath
+                    if hay.contains(target) { return true }
+                }
+                var seenArgs: Int32 = 0
+                while seenArgs < max(0, argc), let arg = nextCString() {
+                    seenArgs += 1
+                    let hay = caseInsensitive ? arg.lowercased() : arg
+                    if hay.contains(target) { return true }
+                }
+                return false
+            }
+            if matched { return true }
+        } else if proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count)) > 0 {
+            let p = String(cString: pathBuf)
+            let hay = caseInsensitive ? p.lowercased() : p
+            if hay.contains(target) { return true }
+        }
+    }
+    return false
+}
+
 /// Achica el borde de cada ojo (foveated encoding) en la GPU: de la imagen completa (con mipmaps, para que lo
 /// achicado no titile) a la imagen codificada
 final class Foveator {
@@ -109,6 +291,10 @@ final class Foveator {
     let eyesNv12Pipe: MTLComputePipelineState, sbsNv12Pipe: MTLComputePipelineState, bgraNv12Pipe: MTLComputePipelineState, fovNv12Pipe: MTLComputePipelineState
     let eyesBinFovNv12Pipe: MTLComputePipelineState, sbsBinFovNv12Pipe: MTLComputePipelineState
     let cache: CVMetalTextureCache
+    private static let nv12WriteAttrs = [kCVMetalTextureUsage as String: MTLTextureUsage.shaderWrite.rawValue] as CFDictionary
+    private let texCacheLock = NSLock()
+    private var nv12TexCache: [IOSurfaceID: (w: Int, h: Int, y: MTLTexture, uv: MTLTexture)] = [:]
+    private var bgraTexCache: [IOSurfaceID: (w: Int, h: Int, tex: MTLTexture)] = [:]
     private var binKey: SIMD4<Int> = .zero
     private var bxLBuf: MTLBuffer?, bxRBuf: MTLBuffer?, byBuf: MTLBuffer?
     private var src: MTLTexture?
@@ -698,13 +884,9 @@ final class Foveator {
             if let sTex = sTexForBin,
                let bins = useBinFov ? ensureBinTables(srcEyeW: ew, srcEyeH: eh, outEyeW: outW / 2, outH: outH) : nil,
                useBinFov {
-                let writeAttrs = [kCVMetalTextureUsage as String: MTLTextureUsage.shaderWrite.rawValue] as CFDictionary
-                var cvtY: CVMetalTexture?, cvtUV: CVMetalTexture?
-                let ry = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .r8Unorm, outW, outH, 0, &cvtY)
-                let ruv = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .rg8Unorm, outW / 2, outH / 2, 1, &cvtUV)
-                if ry == kCVReturnSuccess, ruv == kCVReturnSuccess, let cy = cvtY, let cuv = cvtUV,
-                   let ty = CVMetalTextureGetTexture(cy), let tuv = CVMetalTextureGetTexture(cuv),
+                if let nv12 = nv12Textures(for: pb, outW: outW, outH: outH),
                    let cb = queue.makeCommandBuffer() {
+                    let ty = nv12.y, tuv = nv12.uv
                     if let waitEvent, waitValue > 0 { cb.encodeWaitForEvent(waitEvent, value: waitValue) }
                     var bArgs = BinFovArgs(eyeW: UInt32(outW / 2), eyeH: UInt32(outH),
                                            srcEyeW: UInt32(ew), srcEyeH: UInt32(eh),
@@ -718,7 +900,7 @@ final class Foveator {
                         ce.setBuffer(bins.2, offset: 0, index: 2)
                         ce.setBytes(&bArgs, length: MemoryLayout<BinFovArgs>.stride, index: 3)
                     }
-                    let keepRefs: [AnyObject] = [cy, cuv, sTex]
+                    let keepRefs: [AnyObject] = nv12.keep + [sTex]
                     if let onComplete {
                         cb.addCompletedHandler { [weak self] doneCb in
                             withExtendedLifetime(keepRefs) { }
@@ -749,13 +931,9 @@ final class Foveator {
             }
             let srcSample: MTLTexture? = (src.pixelFormat == view) ? src : src.makeTextureView(pixelFormat: view)
             if !useBinFov, let sTex = srcSample {
-                let writeAttrs = [kCVMetalTextureUsage as String: MTLTextureUsage.shaderWrite.rawValue] as CFDictionary
-                var cvtY: CVMetalTexture?, cvtUV: CVMetalTexture?
-                let ry = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .r8Unorm, outW, outH, 0, &cvtY)
-                let ruv = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .rg8Unorm, outW / 2, outH / 2, 1, &cvtUV)
-                if ry == kCVReturnSuccess, ruv == kCVReturnSuccess, let cy = cvtY, let cuv = cvtUV,
-                   let ty = CVMetalTextureGetTexture(cy), let tuv = CVMetalTextureGetTexture(cuv),
+                if let nv12 = nv12Textures(for: pb, outW: outW, outH: outH),
                    let cb = queue.makeCommandBuffer() {
+                    let ty = nv12.y, tuv = nv12.uv
                     if let waitEvent, waitValue > 0 { cb.encodeWaitForEvent(waitEvent, value: waitValue) }
                     var dims = SIMD4<UInt32>(UInt32(ew), UInt32(eh), UInt32(sTex.width), UInt32(sTex.height))
                     var isLin: UInt32 = isLinearPixelFormat(sTex.pixelFormat) ? 1 : 0
@@ -766,7 +944,7 @@ final class Foveator {
                         ce.setBytes(&dims, length: 16, index: 0)
                         ce.setBytes(&isLin, length: 4, index: 1)
                     }
-                    let keepRefs: [AnyObject] = [cy, cuv, sTex]
+                    let keepRefs: [AnyObject] = nv12.keep + [sTex]
                     if let onComplete {
                         cb.addCompletedHandler { [weak self] doneCb in
                             withExtendedLifetime(keepRefs) { }
@@ -818,6 +996,73 @@ final class Foveator {
             b.endEncoding()
         }
     }
+    func resetPixelBufferTextureCache() {
+        texCacheLock.lock()
+        nv12TexCache.removeAll(keepingCapacity: true)
+        bgraTexCache.removeAll(keepingCapacity: true)
+        texCacheLock.unlock()
+    }
+
+    private func nv12Textures(for pb: CVPixelBuffer, outW: Int, outH: Int) -> (y: MTLTexture, uv: MTLTexture, keep: [AnyObject])? {
+        if let surf = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() {
+            let sid = IOSurfaceGetID(surf)
+            texCacheLock.lock()
+            if let hit = nv12TexCache[sid], hit.w == outW, hit.h == outH {
+                texCacheLock.unlock()
+                return (hit.y, hit.uv, [pb, hit.y, hit.uv])
+            }
+            texCacheLock.unlock()
+            let dy = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: outW, height: outH, mipmapped: false)
+            dy.storageMode = .shared
+            dy.usage = [.shaderWrite]
+            let duv = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg8Unorm, width: outW / 2, height: outH / 2, mipmapped: false)
+            duv.storageMode = .shared
+            duv.usage = [.shaderWrite]
+            if let ty = dev.makeTexture(descriptor: dy, iosurface: surf, plane: 0),
+               let tuv = dev.makeTexture(descriptor: duv, iosurface: surf, plane: 1) {
+                texCacheLock.lock()
+                if nv12TexCache.count >= 16 { nv12TexCache.removeAll(keepingCapacity: true) }
+                nv12TexCache[sid] = (outW, outH, ty, tuv)
+                texCacheLock.unlock()
+                return (ty, tuv, [pb, ty, tuv])
+            }
+        }
+        var cvtY: CVMetalTexture?, cvtUV: CVMetalTexture?
+        let ry = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, Self.nv12WriteAttrs, .r8Unorm, outW, outH, 0, &cvtY)
+        let ruv = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, Self.nv12WriteAttrs, .rg8Unorm, outW / 2, outH / 2, 1, &cvtUV)
+        guard ry == kCVReturnSuccess, ruv == kCVReturnSuccess, let cy = cvtY, let cuv = cvtUV,
+              let ty = CVMetalTextureGetTexture(cy), let tuv = CVMetalTextureGetTexture(cuv) else {
+            return nil
+        }
+        return (ty, tuv, [cy, cuv])
+    }
+
+    private func bgraTexture(for pb: CVPixelBuffer, outW: Int, outH: Int) -> (tex: MTLTexture, keep: [AnyObject])? {
+        if let surf = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() {
+            let sid = IOSurfaceGetID(surf)
+            texCacheLock.lock()
+            if let hit = bgraTexCache[sid], hit.w == outW, hit.h == outH {
+                texCacheLock.unlock()
+                return (hit.tex, [pb, hit.tex])
+            }
+            texCacheLock.unlock()
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: outW, height: outH, mipmapped: false)
+            td.storageMode = .shared
+            td.usage = [.renderTarget, .shaderWrite, .shaderRead]
+            if let tex = dev.makeTexture(descriptor: td, iosurface: surf, plane: 0) {
+                texCacheLock.lock()
+                if bgraTexCache.count >= 16 { bgraTexCache.removeAll(keepingCapacity: true) }
+                bgraTexCache[sid] = (outW, outH, tex)
+                texCacheLock.unlock()
+                return (tex, [pb, tex])
+            }
+        }
+        var cvt: CVMetalTexture?
+        let cr = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .bgra8Unorm, outW, outH, 0, &cvt)
+        guard cr == kCVReturnSuccess, let c = cvt, let dst = CVMetalTextureGetTexture(c) else { return nil }
+        return (dst, [c])
+    }
+
     private var eyeView: [MTLTexture?] = [nil, nil]
     /// store: formato de la imagen de cada ojo · view: cómo se lee (sin pasar de sRGB a lineal) · fill: la llena (en cb)
     /// inMode: memoria de la imagen de cada ojo (compartida si la llena la CPU; privada si la llena la GPU)
@@ -847,22 +1092,17 @@ final class Foveator {
         var dstY: MTLTexture? = nil
         var dstUV: MTLTexture? = nil
         if isNv12 {
-            let writeAttrs = [kCVMetalTextureUsage as String: MTLTextureUsage.shaderWrite.rawValue] as CFDictionary
-            var cvtY: CVMetalTexture?, cvtUV: CVMetalTexture?
-            let ry = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .r8Unorm, outW, outH, 0, &cvtY)
-            let ruv = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .rg8Unorm, outW / 2, outH / 2, 1, &cvtUV)
-            guard let cy = cvtY, let cuv = cvtUV,
-                  let ty = CVMetalTextureGetTexture(cy), let tuv = CVMetalTextureGetTexture(cuv) else {
-                fail("la imagen NV12 a codificar no se pudo usar en la GPU (\(ry)/\(ruv))"); return false
+            guard let nv12 = nv12Textures(for: pb, outW: outW, outH: outH) else {
+                fail("la imagen NV12 a codificar no se pudo usar en la GPU"); return false
             }
-            dstY = ty; dstUV = tuv
-            keepRefs = [cy, cuv]
+            dstY = nv12.y; dstUV = nv12.uv
+            keepRefs = nv12.keep
         } else {
-            var cvt: CVMetalTexture?
-            let cr = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .bgra8Unorm, outW, outH, 0, &cvt)
-            guard let c = cvt, let dst = CVMetalTextureGetTexture(c) else { fail("la imagen a codificar no se pudo usar en la GPU (\(cr))"); return false }
-            dstBgra = dst
-            keepRefs = [c]
+            guard let bgra = bgraTexture(for: pb, outW: outW, outH: outH) else {
+                fail("la imagen a codificar no se pudo usar en la GPU"); return false
+            }
+            dstBgra = bgra.tex
+            keepRefs = bgra.keep
         }
 
         // Blitted inputs can be released after the copy. Direct eye views
@@ -3153,11 +3393,13 @@ final class GameProfiles {
     private(set) var activeK = 1.0         // campo de visión del juego abierto (lo que se le pidió)
     private var autoN = 0, autoFps = 0.0, autoGame = 0.0, autoHz = 0.0, autoSince = 0.0
     private var mtime: Date?
+    private let watcher = VnodeWatcher(path: "perfiles_juegos.json")
     /// Juegos que solo muestran sus controles y punteros con controles de Vive (vale si no se eligió otra cosa)
     static let viveByDefault: Set<String> = ["Kayak VR"]
     init() { reload() }
     /// Lee el archivo si cambió (VRmin Host también lo edita, desde sus Ajustes)
     private func reload() {
+        guard watcher.takeDirty() else { return }
         let t = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
         guard t != mtime else { return }
         mtime = t
@@ -3166,6 +3408,7 @@ final class GameProfiles {
     private func save() {
         if let d = try? JSONEncoder().encode(data) { try? d.write(to: file) }
         mtime = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
+        watcher.markDirty()
     }
     /// Lo que vale para un juego: lo de todos los juegos con lo suyo encima
     func effective(_ key: String) -> (scale: Double, auto: Bool, fovk: Double, index: Bool, vive: Bool) {
@@ -3391,9 +3634,11 @@ final class GameLink {
                 kCVPixelBufferHeightKey as String: height,
                 kCVPixelBufferMetalCompatibilityKey as String: true,
                 kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
+            let poolAttrs: [String: Any] = [kCVPixelBufferPoolMinimumBufferCountKey as String: 4]
             var np: CVPixelBufferPool?
-            if CVPixelBufferPoolCreate(nil, nil, nv12Attrs as CFDictionary, &np) == kCVReturnSuccess {
+            if CVPixelBufferPoolCreate(nil, poolAttrs as CFDictionary, nv12Attrs as CFDictionary, &np) == kCVReturnSuccess {
                 nv12Pool = np; nv12PoolW = width; nv12PoolH = height
+                Foveator.shared?.resetPixelBufferTextureCache()
             }
         }
         guard let np = nv12Pool else { return nil }
@@ -3412,8 +3657,9 @@ final class GameLink {
             kCVPixelBufferHeightKey as String: H,
             kCVPixelBufferMetalCompatibilityKey as String: true,
             kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
+        let poolAttrs: [String: Any] = [kCVPixelBufferPoolMinimumBufferCountKey as String: 4]
         var p: CVPixelBufferPool?
-        CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &p)
+        CVPixelBufferPoolCreate(nil, poolAttrs as CFDictionary, attrs as CFDictionary, &p)
         pool = p
         _ = nv12Buffer(width: W, height: H)
     }
@@ -4443,6 +4689,14 @@ final class AudioTap {
     var questConnected: () -> Bool = { false }
     private let ioQueue = DispatchQueue(label: "audio-io", qos: .userInteractive)
     private let sendQueue = DispatchQueue(label: "audio-send", qos: .userInteractive)
+    private let caQueue = DispatchQueue(label: "vr.audio.ca", qos: .utility)
+    private let procCacheLock = NSLock()
+    private var wineProcsDirty = true
+    private var selfProcsDirty = true
+    private var cachedWineProcs: [AudioObjectID] = []
+    private var cachedSelfProcs: [AudioObjectID] = []
+    private var procListenerInstalled = false
+    private var procListenerBlock: AudioObjectPropertyListenerBlock?
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
@@ -4519,7 +4773,56 @@ final class AudioTap {
         return out.sorted()
     }
 
+    private func installProcessListListener() {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            self.procCacheLock.lock()
+            self.wineProcsDirty = true
+            self.selfProcsDirty = true
+            self.procCacheLock.unlock()
+        }
+        let st = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, caQueue, block)
+        procCacheLock.lock()
+        procListenerInstalled = (st == noErr)
+        if st == noErr { procListenerBlock = block }
+        procCacheLock.unlock()
+    }
+
+    private func cachedWineProcesses() -> [AudioObjectID] {
+        procCacheLock.lock()
+        let needRefresh = wineProcsDirty || !procListenerInstalled
+        let existing = cachedWineProcs
+        procCacheLock.unlock()
+        guard needRefresh else { return existing }
+        let updated = wineProcesses()
+        procCacheLock.lock()
+        cachedWineProcs = updated
+        wineProcsDirty = false
+        procCacheLock.unlock()
+        return updated
+    }
+
+    private func cachedSelfAudioProcesses() -> [AudioObjectID] {
+        procCacheLock.lock()
+        let needRefresh = selfProcsDirty || !procListenerInstalled
+        let existing = cachedSelfProcs
+        procCacheLock.unlock()
+        guard needRefresh else { return existing }
+        let updated = selfAudioProcesses()
+        procCacheLock.lock()
+        cachedSelfProcs = updated
+        selfProcsDirty = false
+        procCacheLock.unlock()
+        return updated
+    }
+
     func start() {
+        installProcessListListener()
         Thread.detachNewThread { [self] in
             var lastKey = ""
             var tick = 0
@@ -4539,8 +4842,8 @@ final class AudioTap {
                     let wantGlobal = (!inVRGame && DESK_AUDIO != 0 && deskActive()) || (inVRGame && DESK_AUDIO != 0 && !Vigia.shared.on)
                     let wantVRGameAudio = inVRGame && gameEnabled && !Vigia.shared.on
                     let wantRecAudio = inVRGame && VRRecorder.shared.wantsGameAudio && !Vigia.shared.on
-                    let procs = wantGlobal ? [] : ((wantVRGameAudio || wantRecAudio) ? wineProcesses() : [])   // (Modo Centinela: el sonido queda en la Mac)
-                    let exclude = wantGlobal ? selfAudioProcesses() : []
+                    let procs = wantGlobal ? [] : ((wantVRGameAudio || wantRecAudio) ? cachedWineProcesses() : [])   // (Modo Centinela: el sonido queda en la Mac)
+                    let exclude = wantGlobal ? cachedSelfAudioProcesses() : []
                     let mute = wantGlobal ? DESK_AUDIO == 1 : (wantVRGameAudio ? gameMute : false)
                     let key = "\(wantGlobal)|\(mute)|\(procs)|\(exclude)"
                     if key != lastKey {
@@ -6197,13 +6500,7 @@ final class Lobby {
     private func setStatus(_ s: String) { lock.lock(); status = s; lock.unlock() }
 
     private func steamRunning() -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-if", "^c:\\\\program files \\(x86\\)\\\\steam\\\\steam\\.exe"]   // (el steam.exe de verdad: ver steam_abierto en entorno.sh)
-        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return false }
-        p.waitUntilExit()
-        return p.terminationStatus == 0
+        processRunningMatching("c:\\program files (x86)\\steam\\steam.exe", caseInsensitive: true)
     }
 
     private func runScript(_ name: String, _ args: [String]) -> Bool {
@@ -6991,16 +7288,41 @@ final class NativeLink {
         lock.unlock()
         sendQueue.async { [self] in
             var len = UInt32(p.count).bigEndian
-            var buf = Data(bytes: &len, count: 4)
-            buf.append(p)
-            let ok = buf.withUnsafeBytes { raw -> Bool in
-                var off = 0
-                while off < raw.count {
-                    let n = Darwin.send(f, raw.baseAddress! + off, raw.count - off, 0)
-                    if n <= 0 { return false }
-                    off += n
+            let ok = withUnsafeMutableBytes(of: &len) { hdrRaw -> Bool in
+                p.withUnsafeBytes { bodyRaw -> Bool in
+                    let hdrPtr = hdrRaw.baseAddress!
+                    let bodyPtr = bodyRaw.baseAddress
+                    let total = 4 + bodyRaw.count
+                    var sent = 0
+                    var iov = [iovec(), iovec()]
+                    while sent < total {
+                        var iovCnt: Int32 = 0
+                        if sent < 4 {
+                            let hdrRem = 4 - sent
+                            iov[0] = iovec(iov_base: hdrPtr.advanced(by: sent), iov_len: hdrRem)
+                            iovCnt = 1
+                            if bodyRaw.count > 0, let bodyPtr {
+                                iov[1] = iovec(iov_base: UnsafeMutableRawPointer(mutating: bodyPtr), iov_len: bodyRaw.count)
+                                iovCnt = 2
+                            }
+                        } else if let bodyPtr {
+                            let bodyOff = sent - 4
+                            iov[0] = iovec(iov_base: UnsafeMutableRawPointer(mutating: bodyPtr.advanced(by: bodyOff)), iov_len: bodyRaw.count - bodyOff)
+                            iovCnt = 1
+                        } else {
+                            return false
+                        }
+                        let n = iov.withUnsafeMutableBufferPointer { Darwin.writev(f, $0.baseAddress, iovCnt) }
+                        if n > 0 {
+                            sent += n
+                        } else if n < 0 && errno == EINTR {
+                            continue
+                        } else {
+                            return false
+                        }
+                    }
+                    return true
                 }
-                return true
             }
             lock.lock(); pending -= size
             let ask = needKey && !keyAsked && pending < 1_000_000 && fd == f
@@ -7102,6 +7424,7 @@ final class NativeLink {
                 }
                 if c < 0 { continue }
                 setsockopt(c, Int32(IPPROTO_TCP), TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+                setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
                 var big: Int32 = 4 << 20
                 setsockopt(c, SOL_SOCKET, SO_SNDBUF, &big, socklen_t(MemoryLayout<Int32>.size))
                 // Quest apagado o fuera de alcance: sin respuesta, macOS seguía reintentando más de medio minuto antes de
@@ -7397,6 +7720,7 @@ final class VRRecorder {
     var onRequestResend: () -> Void = { }
 
     private let configFile = "recording-config.json"
+    private let configWatcher = VnodeWatcher(path: "recording-config.json")
 
     private init() {
         loadConfigFile()
@@ -7625,7 +7949,8 @@ final class VRRecorder {
     }
 
     func pollConfigFile(allowCommands: Bool = true) {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: configFile)),
+        guard configWatcher.takeDirty(),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: configFile)),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         var pendingCmd: String? = nil
         var changed = false
@@ -8924,6 +9249,7 @@ final class OverlayConfig {
     static let shared = OverlayConfig()
     private let lock = NSLock()
     private var lastMtime: Date?
+    private let watcher = VnodeWatcher(path: "overlay-config.json")
     private var enabled = true
     private var watchEnabled = true
     private var watchHand = 0            // 0 = left wrist, 1 = right wrist
@@ -8944,6 +9270,7 @@ final class OverlayConfig {
     }
 
     func pollConfigFile() {
+        guard watcher.takeDirty() else { return }
         let path = "overlay-config.json"
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
               let mtime = attrs[.modificationDate] as? Date else { return }
@@ -8990,6 +9317,7 @@ final class OverlayConfig {
         ]
         if let data = try? JSONSerialization.data(withJSONObject: d, options: [.sortedKeys]) {
             try? data.write(to: URL(fileURLWithPath: "overlay-config.json"), options: .atomic)
+            watcher.markDirty()
         }
         lock.unlock()
         var hostMsg = d
@@ -11186,6 +11514,7 @@ final class ALVRLink {
     private var _displayName = ""
     private var _peerIP = ""
     private var lastCmdMtime: Date?
+    private let cmdWatcher = VnodeWatcher(path: "alvr-connect.json")
     private var pendingVideo = false
 
     var isConnected: Bool { lock.lock(); defer { lock.unlock() }; return _connected }
@@ -11369,6 +11698,7 @@ final class ALVRLink {
     }
 
     func pollCommandFile() {
+        guard cmdWatcher.takeDirty() else { return }
         let path = "alvr-connect.json"
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
               let mtime = attrs[.modificationDate] as? Date else { return }
@@ -11490,13 +11820,11 @@ let steamVRIdleTimer = DispatchSource.makeTimerSource(queue: DispatchQueue(label
 steamVRIdleTimer.schedule(deadline: .now() + 15, repeating: 15)
 steamVRIdleTimer.setEventHandler {
     let data = env["QVB_DATA"] ?? ""
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep"); p.arguments = ["-f", "vrserver\\.exe"]
-    p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-    var open = false
-    if (try? p.run()) != nil { p.waitUntilExit(); open = p.terminationStatus == 0 }
-    let solo = open && !data.isEmpty && !FileManager.default.fileExists(atPath: data + "/prefijo/drive_c/questvrbridge/.vigia_steamvr")
-    if !solo || native.isConnected { steamVRIdleSince = nil; return }
+    if native.isConnected || data.isEmpty { steamVRIdleSince = nil; return }
+    let hasWatchdog = FileManager.default.fileExists(atPath: data + "/prefijo/drive_c/questvrbridge/.vigia_steamvr")
+    if hasWatchdog { steamVRIdleSince = nil; return }
+    let open = processRunningMatching("vrserver.exe", caseInsensitive: true)
+    if !open { steamVRIdleSince = nil; return }
     if steamVRIdleSince == nil {
         steamVRIdleSince = Date()
         print("[steamvr] SteamVR abierto sin el Quest: se cierra en \(Int(steamVRIdleLimit / 60)) minutos si no se conecta")
