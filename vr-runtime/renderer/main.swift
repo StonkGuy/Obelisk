@@ -211,6 +211,214 @@ final class VnodeWatcher: @unchecked Sendable {
     }
 }
 
+/// Caches parsed contents of a toggle/config file in memory, refreshing only on VnodeWatcher kqueue events.
+private final class WatchedFileCache<T>: @unchecked Sendable {
+    private let path: String
+    private let watcher: VnodeWatcher
+    private let lock = NSLock()
+    private var value: T
+    private let parse: @Sendable (String?, T) -> T
+
+    init(path: String, initial: T, parse: @escaping @Sendable (String?, T) -> T) {
+        self.path = path
+        self.watcher = VnodeWatcher(path: path)
+        self.value = initial
+        self.parse = parse
+    }
+
+    func invalidate() {
+        watcher.markDirty()
+    }
+
+    func get() -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        if watcher.takeDirty() {
+            let txt = try? String(contentsOfFile: path, encoding: .utf8)
+            value = parse(txt, value)
+        }
+        return value
+    }
+}
+
+/// Reusable userspace RX buffer so 4-byte length headers and message bodies
+/// coalesce into single recv() syscalls without per-message buffer allocations.
+private final class BufferedIpcReader {
+    private var rxBuf: [UInt8]
+    private var rxPos = 0
+    private var rxEnd = 0
+    private var largeBuf: [UInt8] = []
+    private let nonBlocking: Bool
+
+    init(capacity: Int = 65536, nonBlocking: Bool = false) {
+        self.rxBuf = [UInt8](repeating: 0, count: max(64, capacity))
+        self.nonBlocking = nonBlocking
+    }
+
+    func readExact(_ fd: Int32, into dst: UnsafeMutablePointer<UInt8>, count: Int) -> Bool {
+        var got = 0
+        while got < count {
+            if rxPos < rxEnd {
+                let take = min(rxEnd - rxPos, count - got)
+                _ = rxBuf.withUnsafeBytes { raw in
+                    memcpy(dst + got, raw.baseAddress! + rxPos, take)
+                }
+                rxPos += take
+                got += take
+                continue
+            }
+            let rem = count - got
+            let n: Int
+            if rem >= rxBuf.count / 2 {
+                n = Darwin.recv(fd, dst + got, rem, 0)
+            } else {
+                n = rxBuf.withUnsafeMutableBytes { Darwin.recv(fd, $0.baseAddress!, $0.count, 0) }
+                if n > 0 {
+                    rxPos = 0
+                    rxEnd = n
+                    continue
+                }
+            }
+            if n > 0 {
+                got += n
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else if nonBlocking && n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                _ = poll(&pfd, 1, -1)
+                continue
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    func readTaggedFrame(_ fd: Int32, maxLen: Int) -> (tag: UInt8, body: Data)? {
+        while rxEnd - rxPos < 4 {
+            if !fillBuffer(fd, minBytes: 4) { return nil }
+        }
+        let len = rxBuf.withUnsafeBytes { raw -> Int in
+            let p = raw.baseAddress!.assumingMemoryBound(to: UInt8.self) + rxPos
+            return Int(p[0]) << 24 | Int(p[1]) << 16 | Int(p[2]) << 8 | Int(p[3])
+        }
+        rxPos += 4
+        guard len > 0 && len <= maxLen else { return nil }
+        if len <= rxBuf.count {
+            while rxEnd - rxPos < len {
+                if !fillBuffer(fd, minBytes: len) { return nil }
+            }
+            let tag = rxBuf[rxPos]
+            let body = len > 1
+                ? rxBuf.withUnsafeBytes { Data(bytes: $0.baseAddress! + rxPos + 1, count: len - 1) }
+                : Data()
+            rxPos += len
+            return (tag, body)
+        }
+        if largeBuf.count < len {
+            largeBuf = [UInt8](repeating: 0, count: len)
+        }
+        let ok = largeBuf.withUnsafeMutableBytes { raw -> Bool in
+            readExact(fd, into: raw.baseAddress!.assumingMemoryBound(to: UInt8.self), count: len)
+        }
+        guard ok else { return nil }
+        let tag = largeBuf[0]
+        let body = len > 1
+            ? largeBuf.withUnsafeBytes { Data(bytes: $0.baseAddress! + 1, count: len - 1) }
+            : Data()
+        return (tag, body)
+    }
+
+    func readLengthPrefixedData(_ fd: Int32, maxLen: Int) -> Data? {
+        while rxEnd - rxPos < 4 {
+            if !fillBuffer(fd, minBytes: 4) { return nil }
+        }
+        let len = rxBuf.withUnsafeBytes { raw -> Int in
+            let p = raw.baseAddress!.assumingMemoryBound(to: UInt8.self) + rxPos
+            return Int(p[0]) << 24 | Int(p[1]) << 16 | Int(p[2]) << 8 | Int(p[3])
+        }
+        rxPos += 4
+        guard len > 0 && len <= maxLen else { return nil }
+        if len <= rxBuf.count {
+            while rxEnd - rxPos < len {
+                if !fillBuffer(fd, minBytes: len) { return nil }
+            }
+            let d = rxBuf.withUnsafeBytes { Data(bytes: $0.baseAddress! + rxPos, count: len) }
+            rxPos += len
+            return d
+        }
+        var d = Data(count: len)
+        let ok = d.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+            return readExact(fd, into: base, count: len)
+        }
+        return ok ? d : nil
+    }
+
+    private func fillBuffer(_ fd: Int32, minBytes: Int) -> Bool {
+        if rxPos > 0 {
+            let rem = rxEnd - rxPos
+            if rem > 0 {
+                rxBuf.withUnsafeMutableBytes { raw in
+                    let b = raw.baseAddress!
+                    memmove(b, b + rxPos, rem)
+                }
+            }
+            rxPos = 0
+            rxEnd = rem
+        }
+        while rxEnd < minBytes {
+            let space = rxBuf.count - rxEnd
+            let n = rxBuf.withUnsafeMutableBytes { Darwin.recv(fd, $0.baseAddress! + rxEnd, space, 0) }
+            if n > 0 {
+                rxEnd += n
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else if nonBlocking && n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                _ = poll(&pfd, 1, -1)
+                continue
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+private func ipcWritevHeader(_ fd: Int32, header: UnsafePointer<UInt8>, headerCount: Int, payload: Data) {
+    payload.withUnsafeBytes { raw in
+        let hasPayload = raw.count > 0 && raw.baseAddress != nil
+        var iovs = (
+            iovec(iov_base: UnsafeMutableRawPointer(mutating: header), iov_len: headerCount),
+            hasPayload ? iovec(iov_base: UnsafeMutableRawPointer(mutating: raw.baseAddress), iov_len: raw.count) : iovec()
+        )
+        let count = hasPayload ? 2 : 1
+        withUnsafeMutableBytes(of: &iovs) { iovRaw in
+            let iovPtr = iovRaw.baseAddress!.assumingMemoryBound(to: iovec.self)
+            var idx = 0
+            while idx < count {
+                let n = Darwin.writev(fd, iovPtr.advanced(by: idx), Int32(count - idx))
+                if n > 0 {
+                    var rem = n
+                    while idx < count && rem >= iovPtr[idx].iov_len {
+                        rem -= iovPtr[idx].iov_len
+                        idx += 1
+                    }
+                    if idx < count && rem > 0 {
+                        iovPtr[idx].iov_base = iovPtr[idx].iov_base!.advanced(by: rem)
+                        iovPtr[idx].iov_len -= rem
+                    }
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+        }
+    }
+}
+
 /// Checks whether any running process executable path or argv contains `needle` via proc_listpids + KERN_PROCARGS2.
 func processRunningMatching(_ needle: String, caseInsensitive: Bool = false) -> Bool {
     let target = caseInsensitive ? needle.lowercased() : needle
@@ -300,13 +508,17 @@ final class Foveator {
         return 1.0 - sqrt(0.5 * max(0.0, 1.0 - x))
     }
     let dev: MTLDevice, queue: MTLCommandQueue, pipe: MTLRenderPipelineState, copyPipe: MTLRenderPipelineState, quadPipe: MTLRenderPipelineState, lut: MTLTexture, vdLut: MTLTexture
-    let eyesNv12Pipe: MTLComputePipelineState, sbsNv12Pipe: MTLComputePipelineState, bgraNv12Pipe: MTLComputePipelineState, fovNv12Pipe: MTLComputePipelineState
-    let eyesBinFovNv12Pipe: MTLComputePipelineState, sbsBinFovNv12Pipe: MTLComputePipelineState
+    let eyesNv12Pipe: MTLComputePipelineState, eyesNv12LinearPipe: MTLComputePipelineState
+    let sbsNv12Pipe: MTLComputePipelineState, sbsNv12LinearPipe: MTLComputePipelineState
+    let bgraNv12Pipe: MTLComputePipelineState, fovNv12Pipe: MTLComputePipelineState
+    let eyesBinFovNv12Pipe: MTLComputePipelineState, eyesBinFovNv12LinearPipe: MTLComputePipelineState
+    let sbsBinFovNv12Pipe: MTLComputePipelineState, sbsBinFovNv12LinearPipe: MTLComputePipelineState
     let cache: CVMetalTextureCache
     private static let nv12WriteAttrs = [kCVMetalTextureUsage as String: MTLTextureUsage.shaderWrite.rawValue] as CFDictionary
     private let texCacheLock = NSLock()
     private var nv12TexCache: [IOSurfaceID: (w: Int, h: Int, y: MTLTexture, uv: MTLTexture)] = [:]
     private var bgraTexCache: [IOSurfaceID: (w: Int, h: Int, tex: MTLTexture)] = [:]
+    private var nonSrgbViews: [ObjectIdentifier: MTLTexture] = [:]
     private var binKey: SIMD4<Int> = .zero
     private var binIsVD = false
     private var bxLBuf: MTLBuffer?, bxRBuf: MTLBuffer?, byBuf: MTLBuffer?
@@ -318,6 +530,7 @@ final class Foveator {
         let code = """
         #include <metal_stdlib>
         using namespace metal;
+        constant bool kIsLinear [[function_constant(0)]];
         struct FO { float4 pos [[position]]; };
         vertex FO fvert(uint vid [[vertex_id]]) {
             float2 p = float2(float((vid << 1) & 2), float(vid & 2));
@@ -416,79 +629,76 @@ final class Foveator {
         constexpr sampler box_sampler(coord::pixel, address::clamp_to_edge, filter::linear);
         static inline half3 eval_bin_pixel(texture2d<half, access::sample> src,
                                            uint b0, uint b1, uint b2, uint b3,
-                                           uint xOff, uint isLinear) {
+                                           uint xOff) {
             uint xmin = min(b0, b1);
             uint xmax = max(max(b0, b1), xmin + 1u);
             uint ymin = min(b2, b3);
             uint ymax = max(max(b2, b3), ymin + 1u);
             uint dx = xmax - xmin;
             uint dy = ymax - ymin;
-            float3 acc = float3(0.0f);
+            half3 acc = half3(0.0h);
             if (dx == 1u && dy == 1u) {
-                acc = sanitize_float3(float3(src.read(uint2(xOff + xmin, ymin)).rgb));
+                acc = sanitize_half3(src.read(uint2(xOff + xmin, ymin)).rgb);
             } else if (dx <= 4u && dy <= 4u) {
                 float xf = float(xOff + xmin);
                 float yf = float(ymin);
                 float x0 = xf + 0.5f * float(min(dx, 2u));
                 float y0 = yf + 0.5f * float(min(dy, 2u));
                 if (dx <= 2u && dy <= 2u) {
-                    acc = sanitize_float3(float3(src.sample(box_sampler, float2(x0, y0)).rgb));
+                    acc = sanitize_half3(src.sample(box_sampler, float2(x0, y0)).rgb);
                 } else if (dy <= 2u) {
                     float x1 = xf + 2.0f + 0.5f * float(dx - 2u);
-                    float3 s0 = sanitize_float3(float3(src.sample(box_sampler, float2(x0, y0)).rgb));
-                    float3 s1 = sanitize_float3(float3(src.sample(box_sampler, float2(x1, y0)).rgb));
-                    float wx0 = 2.0f / float(dx);
-                    acc = s0 * wx0 + s1 * (1.0f - wx0);
+                    half3 s0 = sanitize_half3(src.sample(box_sampler, float2(x0, y0)).rgb);
+                    half3 s1 = sanitize_half3(src.sample(box_sampler, float2(x1, y0)).rgb);
+                    half wx0 = half(2.0f / float(dx));
+                    acc = s0 * wx0 + s1 * (1.0h - wx0);
                 } else if (dx <= 2u) {
                     float y1 = yf + 2.0f + 0.5f * float(dy - 2u);
-                    float3 s0 = sanitize_float3(float3(src.sample(box_sampler, float2(x0, y0)).rgb));
-                    float3 s1 = sanitize_float3(float3(src.sample(box_sampler, float2(x0, y1)).rgb));
-                    float wy0 = 2.0f / float(dy);
-                    acc = s0 * wy0 + s1 * (1.0f - wy0);
+                    half3 s0 = sanitize_half3(src.sample(box_sampler, float2(x0, y0)).rgb);
+                    half3 s1 = sanitize_half3(src.sample(box_sampler, float2(x0, y1)).rgb);
+                    half wy0 = half(2.0f / float(dy));
+                    acc = s0 * wy0 + s1 * (1.0h - wy0);
                 } else {
                     float x1 = xf + 2.0f + 0.5f * float(dx - 2u);
                     float y1 = yf + 2.0f + 0.5f * float(dy - 2u);
-                    float3 s00 = sanitize_float3(float3(src.sample(box_sampler, float2(x0, y0)).rgb));
-                    float3 s10 = sanitize_float3(float3(src.sample(box_sampler, float2(x1, y0)).rgb));
-                    float3 s01 = sanitize_float3(float3(src.sample(box_sampler, float2(x0, y1)).rgb));
-                    float3 s11 = sanitize_float3(float3(src.sample(box_sampler, float2(x1, y1)).rgb));
-                    float wx0 = 2.0f / float(dx), wx1 = 1.0f - wx0;
-                    float wy0 = 2.0f / float(dy), wy1 = 1.0f - wy0;
-                    float3 r0 = s00 * wx0 + s10 * wx1;
-                    float3 r1 = s01 * wx0 + s11 * wx1;
+                    half3 s00 = sanitize_half3(src.sample(box_sampler, float2(x0, y0)).rgb);
+                    half3 s10 = sanitize_half3(src.sample(box_sampler, float2(x1, y0)).rgb);
+                    half3 s01 = sanitize_half3(src.sample(box_sampler, float2(x0, y1)).rgb);
+                    half3 s11 = sanitize_half3(src.sample(box_sampler, float2(x1, y1)).rgb);
+                    half wx0 = half(2.0f / float(dx)), wx1 = 1.0h - wx0;
+                    half wy0 = half(2.0f / float(dy)), wy1 = 1.0h - wy0;
+                    half3 r0 = s00 * wx0 + s10 * wx1;
+                    half3 r1 = s01 * wx0 + s11 * wx1;
                     acc = r0 * wy0 + r1 * wy1;
                 }
             } else {
-                uint xstep = max((dx + 3u) >> 2, 1u);
-                uint ystep = max((dy + 3u) >> 2, 1u);
-                uint count = 0u;
-                for (uint y = ymin; y < ymax; y += ystep) {
-                    for (uint x = xmin; x < xmax; x += xstep) {
-                        acc += sanitize_float3(float3(src.read(uint2(xOff + x, y)).rgb));
-                        ++count;
-                    }
-                }
-                acc *= (1.0f / float(max(count, 1u)));
+                float xf = float(xOff + xmin);
+                float yf = float(ymin);
+                float fx = float(dx), fy = float(dy);
+                float qx0 = xf + 0.25f * fx, qx1 = xf + 0.75f * fx;
+                float qy0 = yf + 0.25f * fy, qy1 = yf + 0.75f * fy;
+                half3 q00 = sanitize_half3(src.sample(box_sampler, float2(qx0, qy0)).rgb);
+                half3 q10 = sanitize_half3(src.sample(box_sampler, float2(qx1, qy0)).rgb);
+                half3 q01 = sanitize_half3(src.sample(box_sampler, float2(qx0, qy1)).rgb);
+                half3 q11 = sanitize_half3(src.sample(box_sampler, float2(qx1, qy1)).rgb);
+                acc = (q00 + q10 + q01 + q11) * 0.25h;
             }
-            half3 colour = half3(clamp(acc, 0.0f, 1.0f));
-            return isLinear != 0u ? to_srgb3(colour) : colour;
+            half3 colour = clamp(acc, half3(0.0h), half3(1.0h));
+            return kIsLinear ? to_srgb3(colour) : colour;
         }
         struct BinFovArgs {
             uint eyeW;
             uint eyeH;
             uint srcEyeW;
             uint srcEyeH;
-            uint isLinear;
-            uint pad;
         };
         kernel void eyes_bin_fov_nv12(texture2d<half, access::sample> eyeL [[texture(0)]],
                                       texture2d<half, access::sample> eyeR [[texture(1)]],
                                       texture2d<half, access::write> dstY [[texture(2)]],
                                       texture2d<half, access::write> dstUV [[texture(3)]],
-                                      device const uint *bxL [[buffer(0)]],
-                                      device const uint *bxR [[buffer(1)]],
-                                      device const uint *by [[buffer(2)]],
-                                      constant BinFovArgs &args [[buffer(3)]],
+                                      device const ushort *bxL [[buffer(0)]],
+                                      device const ushort *bxR [[buffer(1)]],
+                                      device const ushort *by [[buffer(2)]],
                                       uint2 gid [[thread_position_in_grid]]) {
             uint hw = dstUV.get_width(), hh = dstUV.get_height();
             if (gid.x >= hw || gid.y >= hh) return;
@@ -496,14 +706,14 @@ final class Foveator {
             uint eyeW = dstY.get_width() / 2u;
             bool rightEye = (x0 >= eyeW);
             uint ex0 = rightEye ? (x0 - eyeW) : x0;
-            device const uint *bx = rightEye ? bxR : bxL;
-            uint bx0 = bx[ex0], bx1 = bx[ex0 + 1u], bx2 = bx[ex0 + 2u];
-            uint by0 = by[y0], by1 = by[y0 + 1u], by2 = by[y0 + 2u];
+            device const ushort *bx = rightEye ? bxR : bxL;
+            uint bx0 = uint(bx[ex0]), bx1 = uint(bx[ex0 + 1u]), bx2 = uint(bx[ex0 + 2u]);
+            uint by0 = uint(by[y0]), by1 = uint(by[y0 + 1u]), by2 = uint(by[y0 + 2u]);
             texture2d<half, access::sample> src = rightEye ? eyeR : eyeL;
-            half3 c00 = eval_bin_pixel(src, bx0, bx1, by0, by1, 0u, args.isLinear);
-            half3 c10 = eval_bin_pixel(src, bx1, bx2, by0, by1, 0u, args.isLinear);
-            half3 c01 = eval_bin_pixel(src, bx0, bx1, by1, by2, 0u, args.isLinear);
-            half3 c11 = eval_bin_pixel(src, bx1, bx2, by1, by2, 0u, args.isLinear);
+            half3 c00 = eval_bin_pixel(src, bx0, bx1, by0, by1, 0u);
+            half3 c10 = eval_bin_pixel(src, bx1, bx2, by0, by1, 0u);
+            half3 c01 = eval_bin_pixel(src, bx0, bx1, by1, by2, 0u);
+            half3 c11 = eval_bin_pixel(src, bx1, bx2, by1, by2, 0u);
             dstY.write(half4(rgbToY709(c00), 0.0h, 0.0h, 1.0h), uint2(x0, y0));
             dstY.write(half4(rgbToY709(c10), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0));
             dstY.write(half4(rgbToY709(c01), 0.0h, 0.0h, 1.0h), uint2(x0, y0 + 1u));
@@ -514,9 +724,9 @@ final class Foveator {
         kernel void sbs_bin_fov_nv12(texture2d<half, access::sample> sbs [[texture(0)]],
                                      texture2d<half, access::write> dstY [[texture(1)]],
                                      texture2d<half, access::write> dstUV [[texture(2)]],
-                                     device const uint *bxL [[buffer(0)]],
-                                     device const uint *bxR [[buffer(1)]],
-                                     device const uint *by [[buffer(2)]],
+                                     device const ushort *bxL [[buffer(0)]],
+                                     device const ushort *bxR [[buffer(1)]],
+                                     device const ushort *by [[buffer(2)]],
                                      constant BinFovArgs &args [[buffer(3)]],
                                      uint2 gid [[thread_position_in_grid]]) {
             uint hw = dstUV.get_width(), hh = dstUV.get_height();
@@ -526,13 +736,13 @@ final class Foveator {
             bool rightEye = (x0 >= eyeW);
             uint ex0 = rightEye ? (x0 - eyeW) : x0;
             uint xOff = rightEye ? args.srcEyeW : 0u;
-            device const uint *bx = rightEye ? bxR : bxL;
-            uint bx0 = bx[ex0], bx1 = bx[ex0 + 1u], bx2 = bx[ex0 + 2u];
-            uint by0 = by[y0], by1 = by[y0 + 1u], by2 = by[y0 + 2u];
-            half3 c00 = eval_bin_pixel(sbs, bx0, bx1, by0, by1, xOff, args.isLinear);
-            half3 c10 = eval_bin_pixel(sbs, bx1, bx2, by0, by1, xOff, args.isLinear);
-            half3 c01 = eval_bin_pixel(sbs, bx0, bx1, by1, by2, xOff, args.isLinear);
-            half3 c11 = eval_bin_pixel(sbs, bx1, bx2, by1, by2, xOff, args.isLinear);
+            device const ushort *bx = rightEye ? bxR : bxL;
+            uint bx0 = uint(bx[ex0]), bx1 = uint(bx[ex0 + 1u]), bx2 = uint(bx[ex0 + 2u]);
+            uint by0 = uint(by[y0]), by1 = uint(by[y0 + 1u]), by2 = uint(by[y0 + 2u]);
+            half3 c00 = eval_bin_pixel(sbs, bx0, bx1, by0, by1, xOff);
+            half3 c10 = eval_bin_pixel(sbs, bx1, bx2, by0, by1, xOff);
+            half3 c01 = eval_bin_pixel(sbs, bx0, bx1, by1, by2, xOff);
+            half3 c11 = eval_bin_pixel(sbs, bx1, bx2, by1, by2, xOff);
             dstY.write(half4(rgbToY709(c00), 0.0h, 0.0h, 1.0h), uint2(x0, y0));
             dstY.write(half4(rgbToY709(c10), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0));
             dstY.write(half4(rgbToY709(c01), 0.0h, 0.0h, 1.0h), uint2(x0, y0 + 1u));
@@ -544,7 +754,6 @@ final class Foveator {
                                  texture2d<half, access::sample> eyeR [[texture(1)]],
                                  texture2d<half, access::write> dstY [[texture(2)]],
                                  texture2d<half, access::write> dstUV [[texture(3)]],
-                                 constant uint &isLinear [[buffer(0)]],
                                  uint2 gid [[thread_position_in_grid]]) {
             uint hw = dstUV.get_width(), hh = dstUV.get_height();
             if (gid.x >= hw || gid.y >= hh) return;
@@ -567,7 +776,7 @@ final class Foveator {
                 c00 = eyeL.sample(smp, u00).rgb; c10 = eyeL.sample(smp, u10).rgb;
                 c01 = eyeL.sample(smp, u01).rgb; c11 = eyeL.sample(smp, u11).rgb;
             }
-            if (isLinear != 0u) {
+            if (kIsLinear) {
                 c00 = to_srgb3(c00); c10 = to_srgb3(c10); c01 = to_srgb3(c01); c11 = to_srgb3(c11);
             } else {
                 c00 = clamp(sanitize_half3(c00), 0.0h, 1.0h); c10 = clamp(sanitize_half3(c10), 0.0h, 1.0h);
@@ -586,7 +795,6 @@ final class Foveator {
                                 texture2d<half, access::write> dstY [[texture(1)]],
                                 texture2d<half, access::write> dstUV [[texture(2)]],
                                 constant uint4 &dims [[buffer(0)]],
-                                constant uint &isLinear [[buffer(1)]],
                                 uint2 gid [[thread_position_in_grid]]) {
             uint hw = dstUV.get_width(), hh = dstUV.get_height();
             if (gid.x >= hw || gid.y >= hh) return;
@@ -608,7 +816,7 @@ final class Foveator {
             half3 c10 = sbs.sample(smp, float2(u1, v0)).rgb;
             half3 c01 = sbs.sample(smp, float2(u0, v1)).rgb;
             half3 c11 = sbs.sample(smp, float2(u1, v1)).rgb;
-            if (isLinear != 0u) {
+            if (kIsLinear) {
                 c00 = to_srgb3(c00); c10 = to_srgb3(c10); c01 = to_srgb3(c01); c11 = to_srgb3(c11);
             } else {
                 c00 = clamp(sanitize_half3(c00), 0.0h, 1.0h); c10 = clamp(sanitize_half3(c10), 0.0h, 1.0h);
@@ -681,12 +889,23 @@ final class Foveator {
             qd.colorAttachments[0].sourceRGBBlendFactor = .one; qd.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
             qd.colorAttachments[0].sourceAlphaBlendFactor = .one; qd.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
             quadPipe = try d.makeRenderPipelineState(descriptor: qd)
-            eyesNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "eyes_to_nv12")!)
-            sbsNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "sbs_to_nv12")!)
+            func makeLinearPair(_ name: String) throws -> (MTLComputePipelineState, MTLComputePipelineState) {
+                let c0 = MTLFunctionConstantValues()
+                var f = false
+                c0.setConstantValue(&f, type: .bool, index: 0)
+                let p0 = try d.makeComputePipelineState(function: lib.makeFunction(name: name, constantValues: c0))
+                let c1 = MTLFunctionConstantValues()
+                var t = true
+                c1.setConstantValue(&t, type: .bool, index: 0)
+                let p1 = try d.makeComputePipelineState(function: lib.makeFunction(name: name, constantValues: c1))
+                return (p0, p1)
+            }
+            (eyesNv12Pipe, eyesNv12LinearPipe) = try makeLinearPair("eyes_to_nv12")
+            (sbsNv12Pipe, sbsNv12LinearPipe) = try makeLinearPair("sbs_to_nv12")
             bgraNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "bgra_to_nv12")!)
             fovNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "ffov_nv12")!)
-            eyesBinFovNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "eyes_bin_fov_nv12")!)
-            sbsBinFovNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "sbs_bin_fov_nv12")!)
+            (eyesBinFovNv12Pipe, eyesBinFovNv12LinearPipe) = try makeLinearPair("eyes_bin_fov_nv12")
+            (sbsBinFovNv12Pipe, sbsBinFovNv12LinearPipe) = try makeLinearPair("sbs_bin_fov_nv12")
         } catch { print("ERROR (foveated encoding): \(error)"); return nil }
         let ld = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: 1024, height: 3, mipmapped: false)
         ld.usage = .shaderRead
@@ -763,37 +982,35 @@ final class Foveator {
         var eyeH: UInt32
         var srcEyeW: UInt32
         var srcEyeH: UInt32
-        var isLinear: UInt32
-        var pad: UInt32
     }
-    private func buildBinEdges(outDim: Int, srcDim: Int, center: Double) -> [UInt32] {
+    private func buildBinEdges(outDim: Int, srcDim: Int, center: Double) -> [UInt16] {
         let E = FOVEA.cumulative(center), tot = E.last ?? 1.0, n = E.count - 1
-        var edges = [UInt32](repeating: 0, count: outDim + 1)
+        var edges = [UInt16](repeating: 0, count: outDim + 1)
         var j = 0
-        var prev: UInt32 = 0
+        var prev: UInt16 = 0
         for i in 0...outDim {
             let e = (Double(i) / Double(max(outDim, 1))) * tot
             while j < n - 1 && E[j + 1] < e { j += 1 }
             let a = E[j], b = E[j + 1], k = b > a ? (e - a) / (b - a) : 0.0
             let t = (Double(j) + k) / Double(n)
-            var px = UInt32(max(0, min(srcDim, Int((t * Double(srcDim)).rounded(.down)))))
-            if i == outDim { px = UInt32(srcDim) }
+            var px = UInt16(max(0, min(srcDim, Int((t * Double(srcDim)).rounded(.down)))))
+            if i == outDim { px = UInt16(min(srcDim, Int(UInt16.max))) }
             if px < prev { px = prev }
             edges[i] = px
             prev = px
         }
         return edges
     }
-    private func buildVDBinEdges(outDim: Int, srcDim: Int) -> [UInt32] {
-        var edges = [UInt32](repeating: 0, count: outDim + 1)
-        var prev: UInt32 = 0
-        let maxInterior = UInt32(max(srcDim - 1, 0))
+    private func buildVDBinEdges(outDim: Int, srcDim: Int) -> [UInt16] {
+        var edges = [UInt16](repeating: 0, count: outDim + 1)
+        var prev: UInt16 = 0
+        let maxInterior = UInt16(max(srcDim - 1, 0))
         for i in 0...outDim {
             if i == outDim {
-                edges[i] = UInt32(max(srcDim, 0))
+                edges[i] = UInt16(min(max(srcDim, 0), Int(UInt16.max)))
             } else {
                 let t = Self.vdForward(Double(i) / Double(max(outDim, 1)))
-                var px = UInt32(min(max(0, Int((t * Double(srcDim)).rounded(.down))), Int(maxInterior)))
+                var px = UInt16(min(max(0, Int((t * Double(srcDim)).rounded(.down))), Int(maxInterior)))
                 if px < prev { px = prev }
                 edges[i] = px
                 prev = px
@@ -810,15 +1027,31 @@ final class Foveator {
         let bL = isVD ? buildVDBinEdges(outDim: outEyeW, srcDim: srcEyeW) : buildBinEdges(outDim: outEyeW, srcDim: srcEyeW, center: FOVEA.cx[0])
         let bR = isVD ? buildVDBinEdges(outDim: outEyeW, srcDim: srcEyeW) : buildBinEdges(outDim: outEyeW, srcDim: srcEyeW, center: FOVEA.cx[1])
         let bY = isVD ? buildVDBinEdges(outDim: outH, srcDim: srcEyeH) : buildBinEdges(outDim: outH, srcDim: srcEyeH, center: FOVEA.cy)
-        guard let bufL = dev.makeBuffer(bytes: bL, length: bL.count * 4, options: .storageModeShared),
-              let bufR = dev.makeBuffer(bytes: bR, length: bR.count * 4, options: .storageModeShared),
-              let bufY = dev.makeBuffer(bytes: bY, length: bY.count * 4, options: .storageModeShared) else {
+        guard let bufL = dev.makeBuffer(bytes: bL, length: bL.count * MemoryLayout<UInt16>.stride, options: .storageModeShared),
+              let bufR = dev.makeBuffer(bytes: bR, length: bR.count * MemoryLayout<UInt16>.stride, options: .storageModeShared),
+              let bufY = dev.makeBuffer(bytes: bY, length: bY.count * MemoryLayout<UInt16>.stride, options: .storageModeShared) else {
             return nil
         }
         binKey = key
         binIsVD = isVD
         bxLBuf = bufL; bxRBuf = bufR; byBuf = bufY
         return (bufL, bufR, bufY)
+    }
+    private func cachedNonSrgbView(for src: MTLTexture, targetFormat: MTLPixelFormat) -> MTLTexture? {
+        if src.pixelFormat == targetFormat { return src }
+        let key = ObjectIdentifier(src)
+        texCacheLock.lock()
+        if let hit = nonSrgbViews[key], hit.parent === src, hit.pixelFormat == targetFormat {
+            texCacheLock.unlock()
+            return hit
+        }
+        texCacheLock.unlock()
+        guard let view = src.makeTextureView(pixelFormat: targetFormat) else { return nil }
+        texCacheLock.lock()
+        if nonSrgbViews.count >= 16 { nonSrgbViews.removeAll(keepingCapacity: true) }
+        nonSrgbViews[key] = view
+        texCacheLock.unlock()
+        return view
     }
     private func isLinearPixelFormat(_ fmt: MTLPixelFormat) -> Bool {
         fmt == .rgba16Float || fmt == .rgba32Float || fmt == .bgra8Unorm_srgb || fmt == .rgba8Unorm_srgb
@@ -923,18 +1156,16 @@ final class Foveator {
         let useBinFov = fovActive && !VRRecorder.shared.isRecording
         if isNv12 && (!fovActive || useBinFov) && quads.isEmpty && fullCoverage && !needsMetalFX && (outW % 4 == 0) && (outH % 2 == 0)
             && src.usage.contains(.shaderRead) && (useBinFov || src.pixelFormat == view || src.usage.contains(.pixelFormatView)) {
-            let sTexForBin: MTLTexture? = useBinFov ? src : ((src.pixelFormat == view) ? src : src.makeTextureView(pixelFormat: view))
-            if let sTex = sTexForBin,
-               let bins = useBinFov ? ensureBinTables(srcEyeW: ew, srcEyeH: eh, outEyeW: outW / 2, outH: outH) : nil,
-               useBinFov {
+            if useBinFov, let bins = ensureBinTables(srcEyeW: ew, srcEyeH: eh, outEyeW: outW / 2, outH: outH) {
+                let sTex = src
                 if let nv12 = nv12Textures(for: pb, outW: outW, outH: outH),
                    let cb = queue.makeCommandBuffer() {
                     let ty = nv12.y, tuv = nv12.uv
                     if let waitEvent, waitValue > 0 { cb.encodeWaitForEvent(waitEvent, value: waitValue) }
                     var bArgs = BinFovArgs(eyeW: UInt32(outW / 2), eyeH: UInt32(outH),
-                                           srcEyeW: UInt32(ew), srcEyeH: UInt32(eh),
-                                           isLinear: isLinearPixelFormat(sTex.pixelFormat) ? 1 : 0, pad: 0)
-                    dispatchNv12(cb, pipe: sbsBinFovNv12Pipe, w: outW, h: outH) { ce in
+                                           srcEyeW: UInt32(ew), srcEyeH: UInt32(eh))
+                    let pipeToUse = isLinearPixelFormat(sTex.pixelFormat) ? sbsBinFovNv12LinearPipe : sbsBinFovNv12Pipe
+                    dispatchNv12(cb, pipe: pipeToUse, w: outW, h: outH) { ce in
                         ce.setTexture(sTex, index: 0)
                         ce.setTexture(ty, index: 1)
                         ce.setTexture(tuv, index: 2)
@@ -972,20 +1203,18 @@ final class Foveator {
                     return true
                 }
             }
-            let srcSample: MTLTexture? = (src.pixelFormat == view) ? src : src.makeTextureView(pixelFormat: view)
-            if !useBinFov, let sTex = srcSample {
+            if !useBinFov, let sTex = cachedNonSrgbView(for: src, targetFormat: view) {
                 if let nv12 = nv12Textures(for: pb, outW: outW, outH: outH),
                    let cb = queue.makeCommandBuffer() {
                     let ty = nv12.y, tuv = nv12.uv
                     if let waitEvent, waitValue > 0 { cb.encodeWaitForEvent(waitEvent, value: waitValue) }
                     var dims = SIMD4<UInt32>(UInt32(ew), UInt32(eh), UInt32(sTex.width), UInt32(sTex.height))
-                    var isLin: UInt32 = isLinearPixelFormat(sTex.pixelFormat) ? 1 : 0
-                    dispatchNv12(cb, pipe: sbsNv12Pipe, w: outW, h: outH) { ce in
+                    let pipeToUse = isLinearPixelFormat(sTex.pixelFormat) ? sbsNv12LinearPipe : sbsNv12Pipe
+                    dispatchNv12(cb, pipe: pipeToUse, w: outW, h: outH) { ce in
                         ce.setTexture(sTex, index: 0)
                         ce.setTexture(ty, index: 1)
                         ce.setTexture(tuv, index: 2)
                         ce.setBytes(&dims, length: 16, index: 0)
-                        ce.setBytes(&isLin, length: 4, index: 1)
                     }
                     let keepRefs: [AnyObject] = nv12.keep + [sTex]
                     if let onComplete {
@@ -1043,6 +1272,7 @@ final class Foveator {
         texCacheLock.lock()
         nv12TexCache.removeAll(keepingCapacity: true)
         bgraTexCache.removeAll(keepingCapacity: true)
+        nonSrgbViews.removeAll(keepingCapacity: true)
         texCacheLock.unlock()
     }
 
@@ -1207,10 +1437,8 @@ final class Foveator {
         if linearEyes == nil { cbFill.commit() }
 
         if directBinFov, let bins = directBinFovBins, let ty = dstY, let tuv = dstUV {
-            var bArgs = BinFovArgs(eyeW: UInt32(outW / 2), eyeH: UInt32(outH),
-                                   srcEyeW: UInt32(draw[0].0.width), srcEyeH: UInt32(draw[0].0.height),
-                                   isLinear: isLinearPixelFormat(draw[0].0.pixelFormat) ? 1 : 0, pad: 0)
-            dispatchNv12(cb, pipe: eyesBinFovNv12Pipe, w: outW, h: outH) { ce in
+            let pipeToUse = isLinearPixelFormat(draw[0].0.pixelFormat) ? eyesBinFovNv12LinearPipe : eyesBinFovNv12Pipe
+            dispatchNv12(cb, pipe: pipeToUse, w: outW, h: outH) { ce in
                 ce.setTexture(draw[0].0, index: 0)
                 ce.setTexture(draw[1].0, index: 1)
                 ce.setTexture(ty, index: 2)
@@ -1218,17 +1446,15 @@ final class Foveator {
                 ce.setBuffer(bins.0, offset: 0, index: 0)
                 ce.setBuffer(bins.1, offset: 0, index: 1)
                 ce.setBuffer(bins.2, offset: 0, index: 2)
-                ce.setBytes(&bArgs, length: MemoryLayout<BinFovArgs>.stride, index: 3)
             }
         } else if directEyesNv12, let ty = dstY, let tuv = dstUV {
             // Single compute pass: eyeL + eyeR -> Rec.709 video-range NV12 directly (zero intermediate BGRA texture, zero VideoToolbox conversion!)
-            var isLin: UInt32 = isLinearPixelFormat(draw[0].0.pixelFormat) ? 1 : 0
-            dispatchNv12(cb, pipe: eyesNv12Pipe, w: outW, h: outH) { ce in
+            let pipeToUse = isLinearPixelFormat(draw[0].0.pixelFormat) ? eyesNv12LinearPipe : eyesNv12Pipe
+            dispatchNv12(cb, pipe: pipeToUse, w: outW, h: outH) { ce in
                 ce.setTexture(draw[0].0, index: 0)
                 ce.setTexture(draw[1].0, index: 1)
                 ce.setTexture(ty, index: 2)
                 ce.setTexture(tuv, index: 3)
-                ce.setBytes(&isLin, length: 4, index: 0)
             }
         } else {
             let renderTarget: MTLTexture = directToDst ? dstBgra! : fullTex!
@@ -1335,12 +1561,12 @@ final class Foveator {
         statsLock.lock(); defer { statsLock.unlock() }
         return _lastGpuMs
     }
-    private func recordSuccess(gpuMs: Double, firstMessage: String?) {
+    private func recordSuccess(gpuMs: Double, firstMessage: @autoclosure () -> String? = nil) {
         var msg: String? = nil
         statsLock.lock()
         _lastGpuMs = gpuMs
         okFrames += 1
-        if okFrames == 1 { msg = firstMessage }
+        if okFrames == 1 { msg = firstMessage() }
         statsLock.unlock()
         if let msg { print(msg) }
     }
@@ -1430,24 +1656,68 @@ final class AdaptiveRelease: @unchecked Sendable {
 
     private struct Rel { var id: UInt64 = 0; var t: UInt64 = 0 }
     private struct RingWindow {
-        var v = [UInt64](repeating: 0, count: AdaptiveRelease.window)
+        private typealias Storage9 = (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64)
+        private var ring: Storage9 = (0, 0, 0, 0, 0, 0, 0, 0, 0)
+        private var sorted: Storage9 = (0, 0, 0, 0, 0, 0, 0, 0, 0)
         var n = 0, pos = 0
-        mutating func push(_ x: UInt64) {
-            v[pos] = x
-            pos = (pos + 1) % AdaptiveRelease.window
-            n = min(n + 1, AdaptiveRelease.window)
+
+        @inline(__always)
+        private static func get(_ s: Storage9, _ i: Int) -> UInt64 {
+            withUnsafeBytes(of: s) { $0.load(fromByteOffset: i * 8, as: UInt64.self) }
         }
-        func sortedPrefix() -> [UInt64] {
-            Array(v[0..<n]).sorted()
+        @inline(__always)
+        private static func set(_ s: inout Storage9, _ i: Int, _ val: UInt64) {
+            withUnsafeMutableBytes(of: &s) { $0.storeBytes(of: val, toByteOffset: i * 8, as: UInt64.self) }
+        }
+
+        mutating func push(_ x: UInt64) {
+            if n < AdaptiveRelease.window {
+                Self.set(&ring, pos, x)
+                pos = (pos + 1) % AdaptiveRelease.window
+                var i = n
+                while i > 0 {
+                    let prev = Self.get(sorted, i - 1)
+                    if prev <= x { break }
+                    Self.set(&sorted, i, prev)
+                    i -= 1
+                }
+                Self.set(&sorted, i, x)
+                n += 1
+            } else {
+                let old = Self.get(ring, pos)
+                Self.set(&ring, pos, x)
+                pos = (pos + 1) % AdaptiveRelease.window
+                if x == old { return }
+                var idx = 0
+                while idx < AdaptiveRelease.window && Self.get(sorted, idx) != old {
+                    idx += 1
+                }
+                if x < old {
+                    while idx > 0 {
+                        let prev = Self.get(sorted, idx - 1)
+                        if prev <= x { break }
+                        Self.set(&sorted, idx, prev)
+                        idx -= 1
+                    }
+                    Self.set(&sorted, idx, x)
+                } else {
+                    while idx + 1 < AdaptiveRelease.window {
+                        let nxt = Self.get(sorted, idx + 1)
+                        if nxt >= x { break }
+                        Self.set(&sorted, idx, nxt)
+                        idx += 1
+                    }
+                    Self.set(&sorted, idx, x)
+                }
+            }
         }
         func median() -> UInt64 {
             guard n > 0 else { return 0 }
-            return sortedPrefix()[n / 2]
+            return Self.get(sorted, n / 2)
         }
         func spread() -> UInt64 {
             guard n >= AdaptiveRelease.minSamples else { return 0 }
-            let s = sortedPrefix()
-            return s[(3 * n) / 4] - s[n / 4]
+            return Self.get(sorted, (3 * n) / 4) - Self.get(sorted, n / 4)
         }
     }
 
@@ -2393,11 +2663,21 @@ final class VTScaler {
 
 // MARK: - Tier 2 Transport: GF(256) Cauchy Reed-Solomon FEC, LTR Recovery, Adaptive Bitrate & Display Lock
 
-/// Fast GF(256) Cauchy Reed-Solomon codec (poly 0x11D, 64 KB precomputed mul table).
+@_silgen_name("rs_gf256_xor_neon")
+private func rs_gf256_xor_neon(
+    _ dst: UnsafeMutablePointer<UInt8>,
+    _ src: UnsafePointer<UInt8>,
+    _ len: Int,
+    _ loTbl: UnsafePointer<UInt8>,
+    _ hiTbl: UnsafePointer<UInt8>
+)
+
+/// Fast GF(256) Cauchy Reed-Solomon codec (poly 0x11D, 8 KB split 4-bit nibble tables + ARM64 NEON).
 /// Matches the Quest C++ decoder byte-for-byte for k <= 200 data shards, m <= 55 parity shards.
 final class RSCodec {
     static let shared = RSCodec()
-    private let mulTable: [UInt8]   // 256 * 256 flat table: mulTable[(Int(a) << 8) | Int(b)]
+    private let loTables: [UInt8]   // 256 * 16 low-nibble multiply table
+    private let hiTables: [UInt8]   // 256 * 16 high-nibble multiply table
     private let invTable: [UInt8]
 
     private init() {
@@ -2413,16 +2693,19 @@ final class RSCodec {
         for i in 255..<512 { exp[i] = exp[i - 255] }
         var inv = [UInt8](repeating: 0, count: 256)
         for a in 1..<256 { inv[a] = exp[255 - Int(log[a])] }
-        var tbl = [UInt8](repeating: 0, count: 256 * 256)
+        var lo = [UInt8](repeating: 0, count: 256 * 16)
+        var hi = [UInt8](repeating: 0, count: 256 * 16)
         for a in 1..<256 {
             let la = Int(log[a])
-            let base = a << 8
-            for b in 1..<256 {
-                tbl[base | b] = exp[la + Int(log[b])]
+            let base = a << 4
+            for nibble in 1..<16 {
+                lo[base | nibble] = exp[la + Int(log[nibble])]
+                hi[base | nibble] = exp[la + Int(log[nibble << 4])]
             }
         }
         self.invTable = inv
-        self.mulTable = tbl
+        self.loTables = lo
+        self.hiTables = hi
     }
 
     @inline(__always)
@@ -2434,27 +2717,18 @@ final class RSCodec {
     func encodeParityShard(payload: UnsafePointer<UInt8>, totalLen: Int, k: Int, row r: Int,
                            shardLen: Int, into dst: UnsafeMutablePointer<UInt8>) {
         memset(dst, 0, shardLen)
-        mulTable.withUnsafeBufferPointer { tblPtr in
-            let tbl = tblPtr.baseAddress!
-            for c in 0..<k {
-                let off = c * shardLen
-                if off >= totalLen { break }
-                let copyLen = min(shardLen, totalLen - off)
-                let coeff = Int(cauchyCoeff(k: k, row: r, col: c))
-                if coeff == 0 { continue }
-                let row = tbl + (coeff << 8)
-                let src = payload + off
-                var i = 0
-                while i + 4 <= copyLen {
-                    dst[i]     ^= row[Int(src[i])]
-                    dst[i + 1] ^= row[Int(src[i + 1])]
-                    dst[i + 2] ^= row[Int(src[i + 2])]
-                    dst[i + 3] ^= row[Int(src[i + 3])]
-                    i += 4
-                }
-                while i < copyLen {
-                    dst[i] ^= row[Int(src[i])]
-                    i += 1
+        loTables.withUnsafeBufferPointer { loPtr in
+            hiTables.withUnsafeBufferPointer { hiPtr in
+                let loBase = loPtr.baseAddress!
+                let hiBase = hiPtr.baseAddress!
+                for c in 0..<k {
+                    let off = c * shardLen
+                    if off >= totalLen { break }
+                    let copyLen = min(shardLen, totalLen - off)
+                    let coeff = Int(cauchyCoeff(k: k, row: r, col: c))
+                    if coeff == 0 { continue }
+                    let tOff = coeff << 4
+                    rs_gf256_xor_neon(dst, payload + off, copyLen, loBase + tOff, hiBase + tOff)
                 }
             }
         }
@@ -3091,25 +3365,34 @@ final class Encoder {
             let elapsedU16 = UInt16(min(65535.0, elapsed))
             if Link.videoSink?(annexB, poseId, isKey, usedLtrRefresh, wireLtrToken, elapsedU16) == true {
                 if link.isConnected {
-                    var payload = Data([1])
-                    var idBE = poseId.bigEndian; payload.append(Data(bytes: &idBE, count: 4))
-                    payload.append(isKey ? 1 : 0)
-                    var msBE = elapsedU16.bigEndian; payload.append(Data(bytes: &msBE, count: 2))
-                    payload.append(annexB)
-                    link.sendWebOnly(payload)
+                    link.sendWebOnly(Encoder.buildVideoPayload(annexB, poseId: poseId, isKey: isKey, elapsedU16: elapsedU16))
                 }
                 return
             }
-            var payload = Data([1])
-            var idBE = poseId.bigEndian
-            payload.append(Data(bytes: &idBE, count: 4))
-            payload.append(isKey ? 1 : 0)
-            var msBE = elapsedU16.bigEndian
-            payload.append(Data(bytes: &msBE, count: 2))
-            payload.append(annexB)
-            link.send(payload)
+            link.send(Encoder.buildVideoPayload(annexB, poseId: poseId, isKey: isKey, elapsedU16: elapsedU16))
         }
         if st != noErr { shared.endFrame() }
+    }
+
+    private static func buildVideoPayload(_ annexB: Data, poseId: UInt32, isKey: Bool, elapsedU16: UInt16) -> Data {
+        var payload = Data(count: 8 + annexB.count)
+        payload.withUnsafeMutableBytes { dstRaw in
+            guard let p = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            p[0] = 1
+            p[1] = UInt8((poseId >> 24) & 0xFF)
+            p[2] = UInt8((poseId >> 16) & 0xFF)
+            p[3] = UInt8((poseId >> 8) & 0xFF)
+            p[4] = UInt8(poseId & 0xFF)
+            p[5] = isKey ? 1 : 0
+            p[6] = UInt8((elapsedU16 >> 8) & 0xFF)
+            p[7] = UInt8(elapsedU16 & 0xFF)
+            annexB.withUnsafeBytes { srcRaw in
+                if let src = srcRaw.baseAddress, !annexB.isEmpty {
+                    memcpy(p + 8, src, annexB.count)
+                }
+            }
+        }
+        return payload
     }
 
     /// Convierte la salida de VideoToolbox (AVCC) a Annex-B, que es lo que espera WebCodecs.
@@ -3120,63 +3403,98 @@ final class Encoder {
            let notSync = first[kCMSampleAttachmentKey_NotSync as String] as? Bool {
             isKey = !notSync
         }
-        let startCode: [UInt8] = [0, 0, 0, 1]
-        var out = Data()
-        if isKey, let fmt = CMSampleBufferGetFormatDescription(sb) {
-            // (HEVC trae VPS, SPS y PPS; H.264, SPS y PPS)
-            let hevc = CMFormatDescriptionGetMediaSubType(fmt) == kCMVideoCodecType_HEVC
-            let getPS = { (i: Int, p: UnsafeMutablePointer<UnsafePointer<UInt8>?>?, sz: UnsafeMutablePointer<Int>?, n: UnsafeMutablePointer<Int>?) -> OSStatus in
-                hevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: p, parameterSetSizeOut: sz,
-                                                                           parameterSetCountOut: n, nalUnitHeaderLengthOut: nil)
-                     : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: p, parameterSetSizeOut: sz,
-                                                                           parameterSetCountOut: n, nalUnitHeaderLengthOut: nil)
-            }
-            var count = 0
-            _ = getPS(0, nil, nil, &count)
-            for i in 0..<count {
-                var ptr: UnsafePointer<UInt8>?
-                var size = 0
-                _ = getPS(i, &ptr, &size, nil)
-                if let ptr = ptr {
-                    out.append(contentsOf: startCode)
-                    out.append(ptr, count: size)
-                }
-            }
-        }
         guard let bb = CMSampleBufferGetDataBuffer(sb) else { return nil }
         let total = CMBlockBufferGetDataLength(bb)
         guard total >= 4 else { return nil }
-        out.reserveCapacity(out.count + total + 32)
+
+        var psCount = 0
+        var psOutBytes = 0
+        let fmt = isKey ? CMSampleBufferGetFormatDescription(sb) : nil
+        let isHevc = fmt.map { CMFormatDescriptionGetMediaSubType($0) == kCMVideoCodecType_HEVC } ?? false
+        func getPS(_ fmt: CMFormatDescription, _ i: Int, _ p: UnsafeMutablePointer<UnsafePointer<UInt8>?>?,
+                   _ sz: UnsafeMutablePointer<Int>?, _ n: UnsafeMutablePointer<Int>?) -> OSStatus {
+            isHevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: p, parameterSetSizeOut: sz,
+                                                                        parameterSetCountOut: n, nalUnitHeaderLengthOut: nil)
+                   : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: p, parameterSetSizeOut: sz,
+                                                                        parameterSetCountOut: n, nalUnitHeaderLengthOut: nil)
+        }
+        if let fmt {
+            _ = getPS(fmt, 0, nil, nil, &psCount)
+            for i in 0..<psCount {
+                var ptr: UnsafePointer<UInt8>?
+                var size = 0
+                _ = getPS(fmt, i, &ptr, &size, nil)
+                if ptr != nil { psOutBytes += 4 + size }
+            }
+        }
+
+        func fillAnnexB(avccPtr u: UnsafePointer<UInt8>, totalAvcc: Int, avccOutBytes: Int) -> Data {
+            let totalOut = psOutBytes + avccOutBytes
+            var out = Data(count: totalOut)
+            out.withUnsafeMutableBytes { dstRaw in
+                guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                var pos = 0
+                if let fmt {
+                    for i in 0..<psCount {
+                        var ptr: UnsafePointer<UInt8>?
+                        var size = 0
+                        _ = getPS(fmt, i, &ptr, &size, nil)
+                        if let ptr {
+                            dst[pos] = 0; dst[pos + 1] = 0; dst[pos + 2] = 0; dst[pos + 3] = 1
+                            pos += 4
+                            if size > 0 {
+                                memcpy(dst + pos, ptr, size)
+                                pos += size
+                            }
+                        }
+                    }
+                }
+                var off = 0
+                while off + 4 <= totalAvcc {
+                    let n = Int(u[off]) << 24 | Int(u[off + 1]) << 16 | Int(u[off + 2]) << 8 | Int(u[off + 3])
+                    off += 4
+                    guard n > 0, off + n <= totalAvcc else { break }
+                    dst[pos] = 0; dst[pos + 1] = 0; dst[pos + 2] = 0; dst[pos + 3] = 1
+                    pos += 4
+                    memcpy(dst + pos, u + off, n)
+                    pos += n
+                    off += n
+                }
+            }
+            return out
+        }
+
+        func countAvccOut(_ u: UnsafePointer<UInt8>, _ totalLen: Int) -> Int {
+            var avccOut = 0
+            var off = 0
+            while off + 4 <= totalLen {
+                let n = Int(u[off]) << 24 | Int(u[off + 1]) << 16 | Int(u[off + 2]) << 8 | Int(u[off + 3])
+                off += 4
+                guard n > 0, off + n <= totalLen else { break }
+                avccOut += 4 + n
+                off += n
+            }
+            return avccOut
+        }
+
         // Fast zero-copy path: scan contiguous CMBlockBuffer directly without intermediate [UInt8] copy
         var lengthAtOffset = 0, totalLength = 0
         var dataPtr: UnsafeMutablePointer<CChar>?
         if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: &totalLength, dataPointerOut: &dataPtr) == kCMBlockBufferNoErr,
            lengthAtOffset == totalLength, let rawPtr = dataPtr {
             let u = UnsafeRawPointer(rawPtr).assumingMemoryBound(to: UInt8.self)
-            var off = 0
-            while off + 4 <= total {
-                let n = Int(u[off]) << 24 | Int(u[off + 1]) << 16 | Int(u[off + 2]) << 8 | Int(u[off + 3])
-                off += 4
-                guard n > 0, off + n <= total else { break }
-                out.append(contentsOf: startCode)
-                out.append(u + off, count: n)
-                off += n
-            }
-            return (out, isKey)
+            let avccOutBytes = countAvccOut(u, total)
+            return (fillAnnexB(avccPtr: u, totalAvcc: total, avccOutBytes: avccOutBytes), isKey)
         }
         var raw = [UInt8](repeating: 0, count: total)
         let copied = raw.withUnsafeMutableBytes {
             CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: total, destination: $0.baseAddress!)
         }
         guard copied == kCMBlockBufferNoErr else { return nil }
-        var off = 0
-        while off + 4 <= total {
-            let n = Int(raw[off]) << 24 | Int(raw[off + 1]) << 16 | Int(raw[off + 2]) << 8 | Int(raw[off + 3])
-            off += 4
-            guard n > 0, off + n <= total else { break }
-            out.append(contentsOf: startCode)
-            out.append(contentsOf: raw[off..<(off + n)])
-            off += n
+        let out = raw.withUnsafeBufferPointer { buf -> Data in
+            let u = buf.baseAddress!
+            let avccOutBytes = countAvccOut(u, total)
+            return fillAnnexB(avccPtr: u, totalAvcc: total, avccOutBytes: avccOutBytes)
         }
         return (out, isKey)
     }
@@ -3808,57 +4126,90 @@ final class GameLink {
 
     /// Bytes que quedaron sin entregar a cada conexión (nunca esperamos a nadie).
     private var pending: [Int32: Data] = [:]
+    private var fdsScratch: [Int32] = []
 
     /// Envía sin bloquear jamás. Si una conexión no lee (por ejemplo, una copia del juego
     /// congelada), sus datos se acumulan aparte y las demás conexiones no se enteran.
     private func sendTo(_ fd: Int32, _ line: Data) {
-        lock.lock(); defer { lock.unlock() }
-        guard clients[fd] != nil else { return }
-        var buf = pending[fd] ?? Data()
-        if buf.count > 64 * 1024 {
-            // Lleva rato sin leer: descartamos lo viejo; la próxima pose completa reemplaza a todo
-            if (clients[fd] ?? 0) > 600 { Darwin.shutdown(fd, SHUT_RDWR) }
-            clients[fd] = (clients[fd] ?? 0) + 1
+        lock.lock()
+        sendToLocked(fd, line)
+        lock.unlock()
+    }
+
+    private func sendToLocked(_ fd: Int32, _ line: Data) {
+        guard let failCount = clients[fd] else { return }
+        if var buf = pending[fd] {
+            if buf.count > 64 * 1024 {
+                // Lleva rato sin leer: descartamos lo viejo; la próxima pose completa reemplaza a todo
+                if failCount > 600 { Darwin.shutdown(fd, SHUT_RDWR) }
+                clients[fd] = failCount + 1
+                return
+            }
+            buf.append(line)
+            buf.append(0x0A)
+            let n = buf.withUnsafeBytes { raw -> Int in
+                Darwin.send(fd, raw.baseAddress!, raw.count, Int32(MSG_DONTWAIT))
+            }
+            if n >= buf.count {
+                pending[fd] = nil
+                clients[fd] = 0
+            } else {
+                if n > 0 { buf.removeFirst(n) }
+                pending[fd] = buf
+                clients[fd] = failCount + 1
+            }
             return
         }
-        buf.append(line)
-        buf.append(0x0A)
-        let n = buf.withUnsafeBytes { raw -> Int in
-            Darwin.send(fd, raw.baseAddress!, raw.count, Int32(MSG_DONTWAIT))
+
+        // Fast path: pending[fd] == nil -> zero-alloc writev([line, 0x0A])
+        var nl: UInt8 = 0x0A
+        let lineLen = line.count
+        let total = lineLen + 1
+        let n: Int = line.withUnsafeBytes { raw in
+            withUnsafeMutablePointer(to: &nl) { nlPtr in
+                let hasLine = lineLen > 0 && raw.baseAddress != nil
+                var iov = hasLine
+                    ? (iovec(iov_base: UnsafeMutableRawPointer(mutating: raw.baseAddress), iov_len: lineLen),
+                       iovec(iov_base: UnsafeMutableRawPointer(nlPtr), iov_len: 1))
+                    : (iovec(iov_base: UnsafeMutableRawPointer(nlPtr), iov_len: 1), iovec())
+                let iovCnt: Int32 = hasLine ? 2 : 1
+                return withUnsafeMutableBytes(of: &iov) { iovRaw in
+                    let iovPtr = iovRaw.baseAddress!.assumingMemoryBound(to: iovec.self)
+                    while true {
+                        let r = Darwin.writev(fd, iovPtr, iovCnt)
+                        if r < 0 && errno == EINTR { continue }
+                        return r
+                    }
+                }
+            }
         }
-        if n >= buf.count {
-            pending[fd] = nil
+        if n >= total {
             clients[fd] = 0
         } else {
-            if n > 0 { buf.removeFirst(n) }
-            pending[fd] = buf
-            clients[fd] = (clients[fd] ?? 0) + 1
+            let wrote = max(0, n)
+            var rem = Data(capacity: total - wrote)
+            if wrote < lineLen {
+                rem.append(line[(line.startIndex + wrote)...])
+            }
+            rem.append(0x0A)
+            pending[fd] = rem
+            clients[fd] = failCount + 1
         }
     }
 
     func sendLine(_ line: Data) {
-        lock.lock(); let fds = Array(clients.keys); lock.unlock()
-        for fd in fds { sendTo(fd, line) }
-    }
-
-    private func readExact(_ fd: Int32, _ p: UnsafeMutableRawPointer, _ n: Int) -> Bool {
-        var off = 0
-        while off < n {
-            let r = Darwin.recv(fd, p + off, n - off, 0)
-            if r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-                // (la conexión no bloquea: se espera a que lleguen datos, sin ningún candado tomado)
-                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                _ = poll(&pfd, 1, -1)
-                continue
-            }
-            if r <= 0 { return false }
-            off += r
+        lock.lock()
+        fdsScratch.removeAll(keepingCapacity: true)
+        fdsScratch.append(contentsOf: clients.keys)
+        for fd in fdsScratch {
+            sendToLocked(fd, line)
         }
-        return true
+        lock.unlock()
     }
 
     private func readLoop(_ fd: Int32) {
-        var buf = [UInt8](repeating: 0, count: 16 << 20)
+        let rx = BufferedIpcReader(capacity: 4096, nonBlocking: true)
+        var buf = [UInt8](repeating: 0, count: 4096)
         var hdr = [UInt8](repeating: 0, count: 4)
         // Memoria compartida con el runtime (archivo mapeado): los cuadros no pasan por la red
         var mapping: FrameMapping?
@@ -3870,12 +4221,12 @@ final class GameLink {
         defer { gpuTexSync.removeAll() }
         while true {
             setStage("leyendo cabecera")
-            guard hdr.withUnsafeMutableBytes({ readExact(fd, $0.baseAddress!, 4) }) else { return }
+            guard hdr.withUnsafeMutableBytes({ rx.readExact(fd, into: $0.baseAddress!.assumingMemoryBound(to: UInt8.self), count: 4) }) else { return }
             setStage("leyendo imagen")
             let n = Int(hdr[0]) << 24 | Int(hdr[1]) << 16 | Int(hdr[2]) << 8 | Int(hdr[3])
             if n <= 0 || n > 128 << 20 { return }
             if n > buf.count { buf = [UInt8](repeating: 0, count: n) }
-            guard buf.withUnsafeMutableBytes({ readExact(fd, $0.baseAddress!, n) }) else { return }
+            guard buf.withUnsafeMutableBytes({ rx.readExact(fd, into: $0.baseAddress!.assumingMemoryBound(to: UInt8.self), count: n) }) else { return }
             switch buf[0] {
             case 3:
                 print("[juego] " + (String(bytes: buf[1..<n], encoding: .utf8) ?? "?"))
@@ -4254,14 +4605,16 @@ final class GameLink {
         return pb
     }
 
+    private static let fullEyeRects: [SIMD4<Float>] = [SIMD4<Float>(0, 0, 1, 1), SIMD4<Float>(0, 0, 1, 1)]
     /// Dónde va la imagen de cada ojo dentro de la imagen completa: todo, o (con el campo de visión recortado) la parte del
     /// centro óptico de cada lente que el juego dibujó. Sale de la vista de cada ojo que manda el Quest (tangentes).
     private func eyeRects() -> [SIMD4<Float>] {
         let k = Float(GameProfiles.shared.activeK)
+        if k >= 0.999 { return Self.fullEyeRects }
         let xr = shared.xr
         return (0..<2).map { e -> SIMD4<Float> in
             let b = 1 + e * 11
-            guard k < 0.999, xr.count > b + 10 else { return SIMD4<Float>(0, 0, 1, 1) }
+            guard xr.count > b + 10 else { return SIMD4<Float>(0, 0, 1, 1) }
             let tl = xr[b + 7], tr = xr[b + 8], td = xr[b + 9], tu = xr[b + 10]
             guard tr - tl > 0.1, tu - td > 0.1 else { return SIMD4<Float>(0, 0, 1, 1) }
             let cx = -tl / (tr - tl), cy = tu / (tu - td)
@@ -4752,6 +5105,7 @@ final class AudioTap {
     private var interleaved = true
     // Acumulador (solo se usa en ioQueue)
     private var acc: [Int16] = []
+    private var accHead = 0
     private var peak: Float = 0
     private let peakLock = NSLock()
     private var targetGain: Float = 1.0
@@ -4873,14 +5227,7 @@ final class AudioTap {
             var lastKey = ""
             var tick = 0
             while true {
-                if global {
-                    let v = MacSystemState.shared.volume()
-                    let g: Float = v.muted ? 0.0 : pow(max(0.0, min(1.0, v.vol)), 1.35)
-                    gainLock.lock(); targetGain = g; gainLock.unlock()
-                } else {
-                    gainLock.lock(); targetGain = 1.0; gainLock.unlock()
-                }
-                if tick % 10 == 0 {
+                if tick == 0 {
                     OverlayConfig.shared.pollConfigFile()
                     // Only tap/mute Wine audio when a VR game is actually active and a Quest is connected
                     // (never hijack/mute desktop-mode games while the VR server idles in the background!).
@@ -4907,8 +5254,17 @@ final class AudioTap {
                     }
                     checkSilence()
                 }
-                tick &+= 1
-                usleep(100_000)
+                if global {
+                    let v = MacSystemState.shared.volume()
+                    let g: Float = v.muted ? 0.0 : pow(max(0.0, min(1.0, v.vol)), 1.35)
+                    gainLock.lock(); targetGain = g; gainLock.unlock()
+                    tick = (tick + 1) % 10
+                    usleep(100_000)
+                } else {
+                    gainLock.lock(); targetGain = 1.0; gainLock.unlock()
+                    tick = 0
+                    usleep(1_000_000)
+                }
             }
         }
     }
@@ -4970,7 +5326,7 @@ final class AudioTap {
             print("[audio] La salida de la Mac va a \(Int(nominal)) Hz (el tap decía \(Int(rate)) Hz): se usa \(Int(nominal)) Hz")
             rate = nominal
         }
-        ioQueue.sync { acc.removeAll(keepingCapacity: true) }
+        ioQueue.sync { acc.removeAll(keepingCapacity: true); accHead = 0 }
         err = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, ioQueue) { [weak self] _, inData, _, _, _ in
             self?.process(inData)
         }
@@ -5012,20 +5368,39 @@ final class AudioTap {
         // Send 5 ms chunks (240 frames @ 48 kHz) instead of 20 ms so Quest's low-latency 20 ms
         // jitter buffer never starves between bursts.
         let chunk = max(128, Int(rate / 200)) * 2
-        while acc.count >= chunk {
+        while acc.count - accHead >= chunk {
             if VRRecorder.shared.wantsGameAudio {
-                VRRecorder.shared.feedGameAudio(acc, count: chunk, sampleRate: rate)
+                VRRecorder.shared.feedGameAudio(acc[accHead..<(accHead + chunk)], sampleRate: rate)
             }
             if global || gameEnabled {
-                var payload = Data([2, 0, 0, 0])
-                var rBE = UInt32(rate).bigEndian
-                payload.append(Data(bytes: &rBE, count: 4))
-                acc.withUnsafeBufferPointer { payload.append(UnsafeBufferPointer(start: $0.baseAddress, count: chunk)) }
+                let byteCount = chunk * 2
+                var payload = Data(count: 8 + byteCount)
+                let rateVal = UInt32(rate)
+                payload.withUnsafeMutableBytes { dst in
+                    guard let p = dst.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    p[0] = 2; p[1] = 0; p[2] = 0; p[3] = 0
+                    p[4] = UInt8((rateVal >> 24) & 0xFF)
+                    p[5] = UInt8((rateVal >> 16) & 0xFF)
+                    p[6] = UInt8((rateVal >> 8) & 0xFF)
+                    p[7] = UInt8(rateVal & 0xFF)
+                    acc.withUnsafeBytes { src in
+                        if let s = src.baseAddress {
+                            memcpy(p + 8, s + accHead * 2, byteCount)
+                        }
+                    }
+                }
                 let link = self.link
                 sentChunks += 1
                 sendQueue.async { link.send(payload) }
             }
-            acc.removeFirst(chunk)
+            accHead += chunk
+        }
+        if accHead >= acc.count {
+            acc.removeAll(keepingCapacity: true)
+            accHead = 0
+        } else if accHead >= 16384 {
+            acc.removeFirst(accHead)
+            accHead = 0
         }
     }
 
@@ -5780,6 +6155,82 @@ final class Lobby {
     private var last2D = ""
     private var last2DAt: UInt64 = 0
     private var tick2DAt: UInt64 = 0
+    private var slowNetDispAt: UInt64 = 0
+    private var cachedLinkLocal: [String] = []
+    private var cachedMainDisplay: [String: Any] = [:]
+    private let micDriverWatcher = VnodeWatcher(path: "/Library/Audio/Plug-Ins/HAL/VRminMic.driver")
+    private var cachedMicDriverInstalled = false
+    private let hudToggleCache = WatchedFileCache<(val: Any, rev: Int)>(
+        path: "hud-toggle.txt", initial: (NSNull(), 0)
+    ) { txt, _ in
+        guard let txt else { return (NSNull(), 0) }
+        let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+        if parts.count >= 2, let rev = Int(parts[1]), rev > 0 { return (parts[0] == "1", rev) }
+        return (NSNull(), 0)
+    }
+    private let frameGenToggleCache = WatchedFileCache<(val: Any, rev: Int)>(
+        path: "framegen-toggle.txt", initial: (NSNull(), 0)
+    ) { txt, _ in
+        guard let txt else { return (NSNull(), 0) }
+        let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+        if parts.count >= 2, let mode = Int(parts[0]), let rev = Int(parts[1]), rev > 0 {
+            return (max(0, min(2, mode)), rev)
+        }
+        return (NSNull(), 0)
+    }
+    private let cableOnlyCache = WatchedFileCache<(val: Any, rev: Int)>(
+        path: "cable-only.txt", initial: (NSNull(), 0)
+    ) { txt, _ in
+        guard let txt else { return (NSNull(), 0) }
+        let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+        if parts.count >= 2, let rev = Int(parts[1]), rev > 0 { return (parts[0] == "1", rev) }
+        return (NSNull(), 0)
+    }
+    private let heightOverrideCache = WatchedFileCache<(val: Any, rev: Int)>(
+        path: "height-override.txt", initial: (NSNull(), 0)
+    ) { txt, _ in
+        guard let txt else { return (NSNull(), 0) }
+        let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+        if parts.count >= 2, let hm = Double(parts[0]), let rev = Int(parts[1]), rev > 0 {
+            return (hm > 0.5 ? hm : 0.0, rev)
+        }
+        return (NSNull(), 0)
+    }
+    private let spaceDragCache = WatchedFileCache<(drag: Any, binding: Any, rev: Int, resetRev: Int)>(
+        path: "space-drag.txt", initial: (NSNull(), NSNull(), 0, 0)
+    ) { txt, _ in
+        guard let txt else { return (NSNull(), NSNull(), 0, 0) }
+        let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+        var sd: Any = NSNull(), sdb: Any = NSNull(), rev = 0, rrev = 0
+        if parts.count >= 2, let mode = Int(parts[0]), let r = Int(parts[1]), r > 0 {
+            sd = (0...2).contains(mode) ? mode : 0
+            sdb = (0...4).contains(mode) ? mode : 0
+            rev = r
+        }
+        if parts.count >= 3, let rr = Int(parts[2]), rr > 0 { rrev = rr }
+        return (sd, sdb, rev, rrev)
+    }
+    private let streamTuningWatcher = VnodeWatcher(path: "stream-tuning.txt")
+    private var cachedRemoteTransport: Any = NSNull()
+    private var cachedRemoteAbr: Any = NSNull()
+    private var cachedRemoteDisplayLock: Any = NSNull()
+    private var cachedRemoteDeskSharpen: Any = NSNull()
+    private var cachedRemoteTuningRev = 0
+    private let updateRequestCache = WatchedFileCache<(ver: Any, url: Any, rev: Int, root: Bool)>(
+        path: "update-request.txt", initial: (NSNull(), NSNull(), 0, false)
+    ) { txt, _ in
+        guard let txt else { return (NSNull(), NSNull(), 0, false) }
+        let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+        if parts.count >= 3, let rev = Int(parts[2]), rev > 0, !parts[1].isEmpty {
+            return (parts[0], parts[1], rev, parts.count >= 4 && parts[3] == "1")
+        }
+        return (NSNull(), NSNull(), 0, false)
+    }
+    private let tongueCalActiveCache = WatchedFileCache<Bool>(
+        path: "tongue-cal-active.txt", initial: false
+    ) { txt, _ in
+        txt.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "1" } ?? false
+    }
     private var inGame = false   // hay un juego VR abierto: el escritorio no se captura (ahorra Mac y Wi-Fi)
     // Para el indicador de rendimiento del Quest: qué juego está abierto y qué Mac es
     private var gameName = "", gameScanAt: UInt64 = 0
@@ -5820,7 +6271,12 @@ final class Lobby {
         inGame = gameActive
         DeskEncoder.setGameActive(gameActive)
         let now = DispatchTime.now().uptimeNanoseconds
-        if now - tick2DAt < 200_000_000 { return }
+        lock.lock()
+        let forceResend = resend
+        if forceResend { resend = false }
+        lock.unlock()
+        let interval: UInt64 = gameActive ? 1_000_000_000 : 200_000_000
+        if !forceResend && !last2D.isEmpty && now - tick2DAt < interval { return }
         tick2DAt = now
         nativeNow = isNative() && !uiInHeadset
         // Con un juego abierto, lo que se revisa seguido (juegos instalados, ventanas, pantallas) se revisa mucho menos:
@@ -5844,112 +6300,78 @@ final class Lobby {
             }
         }
         if !gameActive { gameName = "" } else { lastGameActive = Date() }
-        var remoteHud: Any = NSNull()
-        var remoteHudRev = 0
-        if let hudTxt = try? String(contentsOfFile: "hud-toggle.txt", encoding: .utf8) {
-            let parts = hudTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
-            if parts.count >= 2, let rev = Int(parts[1]), rev > 0 {
-                remoteHud = parts[0] == "1"
-                remoteHudRev = rev
-            }
-        }
-        var remoteFrameGen: Any = NSNull()
-        var remoteFrameGenRev = 0
-        if let fgTxt = try? String(contentsOfFile: "framegen-toggle.txt", encoding: .utf8) {
-            let parts = fgTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
-            if parts.count >= 2, let mode = Int(parts[0]), let rev = Int(parts[1]), rev > 0 {
-                remoteFrameGen = max(0, min(2, mode))
-                remoteFrameGenRev = rev
-            }
-        }
-        var remoteCableOnly: Any = NSNull()
-        var remoteCableOnlyRev = 0
-        if let cabTxt = try? String(contentsOfFile: "cable-only.txt", encoding: .utf8) {
-            let parts = cabTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
-            if parts.count >= 2, let rev = Int(parts[1]), rev > 0 {
-                remoteCableOnly = parts[0] == "1"
-                remoteCableOnlyRev = rev
-            }
-        }
-        var remoteHeight: Any = NSNull()
-        var remoteHeightRev = 0
-        if let hTxt = try? String(contentsOfFile: "height-override.txt", encoding: .utf8) {
-            let parts = hTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
-            if parts.count >= 2, let hm = Double(parts[0]), let rev = Int(parts[1]), rev > 0 {
-                remoteHeight = hm > 0.5 ? hm : 0.0
-                remoteHeightRev = rev
-            }
-        }
-        var remoteSpaceDrag: Any = NSNull()
-        var remoteSpaceDragBinding: Any = NSNull()
-        var remoteSpaceDragRev = 0
-        var remoteSpaceDragResetRev = 0
-        if let sdTxt = try? String(contentsOfFile: "space-drag.txt", encoding: .utf8) {
-            let parts = sdTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
-            if parts.count >= 2, let mode = Int(parts[0]), let rev = Int(parts[1]), rev > 0 {
-                // Older VRmin clients clamp unknown values to right-stick drag.
-                remoteSpaceDrag = (0...2).contains(mode) ? mode : 0
-                remoteSpaceDragBinding = (0...4).contains(mode) ? mode : 0
-                remoteSpaceDragRev = rev
-            }
-            if parts.count >= 3, let rrev = Int(parts[2]), rrev > 0 {
-                remoteSpaceDragResetRev = rrev
-            }
-        }
-        var remoteTransport: Any = NSNull()
-        var remoteAbr: Any = NSNull()
-        var remoteDisplayLock: Any = NSNull()
-        var remoteDeskSharpen: Any = NSNull()
-        var remoteTuningRev = 0
-        if let tTxt = try? String(contentsOfFile: "stream-tuning.txt", encoding: .utf8) {
-            let parts = tTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
-            if parts.count >= 5, let rev = Int(parts[4]), rev > 0 {
-                let tr = parts[0].lowercased()
-                if ["auto", "udp", "tcp"].contains(tr) {
-                    remoteTransport = tr
-                    if TRANSPORT_MODE != tr {
-                        TRANSPORT_MODE = tr
-                        shared.requestKey()
+        let hudEntry = hudToggleCache.get()
+        let remoteHud = hudEntry.val, remoteHudRev = hudEntry.rev
+        let fgEntry = frameGenToggleCache.get()
+        let remoteFrameGen = fgEntry.val, remoteFrameGenRev = fgEntry.rev
+        let cabEntry = cableOnlyCache.get()
+        let remoteCableOnly = cabEntry.val, remoteCableOnlyRev = cabEntry.rev
+        let hEntry = heightOverrideCache.get()
+        let remoteHeight = hEntry.val, remoteHeightRev = hEntry.rev
+        let sdEntry = spaceDragCache.get()
+        let remoteSpaceDrag = sdEntry.drag, remoteSpaceDragBinding = sdEntry.binding
+        let remoteSpaceDragRev = sdEntry.rev, remoteSpaceDragResetRev = sdEntry.resetRev
+        if streamTuningWatcher.takeDirty() {
+            var newTransport: Any = NSNull()
+            var newAbr: Any = NSNull()
+            var newDL: Any = NSNull()
+            var newDeskSharpen: Any = NSNull()
+            var newRev = 0
+            if let tTxt = try? String(contentsOfFile: "stream-tuning.txt", encoding: .utf8) {
+                let parts = tTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+                if parts.count >= 5, let rev = Int(parts[4]), rev > 0 {
+                    let tr = parts[0].lowercased()
+                    if ["auto", "udp", "tcp"].contains(tr) {
+                        newTransport = tr
+                        if TRANSPORT_MODE != tr {
+                            TRANSPORT_MODE = tr
+                            shared.requestKey()
+                        }
                     }
-                }
-                let abrOn = parts[1] != "0"
-                remoteAbr = abrOn
-                if ABR_ENABLED != abrOn { BitrateController.shared.setEnabled(abrOn, isCable: false) }
-                let dlOn = parts[2] != "0"
-                remoteDisplayLock = dlOn
-                DISPLAY_LOCK_ENABLED = dlOn
-                remoteDeskSharpen = parts[3] != "0"
-                remoteTuningRev = rev
-                if parts.count >= 6 {
-                    let huOn = parts[5] != "0"
-                    if HEADSET_UPSCALE != huOn {
-                        HEADSET_UPSCALE = huOn
-                        print("[ajustes] Upscale en el visor (SGSR): \(huOn ? "activado" : "apagado")")
+                    let abrOn = parts[1] != "0"
+                    newAbr = abrOn
+                    if ABR_ENABLED != abrOn { BitrateController.shared.setEnabled(abrOn, isCable: false) }
+                    let dlOn = parts[2] != "0"
+                    newDL = dlOn
+                    DISPLAY_LOCK_ENABLED = dlOn
+                    newDeskSharpen = parts[3] != "0"
+                    newRev = rev
+                    if parts.count >= 6 {
+                        let huOn = parts[5] != "0"
+                        if HEADSET_UPSCALE != huOn {
+                            HEADSET_UPSCALE = huOn
+                            print("[ajustes] Upscale en el visor (SGSR): \(huOn ? "activado" : "apagado")")
+                        }
                     }
                 }
             }
+            cachedRemoteTransport = newTransport
+            cachedRemoteAbr = newAbr
+            cachedRemoteDisplayLock = newDL
+            cachedRemoteDeskSharpen = newDeskSharpen
+            cachedRemoteTuningRev = newRev
         }
+        let remoteTransport = cachedRemoteTransport
+        let remoteAbr = cachedRemoteAbr
+        let remoteDisplayLock = cachedRemoteDisplayLock
+        let remoteDeskSharpen = cachedRemoteDeskSharpen
+        let remoteTuningRev = cachedRemoteTuningRev
         let remoteMic = MicOut.isEnabled
-        let micDriverInstalled = FileManager.default.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/VRminMic.driver")
-        var remoteUpdateVer: Any = NSNull()
-        var remoteUpdateUrl: Any = NSNull()
-        var remoteUpdateRev = 0
-        var remoteUpdateRoot = false
-        if let updTxt = try? String(contentsOfFile: "update-request.txt", encoding: .utf8) {
-            let parts = updTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
-            if parts.count >= 3, let rev = Int(parts[2]), rev > 0, !parts[1].isEmpty {
-                remoteUpdateVer = parts[0]
-                remoteUpdateUrl = parts[1]
-                remoteUpdateRev = rev
-                remoteUpdateRoot = parts.count >= 4 && parts[3] == "1"
-            }
+        if micDriverWatcher.takeDirty() {
+            cachedMicDriverInstalled = FileManager.default.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/VRminMic.driver")
         }
-        var tongueCalActive = false
-        if let calTxt = try? String(contentsOfFile: "tongue-cal-active.txt", encoding: .utf8) {
-            tongueCalActive = calTxt.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
-        }
+        let micDriverInstalled = cachedMicDriverInstalled
+        let updEntry = updateRequestCache.get()
+        let remoteUpdateVer = updEntry.ver, remoteUpdateUrl = updEntry.url
+        let remoteUpdateRev = updEntry.rev, remoteUpdateRoot = updEntry.root
+        let tongueCalActive = tongueCalActiveCache.get()
         VRRecorder.shared.pollConfigFile()
         OverlayConfig.shared.pollConfigFile()
+        if now - slowNetDispAt >= 5_000_000_000 || cachedMainDisplay.isEmpty {
+            slowNetDispAt = now
+            cachedLinkLocal = linkLocalAddrs()
+            cachedMainDisplay = mainDisplayInfo()
+        }
         let macBat = MacSystemState.shared.battery()
         let macVol = MacSystemState.shared.volume()
         let obj: [String: Any] = ["type": "lobby2d", "obelisk": env["OBELISK_VR_HOST"] == "1",
@@ -5979,13 +6401,13 @@ final class Lobby {
                                           "deskMaxW": DESK_MAX_W, "deskFps": DESK_FPS, "deskMbps": DESK_MBPS,
                                           "deskAudio": DESK_AUDIO == 1 ? "quest" : DESK_AUDIO == 2 ? "both" : "mac"] as [String: Any],
                                   "games": games.map { ["id": $0.id, "name": $0.name, "vr": $0.vr, "dir": $0.dir] as [String: Any] },
-                                  "monitor": monitor.displayID != 0, "monitorErr": monErr, "displays": displays, "mainDisplay": mainDisplayInfo(), "deskDisplay": Self.displayBit | (deskDisplay == 0 ? CGMainDisplayID() : deskDisplay), "monitorId": monitor.displayID != 0 ? Self.displayBit | monitor.displayID : 0,
-                                  "typing": Typing.shared.active, "vigia": Vigia.shared.on, "ll": linkLocalAddrs(), "perf": gameActive ? Perf.shared.snapshot() : [String: Any](), "adv": GameProfiles.shared.state(),
+                                  "monitor": monitor.displayID != 0, "monitorErr": monErr, "displays": displays, "mainDisplay": cachedMainDisplay, "deskDisplay": Self.displayBit | (deskDisplay == 0 ? CGMainDisplayID() : deskDisplay), "monitorId": monitor.displayID != 0 ? Self.displayBit | monitor.displayID : 0,
+                                  "typing": Typing.shared.active, "vigia": Vigia.shared.on, "ll": cachedLinkLocal, "perf": gameActive ? Perf.shared.snapshot() : [String: Any](), "adv": GameProfiles.shared.state(),
                                   "windows": macWins.map { ["id": $0.id, "app": $0.app, "title": $0.title,
                                                            "w": Int($0.frame.width), "h": Int($0.frame.height)] as [String: Any] }]
         guard let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
               let s = String(data: d, encoding: .utf8) else { return }
-        if s != last2D || now - last2DAt > 2_000_000_000 { last2D = s; last2DAt = now; sendText(s) }
+        if forceResend || s != last2D || now - last2DAt > 2_000_000_000 { last2D = s; last2DAt = now; sendText(s) }
     }
     // Ventanas de la Mac (una ventana del Quest por cada una)
     var queue: DispatchQueue = .main
@@ -7088,6 +7510,14 @@ final class NativeLink {
     private var keyAsked = false   // (ya se pidió el cuadro completo para cuando la cola baje)
     private let sendQueue = DispatchQueue(label: "native-send", qos: .userInteractive)
     private let udpSendQueue = DispatchQueue(label: "native-udp-send", qos: .userInteractive)
+    private var udpHdr: [UInt8] = {
+        var h = [UInt8](repeating: 0, count: 32)
+        h[0] = 0x51; h[1] = 0x56; h[2] = 0x46; h[3] = 0x31 // 'QVF1'
+        return h
+    }()
+    private var udpScratch = [UInt8](repeating: 0, count: 1408)
+    private let udpZeroPad = [UInt8](repeating: 0, count: 1408)
+    private var udpIov = [iovec](repeating: iovec(), count: 3)
     private let shared: Shared
     private var statSent = 0, statDropped = 0, statWaitKey = 0, statUdpSent = 0
     // Tier 2 UDP media transport (dual-stack IPv4 Wi-Fi + IPv6 USB-C NCM on port 9104)
@@ -7230,72 +7660,80 @@ final class NativeLink {
         let m = k <= 200 ? ParityController.shared.parityCount(for: k) : 0
         let flags: UInt8 = (isKey ? 1 : 0) | (isLtrRefresh ? 2 : 0)
 
-        udpSendQueue.async {
-            var hdr = [UInt8](repeating: 0, count: 32)
-            hdr[0] = 0x51; hdr[1] = 0x56; hdr[2] = 0x46; hdr[3] = 0x31 // 'QVF1'
-            hdr[4]  = UInt8((seq >> 24) & 0xFF);        hdr[5]  = UInt8((seq >> 16) & 0xFF)
-            hdr[6]  = UInt8((seq >> 8) & 0xFF);         hdr[7]  = UInt8(seq & 0xFF)
-            hdr[8]  = UInt8((poseId >> 24) & 0xFF);     hdr[9]  = UInt8((poseId >> 16) & 0xFF)
-            hdr[10] = UInt8((poseId >> 8) & 0xFF);      hdr[11] = UInt8(poseId & 0xFF)
-            hdr[12] = UInt8((ltrToken >> 24) & 0xFF);   hdr[13] = UInt8((ltrToken >> 16) & 0xFF)
-            hdr[14] = UInt8((ltrToken >> 8) & 0xFF);    hdr[15] = UInt8(ltrToken & 0xFF)
-            hdr[16] = UInt8((totalBytes >> 24) & 0xFF); hdr[17] = UInt8((totalBytes >> 16) & 0xFF)
-            hdr[18] = UInt8((totalBytes >> 8) & 0xFF);  hdr[19] = UInt8(totalBytes & 0xFF)
-            hdr[22] = UInt8((k >> 8) & 0xFF);           hdr[23] = UInt8(k & 0xFF)
-            hdr[24] = UInt8((m >> 8) & 0xFF);           hdr[25] = UInt8(m & 0xFF)
-            hdr[26] = UInt8((elapsedTenths >> 8) & 0xFF); hdr[27] = UInt8(elapsedTenths & 0xFF)
-            hdr[28] = flags; hdr[29] = 0; hdr[30] = 0; hdr[31] = 0
-
+        udpSendQueue.async { [self] in
+            if udpScratch.count < shardLen {
+                udpScratch = [UInt8](repeating: 0, count: shardLen)
+            }
             var dest = peerCopy
             let totalShards = k + m
-            var scratch = [UInt8](repeating: 0, count: shardLen)
             annexB.withUnsafeBytes { raw in
                 guard let srcBase = raw.baseAddress else { return }
-                hdr.withUnsafeMutableBytes { hdrRaw in
+                udpHdr.withUnsafeMutableBytes { hdrRaw in
                     let hdrPtr = hdrRaw.baseAddress!
                     let hdrBytes = hdrPtr.assumingMemoryBound(to: UInt8.self)
-                    scratch.withUnsafeMutableBytes { padRaw in
+                    hdrBytes[4]  = UInt8((seq >> 24) & 0xFF);        hdrBytes[5]  = UInt8((seq >> 16) & 0xFF)
+                    hdrBytes[6]  = UInt8((seq >> 8) & 0xFF);         hdrBytes[7]  = UInt8(seq & 0xFF)
+                    hdrBytes[8]  = UInt8((poseId >> 24) & 0xFF);     hdrBytes[9]  = UInt8((poseId >> 16) & 0xFF)
+                    hdrBytes[10] = UInt8((poseId >> 8) & 0xFF);      hdrBytes[11] = UInt8(poseId & 0xFF)
+                    hdrBytes[12] = UInt8((ltrToken >> 24) & 0xFF);   hdrBytes[13] = UInt8((ltrToken >> 16) & 0xFF)
+                    hdrBytes[14] = UInt8((ltrToken >> 8) & 0xFF);    hdrBytes[15] = UInt8(ltrToken & 0xFF)
+                    hdrBytes[16] = UInt8((totalBytes >> 24) & 0xFF); hdrBytes[17] = UInt8((totalBytes >> 16) & 0xFF)
+                    hdrBytes[18] = UInt8((totalBytes >> 8) & 0xFF);  hdrBytes[19] = UInt8(totalBytes & 0xFF)
+                    hdrBytes[22] = UInt8((k >> 8) & 0xFF);           hdrBytes[23] = UInt8(k & 0xFF)
+                    hdrBytes[24] = UInt8((m >> 8) & 0xFF);           hdrBytes[25] = UInt8(m & 0xFF)
+                    hdrBytes[26] = UInt8((elapsedTenths >> 8) & 0xFF); hdrBytes[27] = UInt8(elapsedTenths & 0xFF)
+                    hdrBytes[28] = flags; hdrBytes[29] = 0; hdrBytes[30] = 0; hdrBytes[31] = 0
+                    udpScratch.withUnsafeMutableBytes { padRaw in
                         let padPtr = padRaw.baseAddress!
-                        withUnsafeMutablePointer(to: &dest) { dp in
-                            var iov = [iovec(), iovec(), iovec()]
-                            var mh = msghdr()
-                            mh.msg_name = UnsafeMutableRawPointer(dp)
-                            mh.msg_namelen = peerLenCopy
-                            for idx in 0..<totalShards {
-                                hdrBytes[20] = UInt8((idx >> 8) & 0xFF)
-                                hdrBytes[21] = UInt8(idx & 0xFF)
-                                iov[0] = iovec(iov_base: hdrPtr, iov_len: 32)
-                                if idx < k {
-                                    let off = idx * shardLen
-                                    let avail = max(0, min(shardLen, totalBytes - off))
-                                    if avail == shardLen {
-                                        iov[1] = iovec(iov_base: UnsafeMutableRawPointer(mutating: srcBase.advanced(by: off)), iov_len: shardLen)
-                                        iov.withUnsafeMutableBufferPointer { ib in
-                                            mh.msg_iov = ib.baseAddress
+                        udpZeroPad.withUnsafeBytes { zeroRaw in
+                            let zeroPtr = UnsafeMutableRawPointer(mutating: zeroRaw.baseAddress!)
+                            udpIov.withUnsafeMutableBufferPointer { ib in
+                                let iovBase = ib.baseAddress!
+                                withUnsafeMutablePointer(to: &dest) { dp in
+                                    var mh = msghdr()
+                                    mh.msg_name = UnsafeMutableRawPointer(dp)
+                                    mh.msg_namelen = peerLenCopy
+                                    mh.msg_iov = iovBase
+                                    for idx in 0..<totalShards {
+                                        hdrBytes[20] = UInt8((idx >> 8) & 0xFF)
+                                        hdrBytes[21] = UInt8(idx & 0xFF)
+                                        iovBase[0] = iovec(iov_base: hdrPtr, iov_len: 32)
+                                        if idx < k {
+                                            let off = idx * shardLen
+                                            let avail = max(0, min(shardLen, totalBytes - off))
+                                            if avail == shardLen {
+                                                iovBase[1] = iovec(iov_base: UnsafeMutableRawPointer(mutating: srcBase.advanced(by: off)), iov_len: shardLen)
+                                                mh.msg_iovlen = 2
+                                                _ = sendmsg(sock, &mh, 0)
+                                            } else {
+                                                let padRem = shardLen - avail
+                                                let zPtr: UnsafeMutableRawPointer
+                                                if padRem <= zeroRaw.count {
+                                                    zPtr = zeroPtr
+                                                } else {
+                                                    memset(padPtr, 0, padRem)
+                                                    zPtr = padPtr
+                                                }
+                                                if avail > 0 {
+                                                    iovBase[1] = iovec(iov_base: UnsafeMutableRawPointer(mutating: srcBase.advanced(by: off)), iov_len: avail)
+                                                    iovBase[2] = iovec(iov_base: zPtr, iov_len: padRem)
+                                                    mh.msg_iovlen = 3
+                                                } else {
+                                                    iovBase[1] = iovec(iov_base: zPtr, iov_len: padRem)
+                                                    mh.msg_iovlen = 2
+                                                }
+                                                _ = sendmsg(sock, &mh, 0)
+                                            }
+                                        } else {
+                                            // VRmin can decode as soon as k packets arrive. Send all
+                                            // data first, then compute and send each parity row in order.
+                                            RSCodec.shared.encodeParityShard(payload: srcBase.assumingMemoryBound(to: UInt8.self),
+                                                totalLen: totalBytes, k: k, row: idx - k, shardLen: shardLen,
+                                                into: padPtr.assumingMemoryBound(to: UInt8.self))
+                                            iovBase[1] = iovec(iov_base: padPtr, iov_len: shardLen)
                                             mh.msg_iovlen = 2
                                             _ = sendmsg(sock, &mh, 0)
                                         }
-                                    } else {
-                                        iov[1] = iovec(iov_base: UnsafeMutableRawPointer(mutating: srcBase.advanced(by: off)), iov_len: avail)
-                                        iov[2] = iovec(iov_base: padPtr, iov_len: shardLen - avail)
-                                        iov.withUnsafeMutableBufferPointer { ib in
-                                            mh.msg_iov = ib.baseAddress
-                                            mh.msg_iovlen = avail > 0 ? 3 : 2
-                                            if avail == 0 { ib[1] = ib[2] }
-                                            _ = sendmsg(sock, &mh, 0)
-                                        }
-                                    }
-                                } else {
-                                    // VRmin can decode as soon as k packets arrive. Send all
-                                    // data first, then compute and send each parity row in order.
-                                    RSCodec.shared.encodeParityShard(payload: srcBase.assumingMemoryBound(to: UInt8.self),
-                                        totalLen: totalBytes, k: k, row: idx - k, shardLen: shardLen,
-                                        into: padPtr.assumingMemoryBound(to: UInt8.self))
-                                    iov[1] = iovec(iov_base: padPtr, iov_len: shardLen)
-                                    iov.withUnsafeMutableBufferPointer { ib in
-                                        mh.msg_iov = ib.baseAddress
-                                        mh.msg_iovlen = 2
-                                        _ = sendmsg(sock, &mh, 0)
                                     }
                                 }
                             }
@@ -7377,17 +7815,6 @@ final class NativeLink {
             if ask { shared.requestKey() }   // (se descartó video y la cola ya bajó: un cuadro completo para seguir)
             if !ok { Darwin.shutdown(f, SHUT_RDWR) }
         }
-    }
-
-    private func readExact(_ fd: Int32, _ n: Int) -> Data? {
-        var d = Data(count: n)
-        var off = 0
-        while off < n {
-            let r = d.withUnsafeMutableBytes { Darwin.recv(fd, $0.baseAddress! + off, n - off, 0) }
-            if r <= 0 { return nil }
-            off += r
-        }
-        return d
     }
 
     func start(handler: @escaping (Data) -> Void) {
@@ -7497,22 +7924,20 @@ final class NativeLink {
                 // Emparejado: el primer mensaje del Quest trae su clave (o el código que le mostramos)
                 var tv = timeval(tv_sec: 5, tv_usec: 0)
                 setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                let rx = BufferedIpcReader(capacity: 65536)
                 var authOK = false
                 var newToken: String?
-                if let h = readExact(c, 4) {
-                    let n = Int(h[0]) << 24 | Int(h[1]) << 16 | Int(h[2]) << 8 | Int(h[3])
-                    if n > 0, n < 4096, let body = readExact(c, n),
-                       let o = try? JSONSerialization.jsonObject(with: body) as? [String: Any], (o["type"] as? String) == "auth" {
-                        switch pairing.check(o, ip: ip) {
-                        case .ok(let t):
-                            authOK = true; newToken = t; QuestModel.name = (o["device"] as? String) ?? ""
-                            toHost(["qvb": "quest_peer", "ip": ip, "device": QuestModel.name, "usb": ip.hasPrefix("fe80")])
-                        case .needCode(let wrong):
-                            var m = Data([3]); m.append(Data("{\"type\":\"auth\",\"ok\":false,\"need\":\"code\",\"wrong\":\(wrong)}".utf8))
-                            var len = UInt32(m.count).bigEndian
-                            var out = Data(bytes: &len, count: 4); out.append(m)
-                            _ = out.withUnsafeBytes { Darwin.send(c, $0.baseAddress!, $0.count, 0) }
-                        }
+                if let body = rx.readLengthPrefixedData(c, maxLen: 4095),
+                   let o = try? JSONSerialization.jsonObject(with: body) as? [String: Any], (o["type"] as? String) == "auth" {
+                    switch pairing.check(o, ip: ip) {
+                    case .ok(let t):
+                        authOK = true; newToken = t; QuestModel.name = (o["device"] as? String) ?? ""
+                        toHost(["qvb": "quest_peer", "ip": ip, "device": QuestModel.name, "usb": ip.hasPrefix("fe80")])
+                    case .needCode(let wrong):
+                        var m = Data([3]); m.append(Data("{\"type\":\"auth\",\"ok\":false,\"need\":\"code\",\"wrong\":\(wrong)}".utf8))
+                        var len = UInt32(m.count).bigEndian
+                        var out = Data(bytes: &len, count: 4); out.append(m)
+                        _ = out.withUnsafeBytes { Darwin.send(c, $0.baseAddress!, $0.count, 0) }
                     }
                 }
                 if !authOK { print("[quest] Conexión de \(ip) sin emparejar: se pidió el código"); Darwin.close(c); continue }
@@ -7540,11 +7965,7 @@ final class NativeLink {
                 shared.requestKey()
                 onConnect?()
                 Thread.detachNewThread { [self] in
-                    while true {
-                        guard let h = readExact(c, 4) else { break }
-                        let n = Int(h[0]) << 24 | Int(h[1]) << 16 | Int(h[2]) << 8 | Int(h[3])
-                        if n <= 0 || n > 1 << 20 { break }
-                        guard let body = readExact(c, n) else { break }
+                    while let body = rx.readLengthPrefixedData(c, maxLen: 1 << 20) {
                         handler(body)
                     }
                     sendQueue.sync {}   // que no quede nada escribiendo en este socket
@@ -8690,9 +9111,10 @@ final class VRRecorder {
         }
     }
 
-    func feedGameAudio(_ samples: [Int16], count: Int, sampleRate: Double) {
+    func feedGameAudio(_ samples: ArraySlice<Int16>, sampleRate: Double) {
+        let count = samples.count
         guard wantsGameAudio, count >= 2 else { return }
-        var stereo = Array(samples.prefix(count))
+        var stereo = Array(samples)
         let frames = count / 2
         lock.lock(); let mixMic = cfg.mic; lock.unlock()
         if mixMic {
@@ -8790,12 +9212,16 @@ final class VRRecorder {
 /// «VRmin Mic» para que juegos en Linux VM (VRChat) y Wine usen el micrófono del visor, y la restaura al salir.
 final class MicOut {
     static let shared = MicOut()
-    static var isEnabled: Bool {
-        if let txt = try? String(contentsOfFile: "mic-toggle.txt", encoding: .utf8) {
+    private static let toggleCache = WatchedFileCache<Bool>(
+        path: "mic-toggle.txt", initial: env["VR_MIC"] == "quest"
+    ) { txt, _ in
+        if let txt {
             return txt.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
         }
         return env["VR_MIC"] == "quest"
     }
+    static var isEnabled: Bool { toggleCache.get() }
+    static func invalidateToggleCache() { toggleCache.invalidate() }
     private let lock = NSLock()
     private var ring = [Int16](repeating: 0, count: 48000)   // (1 s)
     private var rd = 0, wr = 0, count = 0, primed = false, started = false, failed = false
@@ -10508,6 +10934,78 @@ final class QuestProTongueTracker {
 final class VRCFaceTrackingOSC {
     static let shared = VRCFaceTrackingOSC()
 
+    private enum UEParam: Int, CaseIterable {
+        case EyeLeftX = 0, EyeLeftY, EyeRightX, EyeRightY, EyeX, EyeY
+        case EyeClosedLeft, EyeClosedRight, EyeOpenLeft, EyeOpenRight
+        case EyeLidLeft, EyeLidRight, EyeLid
+        case EyeLidExpandedLeft, EyeLidExpandedRight, EyeLidExpanded
+        case EyeLidExpandedSqueezeLeft, EyeLidExpandedSqueezeRight, EyeLidExpandedSqueeze
+        case EyeSquintLeft, EyeSquintRight, EyeSqueezeLeft, EyeSqueezeRight, EyeWideLeft, EyeWideRight
+        case BrowPinchLeft, BrowPinchRight, BrowLowererLeft, BrowLowererRight
+        case BrowInnerUpLeft, BrowInnerUpRight, BrowOuterUpLeft, BrowOuterUpRight
+        case BrowUpLeft, BrowUpRight, BrowDownLeft, BrowDownRight
+        case BrowExpressionLeft, BrowExpressionRight
+        case CheekPuffLeft, CheekPuffRight, CheekSuckLeft, CheekSuckRight
+        case CheekPuffSuckLeft, CheekPuffSuckRight
+        case CheekSquintLeft, CheekSquintRight, NoseSneerLeft, NoseSneerRight, NoseSneer
+        case JawOpen, JawLeft, JawRight, JawX, JawForward, MouthClosed, JawClench
+        case MouthUpperUpLeft, MouthUpperUpRight, MouthUpperUp
+        case MouthLowerDownLeft, MouthLowerDownRight, MouthLowerDown
+        case MouthCornerPullLeft, MouthCornerPullRight, MouthCornerSlantLeft, MouthCornerSlantRight
+        case MouthFrownLeft, MouthFrownRight
+        case MouthStretchLeft, MouthStretchRight, MouthDimpleLeft, MouthDimpleRight
+        case MouthRaiserUpper, MouthRaiserLower, MouthPressLeft, MouthPressRight, MouthPress
+        case MouthTightenerLeft, MouthTightenerRight
+        case MouthUpperLeft, MouthUpperRight, MouthLowerLeft, MouthLowerRight, MouthX
+        case SmileFrownLeft, SmileFrownRight, SmileSadLeft, SmileSadRight
+        case LipSuckUpperLeft, LipSuckUpperRight, LipSuckUpper
+        case LipSuckLowerLeft, LipSuckLowerRight, LipSuckLower, LipSuck
+        case LipFunnelUpperLeft, LipFunnelUpperRight, LipFunnelLowerLeft, LipFunnelLowerRight
+        case LipFunnelUpper, LipFunnelLower, LipFunnel
+        case LipPuckerUpperLeft, LipPuckerUpperRight, LipPuckerLowerLeft, LipPuckerLowerRight
+        case LipPucker, LipPuckerFunnel
+        case TongueOut, TongueLongStep1, TongueLongStep2, TongueUp, TongueDown, TongueLeft, TongueRight
+        case TongueY, TongueX, TongueCurlUp, TongueBendDown, TongueRoll, TongueFlat, TongueSquish
+        case TongueTwistLeft, TongueTwistRight
+
+        static let count = UEParam.allCases.count
+        static let indexByName: [String: Int] = {
+            var m: [String: Int] = [:]
+            m.reserveCapacity(UEParam.allCases.count)
+            for p in UEParam.allCases { m[String(describing: p)] = p.rawValue }
+            return m
+        }()
+    }
+
+    private struct ResolvedFloatBinding {
+        let paramIdx: Int
+        let oscFloatPrefix: [UInt8]   // pre-padded OSC address + ",f\0\0"
+        let lastIdx: Int
+    }
+
+    private struct ResolvedBinaryBit {
+        let weight: Int
+        let oscTrue: [UInt8]
+        let oscFalse: [UInt8]
+        let lastIdx: Int
+    }
+
+    private struct ResolvedBinaryBinding {
+        let paramIdx: Int
+        let bits: [ResolvedBinaryBit]
+        let negTrue: [UInt8]?
+        let negFalse: [UInt8]?
+        let negLastIdx: Int
+        let maxInt: Int
+    }
+
+    private struct ResolvedStatusBool {
+        let oscTrue: [UInt8]
+        let oscFalse: [UInt8]
+        let isEye: Bool
+        let lastIdx: Int
+    }
+
     private struct BinaryBinding {
         let key: String
         let bits: [(weight: Int, address: String)]
@@ -10518,20 +11016,45 @@ final class VRCFaceTrackingOSC {
     private let lock = NSLock()
     private var sock: Int32 = -1
     private var dest = sockaddr_in()
-    private var enabled = env["VR_FACE_TRACKING"] != "0"
-    private var lastToggleCheck: UInt64 = 0
+    private let toggleCache = WatchedFileCache<Bool>(
+        path: "ft-toggle.txt", initial: env["VR_FACE_TRACKING"] != "0"
+    ) { txt, prev in
+        guard let txt else { return prev }
+        let t = txt.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? prev : (t != "0")
+    }
     private var lastFullRefresh: UInt64 = 0
     private var lastAvatarScan: UInt64 = 0
     private var loggedActive = false
     private var listenerStarted = false
     private var currentAvatarId: String?
 
-    private var lastFloat: [String: Float] = [:]
-    private var lastBool: [String: Bool] = [:]
-    private var avatarFloatBindings: [(address: String, key: String)] = []
-    private var avatarBinaryBindings: [BinaryBinding] = []
-    private var avatarStatusBools: [(address: String, isEye: Bool)] = []
+    private var avatarFloatBindings: [ResolvedFloatBinding] = []
+    private var avatarBinaryBindings: [ResolvedBinaryBinding] = []
+    private var avatarStatusBools: [ResolvedStatusBool] = []
+    private var avatarFloatLast: [Float] = []
+    private var avatarFloatValid: [Bool] = []
+    private var avatarBoolLast: [Bool] = []
+    private var avatarBoolValid: [Bool] = []
     private var avatarLoadedName: String = ""
+
+    private let fallbackBindings: [ResolvedFloatBinding]
+    private var fallbackFloatLast: [Float]
+    private var fallbackFloatValid: [Bool]
+
+    private var rawWeights = [Float](repeating: 0, count: 70)
+    private var ueValues = [Float](repeating: 0, count: UEParam.count)
+    private var ueGen = [UInt64](repeating: 0, count: UEParam.count)
+    private var curGen: UInt64 = 0
+    private var bundleBuf: [UInt8] = {
+        var b = Array("#bundle\0".utf8) + [0, 0, 0, 0, 0, 0, 0, 1]
+        b.reserveCapacity(1400)
+        return b
+    }()
+    private var bundleCount = 0
+
+    private static let oscLeftRightPitchYawHeader = oscPadBytes("/tracking/eye/LeftRightPitchYaw") + oscPadBytes(",ffff")
+    private static let oscEyesClosedHeader = oscPadBytes("/tracking/eye/EyesClosedAmount") + oscPadBytes(",f")
 
     private static let fallbackKeys: [String] = [
         "EyeLeftX", "EyeLeftY", "EyeRightX", "EyeRightY", "EyeX", "EyeY",
@@ -10570,6 +11093,20 @@ final class VRCFaceTrackingOSC {
         dest.sin_family = sa_family_t(AF_INET)
         dest.sin_port = port.bigEndian
         dest.sin_addr.s_addr = inet_addr("127.0.0.1")
+
+        var fb: [ResolvedFloatBinding] = []
+        fb.reserveCapacity(Self.fallbackKeys.count * 2)
+        var idx = 0
+        for key in Self.fallbackKeys {
+            guard let pIdx = UEParam.indexByName[key] else { continue }
+            fb.append(ResolvedFloatBinding(paramIdx: pIdx, oscFloatPrefix: Self.oscFloatPrefix("/avatar/parameters/FT/v2/\(key)"), lastIdx: idx))
+            idx += 1
+            fb.append(ResolvedFloatBinding(paramIdx: pIdx, oscFloatPrefix: Self.oscFloatPrefix("/avatar/parameters/v2/\(key)"), lastIdx: idx))
+            idx += 1
+        }
+        self.fallbackBindings = fb
+        self.fallbackFloatLast = [Float](repeating: 0, count: idx)
+        self.fallbackFloatValid = [Bool](repeating: false, count: idx)
     }
 
     private func ensureSocket() -> Int32 {
@@ -10629,8 +11166,9 @@ final class VRCFaceTrackingOSC {
         lock.lock()
         currentAvatarId = avatarId
         lastAvatarScan = 0
-        lastFloat.removeAll()
-        lastBool.removeAll()
+        for i in avatarFloatValid.indices { avatarFloatValid[i] = false }
+        for i in avatarBoolValid.indices { avatarBoolValid[i] = false }
+        for i in fallbackFloatValid.indices { fallbackFloatValid[i] = false }
         lock.unlock()
     }
 
@@ -10753,31 +11291,76 @@ final class VRCFaceTrackingOSC {
         let avName = (json["name"] as? String) ?? best.deletingPathExtension().lastPathComponent
         guard !floatBindings.isEmpty || !binaryBindings.isEmpty else { return }
 
+        var resolvedFloats: [ResolvedFloatBinding] = []
+        resolvedFloats.reserveCapacity(floatBindings.count)
+        for (idx, fb) in floatBindings.enumerated() {
+            if let pIdx = UEParam.indexByName[fb.key] {
+                resolvedFloats.append(ResolvedFloatBinding(
+                    paramIdx: pIdx, oscFloatPrefix: Self.oscFloatPrefix(fb.address), lastIdx: idx
+                ))
+            }
+        }
+        var boolCount = 0
+        var resolvedStatuses: [ResolvedStatusBool] = []
+        resolvedStatuses.reserveCapacity(statusBools.count)
+        for sb in statusBools {
+            resolvedStatuses.append(ResolvedStatusBool(
+                oscTrue: Self.oscBoolBytes(sb.address, true),
+                oscFalse: Self.oscBoolBytes(sb.address, false),
+                isEye: sb.isEye,
+                lastIdx: boolCount
+            ))
+            boolCount += 1
+        }
+        var resolvedBins: [ResolvedBinaryBinding] = []
+        resolvedBins.reserveCapacity(binaryBindings.count)
+        for bb in binaryBindings {
+            guard let pIdx = UEParam.indexByName[bb.key] else { continue }
+            var negTrue: [UInt8]? = nil, negFalse: [UInt8]? = nil, negIdx = -1
+            if let na = bb.negativeAddress {
+                negTrue = Self.oscBoolBytes(na, true)
+                negFalse = Self.oscBoolBytes(na, false)
+                negIdx = boolCount
+                boolCount += 1
+            }
+            var rBits: [ResolvedBinaryBit] = []
+            rBits.reserveCapacity(bb.bits.count)
+            for bit in bb.bits {
+                rBits.append(ResolvedBinaryBit(
+                    weight: bit.weight,
+                    oscTrue: Self.oscBoolBytes(bit.address, true),
+                    oscFalse: Self.oscBoolBytes(bit.address, false),
+                    lastIdx: boolCount
+                ))
+                boolCount += 1
+            }
+            resolvedBins.append(ResolvedBinaryBinding(
+                paramIdx: pIdx, bits: rBits, negTrue: negTrue, negFalse: negFalse,
+                negLastIdx: negIdx, maxInt: bb.maxInt
+            ))
+        }
+
         lock.lock()
-        let changed = avName != avatarLoadedName || floatBindings.count != avatarFloatBindings.count || binaryBindings.count != avatarBinaryBindings.count
-        avatarFloatBindings = floatBindings
-        avatarBinaryBindings = binaryBindings
-        avatarStatusBools = statusBools
+        let changed = avName != avatarLoadedName || resolvedFloats.count != avatarFloatBindings.count || resolvedBins.count != avatarBinaryBindings.count
+        avatarFloatBindings = resolvedFloats
+        avatarBinaryBindings = resolvedBins
+        avatarStatusBools = resolvedStatuses
         avatarLoadedName = avName
+        if changed || avatarFloatLast.count != resolvedFloats.count {
+            avatarFloatLast = [Float](repeating: 0, count: resolvedFloats.count)
+            avatarFloatValid = [Bool](repeating: false, count: resolvedFloats.count)
+        }
+        if changed || avatarBoolLast.count != boolCount {
+            avatarBoolLast = [Bool](repeating: false, count: boolCount)
+            avatarBoolValid = [Bool](repeating: false, count: boolCount)
+        }
         if changed {
-            lastFloat.removeAll()
-            lastBool.removeAll()
+            for i in fallbackFloatValid.indices { fallbackFloatValid[i] = false }
         }
         lock.unlock()
         if changed {
-            print("[vrcft] Matched VRChat avatar «\(avName)» (\(floatBindings.count) float, \(binaryBindings.count) binary FT params)")
+            print("[vrcft] Matched VRChat avatar «\(avName)» (\(resolvedFloats.count) float, \(resolvedBins.count) binary FT params)")
         }
-    }
-
-    private func isEnabled(now: UInt64) -> Bool {
-        if now - lastToggleCheck > 500_000_000 {
-            lastToggleCheck = now
-            if let s = try? String(contentsOfFile: "ft-toggle.txt", encoding: .utf8) {
-                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !t.isEmpty { enabled = t != "0" }
-            }
-        }
-        return enabled
     }
 
     func ingest(_ payload: Data) {
@@ -10785,26 +11368,23 @@ final class VRCFaceTrackingOSC {
         // [0] flags (u8), [1..2] weightCount (u16 LE),
         // [3..18] leftQ (4f), [19..34] rightQ (4f), [35..42] eyeConf (2f), [43..] weights (Nf)
         guard payload.count >= 43 else { return }
+        guard toggleCache.get() else { return }
         let now = DispatchTime.now().uptimeNanoseconds
 
         lock.lock()
-        guard isEnabled(now: now) else { lock.unlock(); return }
         startAvatarListenerIfNeeded()
         refreshAvatarConfigIfNeeded(now: now)
         let firstLog = !loggedActive
         if firstLog { loggedActive = true }
-        let floatBinds = avatarFloatBindings
-        let binBinds = avatarBinaryBindings
-        let statusBinds = avatarStatusBools
         let forceRefresh = now - lastFullRefresh > 5_000_000_000
         if forceRefresh { lastFullRefresh = now }
-        lock.unlock()
-        QuestProTongueTracker.shared.startIfAvailable()
+        let fd = ensureSocket()
+        let portNum = UInt16(bigEndian: dest.sin_port)
 
         let base = payload.startIndex
         let flags = payload[base]
         let weightCount = Int(payload[base + 1]) | (Int(payload[base + 2]) << 8)
-        guard payload.count >= 43 + weightCount * 4 else { return }
+        guard payload.count >= 43 + weightCount * 4 else { lock.unlock(); return }
 
         func readF(_ offset: Int) -> Float {
             var bits: UInt32 = 0
@@ -10822,13 +11402,13 @@ final class VRCFaceTrackingOSC {
         let faceValid = (flags & 0x04) != 0
 
         if firstLog {
-            print("[vrcft] Quest Pro Eye & Face Tracking active → VRChat OSC 127.0.0.1:\(UInt16(bigEndian: dest.sin_port)) (eye=\(leftValid || rightValid), face=\(faceValid), weights=\(weightCount))")
+            print("[vrcft] Quest Pro Eye & Face Tracking active → VRChat OSC 127.0.0.1:\(portNum) (eye=\(leftValid || rightValid), face=\(faceValid), weights=\(weightCount))")
         }
 
-        var w = [Float](repeating: 0, count: 70)
         if faceValid {
             let n = min(weightCount, 70)
-            for idx in 0..<n { w[idx] = max(0, min(1, readF(43 + idx * 4))) }
+            for idx in 0..<n { rawWeights[idx] = max(0, min(1, readF(43 + idx * 4))) }
+            if n < 70 { for idx in n..<70 { rawWeights[idx] = 0 } }
         }
 
         // Convert OpenXR VIEW-space gaze quaternion to pitch/yaw
@@ -10849,8 +11429,8 @@ final class VRCFaceTrackingOSC {
         let rad2deg: Float = 180.0 / Float.pi
         let maxYaw: Float = 45.0 * Float.pi / 180.0
         let maxPitch: Float = 35.0 * Float.pi / 180.0
-        func clamp11(_ x: Float) -> Float { max(-1, min(1, x)) }
-        func clamp01(_ x: Float) -> Float { max(0, min(1, x)) }
+        @inline(__always) func clamp11(_ x: Float) -> Float { max(-1, min(1, x)) }
+        @inline(__always) func clamp01(_ x: Float) -> Float { max(0, min(1, x)) }
 
         let eyeLeftX = clamp11(useL.yawRad / maxYaw)
         let eyeLeftY = clamp11(useL.pitchUpRad / maxPitch)
@@ -10859,8 +11439,17 @@ final class VRCFaceTrackingOSC {
         let eyeX = (eyeLeftX + eyeRightX) * 0.5
         let eyeY = (eyeLeftY + eyeRightY) * 0.5
 
-        var msgs: [Data] = []
-        msgs.reserveCapacity(96)
+        // Reset enum-indexed Unified Expressions table in O(1) via generation counter
+        curGen &+= 1
+        if curGen == 0 {
+            curGen = 1
+            for i in ueGen.indices { ueGen[i] = 0 }
+        }
+        @inline(__always) func setUE(_ p: UEParam, _ val: Float) {
+            let idx = p.rawValue
+            ueValues[idx] = val
+            ueGen[idx] = curGen
+        }
 
         // 1. VRChat Native Eye Tracking OSC (works on ALL VRChat avatars)
         if leftValid || rightValid {
@@ -10868,299 +11457,323 @@ final class VRCFaceTrackingOSC {
             let lYawVrc = max(-90, min(90, useL.yawRad * rad2deg))
             let rPitchVrc = max(-90, min(90, -useR.pitchUpRad * rad2deg))
             let rYawVrc = max(-90, min(90, useR.yawRad * rad2deg))
-            msgs.append(Self.oscMessage("/tracking/eye/LeftRightPitchYaw", floats: [lPitchVrc, lYawVrc, rPitchVrc, rYawVrc]))
+            appendOscFloat4(Self.oscLeftRightPitchYawHeader, lPitchVrc, lYawVrc, rPitchVrc, rYawVrc, fd: fd)
         }
         if faceValid {
-            let closedAvg = clamp01((w[12] + w[13]) * 0.5)
-            msgs.append(Self.oscMessage("/tracking/eye/EyesClosedAmount", floats: [closedAvg]))
+            let closedAvg = clamp01((rawWeights[12] + rawWeights[13]) * 0.5)
+            appendOscFloat1(Self.oscEyesClosedHeader, closedAvg, fd: fd)
         }
 
-        // 2. Build Unified Expressions v2 map from Meta Quest Pro XrFaceExpression2FB (0..69)
-        var ue: [String: Float] = [:]
-        ue.reserveCapacity(96)
-        ue["EyeLeftX"] = eyeLeftX
-        ue["EyeLeftY"] = eyeLeftY
-        ue["EyeRightX"] = eyeRightX
-        ue["EyeRightY"] = eyeRightY
-        ue["EyeX"] = eyeX
-        ue["EyeY"] = eyeY
+        // 2. Populate Unified Expressions v2 array from Meta Quest Pro XrFaceExpression2FB (0..69)
+        setUE(.EyeLeftX, eyeLeftX)
+        setUE(.EyeLeftY, eyeLeftY)
+        setUE(.EyeRightX, eyeRightX)
+        setUE(.EyeRightY, eyeRightY)
+        setUE(.EyeX, eyeX)
+        setUE(.EyeY, eyeY)
 
         if faceValid {
-            // VRCFaceTracking v5 Unified Expressions eyelid spec:
-            // EyeLid* = openness * 0.75 + wide * 0.25  (0.0 = closed, 0.75 = neutral open, 1.0 = wide!)
-            // Compensate slight Quest Pro closed-eye false trigger when looking down.
-            let closedL = clamp01(w[12] - w[14] * 0.20)
-            let closedR = clamp01(w[13] - w[15] * 0.20)
+            let closedL = clamp01(rawWeights[12] - rawWeights[14] * 0.20)
+            let closedR = clamp01(rawWeights[13] - rawWeights[15] * 0.20)
             let openL = 1 - closedL, openR = 1 - closedR
-            let wideL = w[59], wideR = w[60]
-            let squintL = w[28], squintR = w[29]
+            let wideL = rawWeights[59], wideR = rawWeights[60]
+            let squintL = rawWeights[28], squintR = rawWeights[29]
             let lidL = clamp01(openL * 0.75 + wideL * 0.25)
             let lidR = clamp01(openR * 0.75 + wideR * 0.25)
             let lidAvg = (lidL + lidR) * 0.5
-            ue["EyeClosedLeft"] = closedL
-            ue["EyeClosedRight"] = closedR
-            ue["EyeOpenLeft"] = openL
-            ue["EyeOpenRight"] = openR
-            ue["EyeLidLeft"] = lidL
-            ue["EyeLidRight"] = lidR
-            ue["EyeLid"] = lidAvg
-            ue["EyeWideLeft"] = wideL
-            ue["EyeWideRight"] = wideR
-            ue["EyeSquintLeft"] = squintL
-            ue["EyeSquintRight"] = squintR
-            ue["EyeSqueezeLeft"] = squintL
-            ue["EyeSqueezeRight"] = squintR
-            ue["EyeLidExpandedLeft"] = lidL
-            ue["EyeLidExpandedRight"] = lidR
-            ue["EyeLidExpanded"] = lidAvg
+            setUE(.EyeClosedLeft, closedL)
+            setUE(.EyeClosedRight, closedR)
+            setUE(.EyeOpenLeft, openL)
+            setUE(.EyeOpenRight, openR)
+            setUE(.EyeLidLeft, lidL)
+            setUE(.EyeLidRight, lidR)
+            setUE(.EyeLid, lidAvg)
+            setUE(.EyeWideLeft, wideL)
+            setUE(.EyeWideRight, wideR)
+            setUE(.EyeSquintLeft, squintL)
+            setUE(.EyeSquintRight, squintR)
+            setUE(.EyeSqueezeLeft, squintL)
+            setUE(.EyeSqueezeRight, squintR)
+            setUE(.EyeLidExpandedLeft, lidL)
+            setUE(.EyeLidExpandedRight, lidR)
+            setUE(.EyeLidExpanded, lidAvg)
             let expSqL = openL < 0.05 ? -squintL : lidL
             let expSqR = openR < 0.05 ? -squintR : lidR
-            ue["EyeLidExpandedSqueezeLeft"] = clamp11(expSqL)
-            ue["EyeLidExpandedSqueezeRight"] = clamp11(expSqR)
-            ue["EyeLidExpandedSqueeze"] = clamp11((expSqL + expSqR) * 0.5)
+            setUE(.EyeLidExpandedSqueezeLeft, clamp11(expSqL))
+            setUE(.EyeLidExpandedSqueezeRight, clamp11(expSqR))
+            setUE(.EyeLidExpandedSqueeze, clamp11((expSqL + expSqR) * 0.5))
 
             // Brows
-            ue["BrowPinchLeft"] = w[0]
-            ue["BrowPinchRight"] = w[1]
-            ue["BrowLowererLeft"] = w[0]
-            ue["BrowLowererRight"] = w[1]
-            ue["BrowInnerUpLeft"] = w[22]
-            ue["BrowInnerUpRight"] = w[23]
-            ue["BrowOuterUpLeft"] = w[57]
-            ue["BrowOuterUpRight"] = w[58]
-            let browUpL = (w[22] + w[57]) * 0.5, browUpR = (w[23] + w[58]) * 0.5
-            ue["BrowUpLeft"] = browUpL
-            ue["BrowUpRight"] = browUpR
-            ue["BrowDownLeft"] = w[0]
-            ue["BrowDownRight"] = w[1]
-            ue["BrowExpressionLeft"] = clamp11(browUpL - w[0])
-            ue["BrowExpressionRight"] = clamp11(browUpR - w[1])
+            setUE(.BrowPinchLeft, rawWeights[0])
+            setUE(.BrowPinchRight, rawWeights[1])
+            setUE(.BrowLowererLeft, rawWeights[0])
+            setUE(.BrowLowererRight, rawWeights[1])
+            setUE(.BrowInnerUpLeft, rawWeights[22])
+            setUE(.BrowInnerUpRight, rawWeights[23])
+            setUE(.BrowOuterUpLeft, rawWeights[57])
+            setUE(.BrowOuterUpRight, rawWeights[58])
+            let browUpL = (rawWeights[22] + rawWeights[57]) * 0.5, browUpR = (rawWeights[23] + rawWeights[58]) * 0.5
+            setUE(.BrowUpLeft, browUpL)
+            setUE(.BrowUpRight, browUpR)
+            setUE(.BrowDownLeft, rawWeights[0])
+            setUE(.BrowDownRight, rawWeights[1])
+            setUE(.BrowExpressionLeft, clamp11(browUpL - rawWeights[0]))
+            setUE(.BrowExpressionRight, clamp11(browUpR - rawWeights[1]))
 
             // Cheeks & Nose
-            ue["CheekPuffLeft"] = w[2]
-            ue["CheekPuffRight"] = w[3]
-            ue["CheekSquintLeft"] = w[4]
-            ue["CheekSquintRight"] = w[5]
-            ue["CheekSuckLeft"] = w[6]
-            ue["CheekSuckRight"] = w[7]
-            ue["CheekPuffSuckLeft"] = clamp11(w[2] - w[6])
-            ue["CheekPuffSuckRight"] = clamp11(w[3] - w[7])
-            ue["NoseSneerLeft"] = w[55]
-            ue["NoseSneerRight"] = w[56]
-            ue["NoseSneer"] = (w[55] + w[56]) * 0.5
+            setUE(.CheekPuffLeft, rawWeights[2])
+            setUE(.CheekPuffRight, rawWeights[3])
+            setUE(.CheekSquintLeft, rawWeights[4])
+            setUE(.CheekSquintRight, rawWeights[5])
+            setUE(.CheekSuckLeft, rawWeights[6])
+            setUE(.CheekSuckRight, rawWeights[7])
+            setUE(.CheekPuffSuckLeft, clamp11(rawWeights[2] - rawWeights[6]))
+            setUE(.CheekPuffSuckRight, clamp11(rawWeights[3] - rawWeights[7]))
+            setUE(.NoseSneerLeft, rawWeights[55])
+            setUE(.NoseSneerRight, rawWeights[56])
+            setUE(.NoseSneer, (rawWeights[55] + rawWeights[56]) * 0.5)
 
             // Jaw
-            ue["JawOpen"] = w[24]
-            ue["JawLeft"] = w[25]
-            ue["JawRight"] = w[26]
-            ue["JawX"] = clamp11(w[26] - w[25])
-            ue["JawForward"] = w[27]
-            ue["MouthClosed"] = w[50]
-            ue["JawClench"] = clamp01(w[50] - w[24])
+            setUE(.JawOpen, rawWeights[24])
+            setUE(.JawLeft, rawWeights[25])
+            setUE(.JawRight, rawWeights[26])
+            setUE(.JawX, clamp11(rawWeights[26] - rawWeights[25]))
+            setUE(.JawForward, rawWeights[27])
+            setUE(.MouthClosed, rawWeights[50])
+            setUE(.JawClench, clamp01(rawWeights[50] - rawWeights[24]))
 
             // Mouth & Lips
-            ue["MouthUpperUpLeft"] = w[61]
-            ue["MouthUpperUpRight"] = w[62]
-            ue["MouthUpperUp"] = (w[61] + w[62]) * 0.5
-            ue["MouthLowerDownLeft"] = w[51]
-            ue["MouthLowerDownRight"] = w[52]
-            ue["MouthLowerDown"] = (w[51] + w[52]) * 0.5
-            ue["MouthCornerPullLeft"] = w[32]
-            ue["MouthCornerPullRight"] = w[33]
-            ue["MouthCornerSlantLeft"] = w[32]
-            ue["MouthCornerSlantRight"] = w[33]
-            ue["MouthFrownLeft"] = w[30]
-            ue["MouthFrownRight"] = w[31]
-            ue["MouthStretchLeft"] = w[42]
-            ue["MouthStretchRight"] = w[43]
-            ue["MouthDimpleLeft"] = w[10]
-            ue["MouthDimpleRight"] = w[11]
-            ue["MouthRaiserLower"] = w[8]
-            ue["MouthRaiserUpper"] = w[9]
-            ue["MouthPressLeft"] = w[38]
-            ue["MouthPressRight"] = w[39]
-            ue["MouthPress"] = (w[38] + w[39]) * 0.5
-            ue["MouthTightenerLeft"] = w[48]
-            ue["MouthTightenerRight"] = w[49]
-            ue["MouthUpperLeft"] = w[53]
-            ue["MouthUpperRight"] = w[54]
-            ue["MouthLowerLeft"] = w[53]
-            ue["MouthLowerRight"] = w[54]
-            ue["MouthX"] = clamp11(w[54] - w[53])
-            let sfL = clamp11(w[32] - w[30]), sfR = clamp11(w[33] - w[31])
-            ue["SmileFrownLeft"] = sfL
-            ue["SmileFrownRight"] = sfR
-            ue["SmileSadLeft"] = sfL
-            ue["SmileSadRight"] = sfR
+            setUE(.MouthUpperUpLeft, rawWeights[61])
+            setUE(.MouthUpperUpRight, rawWeights[62])
+            setUE(.MouthUpperUp, (rawWeights[61] + rawWeights[62]) * 0.5)
+            setUE(.MouthLowerDownLeft, rawWeights[51])
+            setUE(.MouthLowerDownRight, rawWeights[52])
+            setUE(.MouthLowerDown, (rawWeights[51] + rawWeights[52]) * 0.5)
+            setUE(.MouthCornerPullLeft, rawWeights[32])
+            setUE(.MouthCornerPullRight, rawWeights[33])
+            setUE(.MouthCornerSlantLeft, rawWeights[32])
+            setUE(.MouthCornerSlantRight, rawWeights[33])
+            setUE(.MouthFrownLeft, rawWeights[30])
+            setUE(.MouthFrownRight, rawWeights[31])
+            setUE(.MouthStretchLeft, rawWeights[42])
+            setUE(.MouthStretchRight, rawWeights[43])
+            setUE(.MouthDimpleLeft, rawWeights[10])
+            setUE(.MouthDimpleRight, rawWeights[11])
+            setUE(.MouthRaiserLower, rawWeights[8])
+            setUE(.MouthRaiserUpper, rawWeights[9])
+            setUE(.MouthPressLeft, rawWeights[38])
+            setUE(.MouthPressRight, rawWeights[39])
+            setUE(.MouthPress, (rawWeights[38] + rawWeights[39]) * 0.5)
+            setUE(.MouthTightenerLeft, rawWeights[48])
+            setUE(.MouthTightenerRight, rawWeights[49])
+            setUE(.MouthUpperLeft, rawWeights[53])
+            setUE(.MouthUpperRight, rawWeights[54])
+            setUE(.MouthLowerLeft, rawWeights[53])
+            setUE(.MouthLowerRight, rawWeights[54])
+            setUE(.MouthX, clamp11(rawWeights[54] - rawWeights[53]))
+            let sfL = clamp11(rawWeights[32] - rawWeights[30]), sfR = clamp11(rawWeights[33] - rawWeights[31])
+            setUE(.SmileFrownLeft, sfL)
+            setUE(.SmileFrownRight, sfR)
+            setUE(.SmileSadLeft, sfL)
+            setUE(.SmileSadRight, sfR)
 
-            ue["LipSuckLowerLeft"] = w[44]
-            ue["LipSuckUpperLeft"] = w[45]
-            ue["LipSuckLowerRight"] = w[46]
-            ue["LipSuckUpperRight"] = w[47]
-            ue["LipSuckUpper"] = (w[45] + w[47]) * 0.5
-            ue["LipSuckLower"] = (w[44] + w[46]) * 0.5
-            let lipSuck = (w[44] + w[45] + w[46] + w[47]) * 0.25
-            ue["LipSuck"] = lipSuck
+            setUE(.LipSuckLowerLeft, rawWeights[44])
+            setUE(.LipSuckUpperLeft, rawWeights[45])
+            setUE(.LipSuckLowerRight, rawWeights[46])
+            setUE(.LipSuckUpperRight, rawWeights[47])
+            setUE(.LipSuckUpper, (rawWeights[45] + rawWeights[47]) * 0.5)
+            setUE(.LipSuckLower, (rawWeights[44] + rawWeights[46]) * 0.5)
+            setUE(.LipSuck, (rawWeights[44] + rawWeights[45] + rawWeights[46] + rawWeights[47]) * 0.25)
 
-            ue["LipFunnelLowerLeft"] = w[34]
-            ue["LipFunnelUpperLeft"] = w[35]
-            ue["LipFunnelLowerRight"] = w[36]
-            ue["LipFunnelUpperRight"] = w[37]
-            ue["LipFunnelUpper"] = (w[35] + w[37]) * 0.5
-            ue["LipFunnelLower"] = (w[34] + w[36]) * 0.5
-            let lipFunnel = (w[34] + w[35] + w[36] + w[37]) * 0.25
-            ue["LipFunnel"] = lipFunnel
+            setUE(.LipFunnelLowerLeft, rawWeights[34])
+            setUE(.LipFunnelUpperLeft, rawWeights[35])
+            setUE(.LipFunnelLowerRight, rawWeights[36])
+            setUE(.LipFunnelUpperRight, rawWeights[37])
+            setUE(.LipFunnelUpper, (rawWeights[35] + rawWeights[37]) * 0.5)
+            setUE(.LipFunnelLower, (rawWeights[34] + rawWeights[36]) * 0.5)
+            let lipFunnel = (rawWeights[34] + rawWeights[35] + rawWeights[36] + rawWeights[37]) * 0.25
+            setUE(.LipFunnel, lipFunnel)
 
-            ue["LipPuckerUpperLeft"] = w[40]
-            ue["LipPuckerUpperRight"] = w[41]
-            ue["LipPuckerLowerLeft"] = w[40]
-            ue["LipPuckerLowerRight"] = w[41]
-            let lipPucker = (w[40] + w[41]) * 0.5
-            ue["LipPucker"] = lipPucker
-            ue["LipPuckerFunnel"] = max(lipPucker, lipFunnel)
+            setUE(.LipPuckerUpperLeft, rawWeights[40])
+            setUE(.LipPuckerUpperRight, rawWeights[41])
+            setUE(.LipPuckerLowerLeft, rawWeights[40])
+            setUE(.LipPuckerLowerRight, rawWeights[41])
+            let lipPucker = (rawWeights[40] + rawWeights[41]) * 0.5
+            setUE(.LipPucker, lipPucker)
+            setUE(.LipPuckerFunnel, max(lipPucker, lipFunnel))
 
             // Tongue (XR_FB_face_tracking2 stock fallback + Rooted Quest Pro CoreML stereo upgrade!)
-            let nativeTongueOut: Float = weightCount >= 70 ? w[68] : 0
+            let nativeTongueOut: Float = weightCount >= 70 ? rawWeights[68] : 0
             QuestProTongueTracker.shared.updateNativeTongueOut(nativeTongueOut)
             if let exp = QuestProTongueTracker.shared.latestExpandedTongue() {
-                ue["TongueOut"] = exp.ext
-                ue["TongueLongStep1"] = clamp01(exp.ext * 2.0)
-                ue["TongueLongStep2"] = clamp01(exp.ext * 2.0 - 1.0)
-                ue["TongueUp"] = exp.up
-                ue["TongueDown"] = exp.down
-                ue["TongueLeft"] = exp.left
-                ue["TongueRight"] = exp.right
-                ue["TongueX"] = clamp11(exp.right - exp.left)
-                ue["TongueY"] = clamp11(exp.up - exp.down)
-                ue["TongueRoll"] = exp.roll
-                ue["TongueBendDown"] = exp.bendDown
-                ue["TongueCurlUp"] = exp.curlUp
-                ue["TongueSquish"] = exp.squish
-                ue["TongueFlat"] = exp.flat
-                ue["TongueTwistLeft"] = exp.twistLeft
-                ue["TongueTwistRight"] = exp.twistRight
+                setUE(.TongueOut, exp.ext)
+                setUE(.TongueLongStep1, clamp01(exp.ext * 2.0))
+                setUE(.TongueLongStep2, clamp01(exp.ext * 2.0 - 1.0))
+                setUE(.TongueUp, exp.up)
+                setUE(.TongueDown, exp.down)
+                setUE(.TongueLeft, exp.left)
+                setUE(.TongueRight, exp.right)
+                setUE(.TongueX, clamp11(exp.right - exp.left))
+                setUE(.TongueY, clamp11(exp.up - exp.down))
+                setUE(.TongueRoll, exp.roll)
+                setUE(.TongueBendDown, exp.bendDown)
+                setUE(.TongueCurlUp, exp.curlUp)
+                setUE(.TongueSquish, exp.squish)
+                setUE(.TongueFlat, exp.flat)
+                setUE(.TongueTwistLeft, exp.twistLeft)
+                setUE(.TongueTwistRight, exp.twistRight)
             } else if weightCount >= 70 {
-                let tongueOut = w[68]
-                ue["TongueOut"] = tongueOut
-                ue["TongueLongStep1"] = clamp01(tongueOut * 2.0)
-                ue["TongueLongStep2"] = clamp01(tongueOut * 2.0 - 1.0)
-                ue["TongueFlat"] = w[63]
-                ue["TongueCurlUp"] = w[64]
-                let tongueUp = max(w[64], w[65])
-                ue["TongueUp"] = tongueUp
-                ue["TongueY"] = clamp11(tongueUp - w[69] * 0.5)
-                ue["TongueX"] = 0
-                ue["TongueLeft"] = 0
-                ue["TongueRight"] = 0
-                ue["TongueSquish"] = w[69]
-                ue["TongueDown"] = 0
-                ue["TongueBendDown"] = 0
-                ue["TongueRoll"] = 0
-                ue["TongueTwistLeft"] = 0
-                ue["TongueTwistRight"] = 0
+                let tongueOut = rawWeights[68]
+                setUE(.TongueOut, tongueOut)
+                setUE(.TongueLongStep1, clamp01(tongueOut * 2.0))
+                setUE(.TongueLongStep2, clamp01(tongueOut * 2.0 - 1.0))
+                setUE(.TongueFlat, rawWeights[63])
+                setUE(.TongueCurlUp, rawWeights[64])
+                let tongueUp = max(rawWeights[64], rawWeights[65])
+                setUE(.TongueUp, tongueUp)
+                setUE(.TongueY, clamp11(tongueUp - rawWeights[69] * 0.5))
+                setUE(.TongueX, 0)
+                setUE(.TongueLeft, 0)
+                setUE(.TongueRight, 0)
+                setUE(.TongueSquish, rawWeights[69])
+                setUE(.TongueDown, 0)
+                setUE(.TongueBendDown, 0)
+                setUE(.TongueRoll, 0)
+                setUE(.TongueTwistLeft, 0)
+                setUE(.TongueTwistRight, 0)
             }
         }
 
-        lock.lock()
-        func emitFloat(_ addr: String, _ val: Float) {
-            if !forceRefresh, let prev = lastFloat[addr], abs(val - prev) < 0.004 { return }
-            lastFloat[addr] = val
-            msgs.append(Self.oscMessage(addr, floats: [val]))
-        }
-        func emitBool(_ addr: String, _ val: Bool) {
-            if !forceRefresh, let prev = lastBool[addr], prev == val { return }
-            lastBool[addr] = val
-            msgs.append(Self.oscBoolMessage(addr, val))
-        }
-
-        if !floatBinds.isEmpty || !binBinds.isEmpty {
-            // Exact match for the user's currently worn VRChat avatar (float + Jerry's Templates binary bools!)
-            for s in statusBinds {
-                emitBool(s.address, s.isEye ? (leftValid || rightValid) : faceValid)
+        if !avatarFloatBindings.isEmpty || !avatarBinaryBindings.isEmpty {
+            for s in avatarStatusBools {
+                let val = s.isEye ? (leftValid || rightValid) : faceValid
+                if forceRefresh || !avatarBoolValid[s.lastIdx] || avatarBoolLast[s.lastIdx] != val {
+                    avatarBoolValid[s.lastIdx] = true
+                    avatarBoolLast[s.lastIdx] = val
+                    appendOscBool(val ? s.oscTrue : s.oscFalse, fd: fd)
+                }
             }
-            for b in floatBinds {
-                if let val = ue[b.key] { emitFloat(b.address, val) }
+            for b in avatarFloatBindings {
+                guard ueGen[b.paramIdx] == curGen else { continue }
+                let val = ueValues[b.paramIdx]
+                if forceRefresh || !avatarFloatValid[b.lastIdx] || abs(val - avatarFloatLast[b.lastIdx]) >= 0.004 {
+                    avatarFloatValid[b.lastIdx] = true
+                    avatarFloatLast[b.lastIdx] = val
+                    appendOscFloat1(b.oscFloatPrefix, val, fd: fd)
+                }
             }
-            for b in binBinds {
-                guard let val = ue[b.key] else { continue }
+            for b in avatarBinaryBindings {
+                guard ueGen[b.paramIdx] == curGen else { continue }
+                let val = ueValues[b.paramIdx]
                 let mag: Float
-                if let negAddr = b.negativeAddress {
-                    emitBool(negAddr, val < 0)
+                if let nt = b.negTrue, let nf = b.negFalse {
+                    let isNeg = val < 0
+                    if forceRefresh || !avatarBoolValid[b.negLastIdx] || avatarBoolLast[b.negLastIdx] != isNeg {
+                        avatarBoolValid[b.negLastIdx] = true
+                        avatarBoolLast[b.negLastIdx] = isNeg
+                        appendOscBool(isNeg ? nt : nf, fd: fd)
+                    }
                     mag = clamp01(abs(val))
                 } else {
                     mag = clamp01(val)
                 }
                 let q = Int((mag * Float(b.maxInt)).rounded())
                 for bit in b.bits {
-                    emitBool(bit.address, (q & bit.weight) != 0)
-                }
-            }
-        } else {
-            // Universal VRCFaceTracking v5 float fallback (both FT/v2/ and v2/ prefixes)
-            for key in Self.fallbackKeys {
-                guard let val = ue[key] else { continue }
-                emitFloat("/avatar/parameters/FT/v2/\(key)", val)
-                emitFloat("/avatar/parameters/v2/\(key)", val)
-            }
-        }
-        lock.unlock()
-
-        if !msgs.isEmpty { sendBundles(msgs) }
-    }
-
-    private static func oscPadString(_ s: String) -> Data {
-        var d = Data(s.utf8)
-        d.append(0)
-        while d.count % 4 != 0 { d.append(0) }
-        return d
-    }
-
-    private static func oscMessage(_ address: String, floats: [Float]) -> Data {
-        var d = oscPadString(address)
-        d.append(oscPadString("," + String(repeating: "f", count: floats.count)))
-        for f in floats {
-            var be = f.bitPattern.bigEndian
-            withUnsafeBytes(of: &be) { d.append(contentsOf: $0) }
-        }
-        return d
-    }
-
-    private static func oscBoolMessage(_ address: String, _ value: Bool) -> Data {
-        var d = oscPadString(address)
-        d.append(oscPadString(value ? ",T" : ",F"))
-        return d
-    }
-
-    private func sendBundles(_ msgs: [Data]) {
-        let fd = ensureSocket()
-        guard fd >= 0 else { return }
-        let header = Data("#bundle\0".utf8) + Data([0, 0, 0, 0, 0, 0, 0, 1])
-        var packet = header
-        var count = 0
-
-        func flush() {
-            guard count > 0 else { return }
-            var addr = dest
-            packet.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                _ = withUnsafePointer(to: &addr) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        sendto(fd, base, packet.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    let bitOn = (q & bit.weight) != 0
+                    if forceRefresh || !avatarBoolValid[bit.lastIdx] || avatarBoolLast[bit.lastIdx] != bitOn {
+                        avatarBoolValid[bit.lastIdx] = true
+                        avatarBoolLast[bit.lastIdx] = bitOn
+                        appendOscBool(bitOn ? bit.oscTrue : bit.oscFalse, fd: fd)
                     }
                 }
             }
-            packet = header
-            count = 0
+        } else {
+            for b in fallbackBindings {
+                guard ueGen[b.paramIdx] == curGen else { continue }
+                let val = ueValues[b.paramIdx]
+                if forceRefresh || !fallbackFloatValid[b.lastIdx] || abs(val - fallbackFloatLast[b.lastIdx]) >= 0.004 {
+                    fallbackFloatValid[b.lastIdx] = true
+                    fallbackFloatLast[b.lastIdx] = val
+                    appendOscFloat1(b.oscFloatPrefix, val, fd: fd)
+                }
+            }
         }
 
-        for m in msgs {
-            if count > 0 && packet.count + 4 + m.count > 1200 { flush() }
-            var lenBe = Int32(m.count).bigEndian
-            withUnsafeBytes(of: &lenBe) { packet.append(contentsOf: $0) }
-            packet.append(m)
-            count += 1
+        flushBundle(fd: fd)
+        lock.unlock()
+        QuestProTongueTracker.shared.startIfAvailable()
+    }
+
+    private static func oscPadBytes(_ s: String) -> [UInt8] {
+        var b = Array(s.utf8)
+        b.append(0)
+        while b.count % 4 != 0 { b.append(0) }
+        return b
+    }
+
+    private static func oscFloatPrefix(_ address: String) -> [UInt8] {
+        var b = oscPadBytes(address)
+        b.append(contentsOf: [UInt8(ascii: ","), UInt8(ascii: "f"), 0, 0])
+        return b
+    }
+
+    private static func oscBoolBytes(_ address: String, _ value: Bool) -> [UInt8] {
+        var b = oscPadBytes(address)
+        b.append(contentsOf: [UInt8(ascii: ","), UInt8(ascii: value ? "T" : "F"), 0, 0])
+        return b
+    }
+
+    private func appendBE32(_ v: UInt32) {
+        bundleBuf.append(UInt8((v >> 24) & 0xFF))
+        bundleBuf.append(UInt8((v >> 16) & 0xFF))
+        bundleBuf.append(UInt8((v >> 8) & 0xFF))
+        bundleBuf.append(UInt8(v & 0xFF))
+    }
+
+    private func appendOscFloat1(_ header: [UInt8], _ f: Float, fd: Int32) {
+        let msgLen = header.count + 4
+        if bundleCount > 0 && bundleBuf.count + 4 + msgLen > 1200 { flushBundle(fd: fd) }
+        appendBE32(UInt32(msgLen))
+        bundleBuf.append(contentsOf: header)
+        appendBE32(f.bitPattern)
+        bundleCount += 1
+    }
+
+    private func appendOscFloat4(_ header: [UInt8], _ f0: Float, _ f1: Float, _ f2: Float, _ f3: Float, fd: Int32) {
+        let msgLen = header.count + 16
+        if bundleCount > 0 && bundleBuf.count + 4 + msgLen > 1200 { flushBundle(fd: fd) }
+        appendBE32(UInt32(msgLen))
+        bundleBuf.append(contentsOf: header)
+        appendBE32(f0.bitPattern)
+        appendBE32(f1.bitPattern)
+        appendBE32(f2.bitPattern)
+        appendBE32(f3.bitPattern)
+        bundleCount += 1
+    }
+
+    private func appendOscBool(_ msg: [UInt8], fd: Int32) {
+        let msgLen = msg.count
+        if bundleCount > 0 && bundleBuf.count + 4 + msgLen > 1200 { flushBundle(fd: fd) }
+        appendBE32(UInt32(msgLen))
+        bundleBuf.append(contentsOf: msg)
+        bundleCount += 1
+    }
+
+    private func flushBundle(fd: Int32) {
+        guard bundleCount > 0 else { return }
+        if fd >= 0 {
+            var addr = dest
+            bundleBuf.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                _ = withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        sendto(fd, base, bundleBuf.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
         }
-        flush()
+        bundleBuf.removeSubrange(16...)
+        bundleCount = 0
     }
 }
 
@@ -11178,8 +11791,13 @@ final class SlimeVRPoseFeeder {
     private let lock = NSLock()
     private var sock: Int32 = -1
     private var dest = sockaddr_in()
-    private var enabled: Bool = env["VR_SLIMEVR_VMC"] == "1"
-    private var lastToggleCheck: UInt64 = 0
+    private let toggleCache = WatchedFileCache<Bool>(
+        path: "slimevr-toggle.txt", initial: env["VR_SLIMEVR_VMC"] == "1"
+    ) { txt, prev in
+        guard let txt else { return prev }
+        let t = txt.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? prev : (t != "0")
+    }
     private var lastSentAt: UInt64 = 0
     private var loggedActive = false
 
@@ -11198,27 +11816,24 @@ final class SlimeVRPoseFeeder {
     }
 
     var isActive: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return isEnabled(now: DispatchTime.now().uptimeNanoseconds)
+        toggleCache.get()
     }
 
-    private func isEnabled(now: UInt64) -> Bool {
-        if now - lastToggleCheck > 500_000_000 {
-            lastToggleCheck = now
-            if let s = try? String(contentsOfFile: "slimevr-toggle.txt", encoding: .utf8) {
-                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !t.isEmpty { enabled = t != "0" }
-            }
-        }
-        return enabled
+    func shouldIngestNow() -> Bool {
+        guard toggleCache.get() else { return false }
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        let ok = now - lastSentAt >= 10_000_000
+        lock.unlock()
+        return ok
     }
 
     func ingest(_ xr: [Float]) {
         guard xr.count >= 77, xr[0] > 0.5 else { return }
+        guard toggleCache.get() else { return }
         let now = DispatchTime.now().uptimeNanoseconds
 
         lock.lock()
-        guard isEnabled(now: now) else { lock.unlock(); return }
         // Cap at ~100 Hz (10 ms) so bursts never flood SlimeVR's OSC thread.
         guard now - lastSentAt >= 10_000_000 else { lock.unlock(); return }
         lastSentAt = now
@@ -11323,14 +11938,27 @@ final class SlimeVRPoseFeeder {
 let questLock = NSLock()
 /// fromWeb: llegó por server.py (la página web del navegador del Quest, sin emparejar): de ahí solo se aceptan poses y
 /// pedidos de cuadro completo (lo único que server.py manda)
-@Sendable private func fastJsonUInt64(_ data: Data, key: String) -> UInt64? {
-    let keyBytes = Array(key.utf8)
-    guard !keyBytes.isEmpty else { return nil }
+private let poseIdKeyBytes = Array("\"id\":".utf8)
+private let xrKeyBytes = Array("\"xr\":".utf8)
+private let poseTypePrefix = Data("{\"type\":\"pose\",".utf8)
+private struct PoseOnlyMsg: Decodable {
+    let id: UInt32?
+    let views: [InView]?
+    let xr: [Float]?
+}
+private nonisolated(unsafe) var poseXRScratch: [Float] = {
+    var a: [Float] = []
+    a.reserveCapacity(96)
+    return a
+}()
+
+@Sendable private func fastJsonUInt64(_ data: Data, keyBytes: [UInt8], startOffset: Int = 0) -> UInt64? {
+    guard !keyBytes.isEmpty, startOffset >= 0 else { return nil }
     return data.withUnsafeBytes { raw -> UInt64? in
         guard let p = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
         let n = raw.count, m = keyBytes.count
-        if n < m { return nil }
-        for i in 0...(n - m) {
+        guard n >= startOffset + m else { return nil }
+        for i in startOffset...(n - m) {
             var match = true
             for j in 0..<m where p[i + j] != keyBytes[j] { match = false; break }
             if match {
@@ -11347,8 +11975,78 @@ let questLock = NSLock()
         return nil
     }
 }
-private let poseTypePrefix = Data("{\"type\":\"pose\",".utf8)
-private struct PoseXROnly: Decodable { let xr: [Float]? }
+
+@Sendable private func fastParseXR(_ data: Data, into out: inout [Float]) -> Bool {
+    out.removeAll(keepingCapacity: true)
+    let m = xrKeyBytes.count
+    let startOffset = poseTypePrefix.count
+    return data.withUnsafeBytes { raw -> Bool in
+        guard let p = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+        let n = raw.count
+        guard n >= startOffset + m else { return false }
+        var arrStart = -1
+        for i in startOffset...(n - m) {
+            var match = true
+            for j in 0..<m where p[i + j] != xrKeyBytes[j] { match = false; break }
+            if match {
+                var k = i + m
+                while k < n && (p[k] == 0x20 || p[k] == 0x09) { k += 1 }
+                if k < n && p[k] == 0x5B { // '['
+                    arrStart = k + 1
+                    break
+                }
+            }
+        }
+        guard arrStart >= 0 else { return false }
+        var k = arrStart
+        while k < n {
+            while k < n && (p[k] == 0x20 || p[k] == 0x09 || p[k] == 0x0A || p[k] == 0x0D) { k += 1 }
+            if k >= n { return false }
+            if p[k] == 0x5D { return !out.isEmpty } // ']'
+            var neg = false
+            if p[k] == 0x2D { neg = true; k += 1 }
+            else if p[k] == 0x2B { k += 1 }
+            var val: Double = 0
+            var any = false
+            while k < n && p[k] >= 0x30 && p[k] <= 0x39 {
+                val = val * 10.0 + Double(p[k] - 0x30)
+                any = true; k += 1
+            }
+            if k < n && p[k] == 0x2E { // '.'
+                k += 1
+                var frac: Double = 0
+                var div: Double = 1
+                while k < n && p[k] >= 0x30 && p[k] <= 0x39 {
+                    frac = frac * 10.0 + Double(p[k] - 0x30)
+                    div *= 10.0
+                    any = true; k += 1
+                }
+                val += frac / div
+            }
+            if !any { return false }
+            if k < n && (p[k] == 0x65 || p[k] == 0x45) { // 'e' or 'E'
+                k += 1
+                var expNeg = false
+                if k < n && p[k] == 0x2D { expNeg = true; k += 1 }
+                else if k < n && p[k] == 0x2B { k += 1 }
+                var expVal = 0
+                var expAny = false
+                while k < n && p[k] >= 0x30 && p[k] <= 0x39 {
+                    expVal = expVal * 10 + Int(p[k] - 0x30)
+                    expAny = true; k += 1
+                }
+                guard expAny else { return false }
+                val *= pow(10.0, Double(expNeg ? -expVal : expVal))
+            }
+            out.append(Float(neg ? -val : val))
+            while k < n && (p[k] == 0x20 || p[k] == 0x09 || p[k] == 0x0A || p[k] == 0x0D) { k += 1 }
+            if k < n && p[k] == 0x2C { k += 1; continue } // ','
+            if k < n && p[k] == 0x5D { return !out.isEmpty } // ']'
+            return false
+        }
+        return false
+    }
+}
 
 func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
     if line.first == 0x0B {
@@ -11364,14 +12062,16 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
     // acquiring questLock or decoding JSON, and skip full InMsg/mat4 work while a VR game is active.
     if line.count >= poseTypePrefix.count && line.prefix(poseTypePrefix.count) == poseTypePrefix {
         DisplayLock.shared.notePoseArrival()
-        if let pid = fastJsonUInt64(line, key: "\"id\":") {
+        if let pid = fastJsonUInt64(line, keyBytes: poseIdKeyBytes, startOffset: poseTypePrefix.count) {
             AdaptiveRelease.shared.released(id: pid, t: DispatchTime.now().uptimeNanoseconds)
         }
         game.sendLine(line)
         if shared.gameActive && !Vigia.shared.on && renderer.lobby?.mode2D != true && shared.xr.count >= 23 {
-            if !fromWeb && SlimeVRPoseFeeder.shared.isActive {
+            if !fromWeb && SlimeVRPoseFeeder.shared.shouldIngestNow() {
                 questLock.lock()
-                if let p = try? questDecoder.decode(PoseXROnly.self, from: line), let x = p.xr {
+                if fastParseXR(line, into: &poseXRScratch) {
+                    SlimeVRPoseFeeder.shared.ingest(poseXRScratch)
+                } else if let p = try? questDecoder.decode(PoseOnlyMsg.self, from: line), let x = p.xr {
                     SlimeVRPoseFeeder.shared.ingest(x)
                 }
                 questLock.unlock()
@@ -11381,7 +12081,7 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
         questLock.lock(); defer { questLock.unlock() }
         if Vigia.shared.on { Vigia.shared.lastPoseAt = Date() }
         if renderer.lobby?.mode2D == true { renderQueue.async { renderer.lobby?.mode2D = false } }
-        guard let m = try? questDecoder.decode(InMsg.self, from: line), let id = m.id, let vs = m.views else { return }
+        guard let m = try? questDecoder.decode(PoseOnlyMsg.self, from: line), let id = m.id, let vs = m.views else { return }
         if let x = m.xr {
             shared.setXR(x)
             if !fromWeb { SlimeVRPoseFeeder.shared.ingest(x) }
@@ -11487,6 +12187,7 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
         if let mc = m.mic {
             o["mic"] = mc
             try? "\(mc ? 1 : 0)\n".write(toFile: "mic-toggle.txt", atomically: true, encoding: .utf8)
+            MicOut.invalidateToggleCache()
         }
         if o.count > 1 { toHost(o) }
         renderQueue.async { renderer.lobby?.requestResend() }
@@ -11629,22 +12330,20 @@ final class ALVRLink {
             guard let self else { return }
             let cfd = Darwin.accept(s, nil, nil)
             guard cfd >= 0 else { return }
-            var nd: Int32 = 1
-            setsockopt(cfd, Int32(IPPROTO_TCP), TCP_NODELAY, &nd, socklen_t(MemoryLayout<Int32>.size))
+            var oneOpt: Int32 = 1
+            setsockopt(cfd, Int32(IPPROTO_TCP), TCP_NODELAY, &oneOpt, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &oneOpt, socklen_t(MemoryLayout<Int32>.size))
+            var bufSz: Int32 = 2 << 20
+            setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &bufSz, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &bufSz, socklen_t(MemoryLayout<Int32>.size))
             self.lock.lock(); self.clientFD = cfd; self.lock.unlock()
 
-            var hdr = [UInt8](repeating: 0, count: 4)
-            while self.readExact(cfd, &hdr, 4) {
-                let len = Int(UInt32(hdr[0]) << 24 | UInt32(hdr[1]) << 16 | UInt32(hdr[2]) << 8 | UInt32(hdr[3]))
-                if len <= 0 || len > 16 * 1024 * 1024 { break }
-                var buf = [UInt8](repeating: 0, count: len)
-                if !self.readExact(cfd, &buf, len) { break }
-                let tag = buf[0]
-                let body = Data(buf[1...])
-                if tag == 0x10 {
-                    handler(body)
-                } else if tag == 0x11 {
-                    self.handleStatus(body)
+            let rx = BufferedIpcReader(capacity: 65536)
+            while let frame = rx.readTaggedFrame(cfd, maxLen: 16 * 1024 * 1024) {
+                if frame.tag == 0x10 {
+                    handler(frame.body)
+                } else if frame.tag == 0x11 {
+                    self.handleStatus(frame.body)
                 }
             }
             self.lock.lock()
@@ -11689,32 +12388,10 @@ final class ALVRLink {
         toHost(msg)
     }
 
-    private func readExact(_ fd: Int32, _ buf: inout [UInt8], _ count: Int) -> Bool {
-        var off = 0
-        while off < count {
-            let n = buf.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress! + off, count - off) }
-            if n <= 0 { return false }
-            off += n
-        }
-        return true
-    }
-
-    private func writeFrame(tag: UInt8, payload: Data) {
+    private func writevHeader(_ header: UnsafePointer<UInt8>, headerCount: Int, payload: Data) {
         lock.lock(); let fd = clientFD; lock.unlock()
         guard fd >= 0 else { return }
-        var lenBE = UInt32(1 + payload.count).bigEndian
-        var frame = Data(capacity: 5 + payload.count)
-        frame.append(Data(bytes: &lenBE, count: 4))
-        frame.append(tag)
-        frame.append(payload)
-        frame.withUnsafeBytes { raw in
-            var off = 0
-            while off < raw.count {
-                let n = Darwin.write(fd, raw.baseAddress! + off, raw.count - off)
-                if n <= 0 { break }
-                off += n
-            }
-        }
+        ipcWritevHeader(fd, header: header, headerCount: headerCount, payload: payload)
     }
 
     func sendVideo(_ annexB: Data, poseId: UInt32, isKey: Bool) {
@@ -11726,20 +12403,35 @@ final class ALVRLink {
         sendQ.async { [weak self] in
             guard let self else { return }
             defer { self.lock.lock(); self.pendingVideo = false; self.lock.unlock() }
-            var body = Data(capacity: 5 + annexB.count)
-            var pidBE = poseId.bigEndian
-            body.append(Data(bytes: &pidBE, count: 4))
-            body.append(isKey ? 1 : 0)
-            body.append(annexB)
-            self.writeFrame(tag: 0x01, payload: body)
+            let totalLen = UInt32(6 + annexB.count)
+            var hdr = (
+                UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+                UInt8(0x01),
+                UInt8((poseId >> 24) & 0xFF), UInt8((poseId >> 16) & 0xFF),
+                UInt8((poseId >> 8) & 0xFF), UInt8(poseId & 0xFF),
+                UInt8(isKey ? 1 : 0)
+            )
+            withUnsafeBytes(of: &hdr) { raw in
+                self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 10, payload: annexB)
+            }
         }
     }
 
     func sendAudio(_ audioPayload: Data) {
         guard isConnected, audioPayload.count > 8, audioPayload.first == 2 else { return }
-        let body = audioPayload.dropFirst(4) // [rateBE: 4][raw 48kHz stereo i16 PCM]
+        let body = audioPayload[audioPayload.startIndex + 4 ..< audioPayload.endIndex] // [rateBE: 4][raw 48kHz stereo i16 PCM]
         sendQ.async { [weak self] in
-            self?.writeFrame(tag: 0x02, payload: Data(body))
+            guard let self else { return }
+            let totalLen = UInt32(1 + body.count)
+            var hdr = (
+                UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+                UInt8(0x02)
+            )
+            withUnsafeBytes(of: &hdr) { raw in
+                self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 5, payload: body)
+            }
         }
     }
 
@@ -11754,7 +12446,16 @@ final class ALVRLink {
         lock.unlock()
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return }
         sendQ.async { [weak self] in
-            self?.writeFrame(tag: 0x03, payload: data)
+            guard let self else { return }
+            let totalLen = UInt32(1 + data.count)
+            var hdr = (
+                UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+                UInt8(0x03)
+            )
+            withUnsafeBytes(of: &hdr) { raw in
+                self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 5, payload: data)
+            }
         }
     }
 }
@@ -11838,22 +12539,20 @@ final class VDLink {
             guard let self else { return }
             let cfd = Darwin.accept(s, nil, nil)
             guard cfd >= 0 else { return }
-            var nd: Int32 = 1
-            setsockopt(cfd, Int32(IPPROTO_TCP), TCP_NODELAY, &nd, socklen_t(MemoryLayout<Int32>.size))
+            var oneOpt: Int32 = 1
+            setsockopt(cfd, Int32(IPPROTO_TCP), TCP_NODELAY, &oneOpt, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &oneOpt, socklen_t(MemoryLayout<Int32>.size))
+            var bufSz: Int32 = 2 << 20
+            setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &bufSz, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &bufSz, socklen_t(MemoryLayout<Int32>.size))
             self.lock.lock(); self.clientFD = cfd; self.lock.unlock()
 
-            var hdr = [UInt8](repeating: 0, count: 4)
-            while self.readExact(cfd, &hdr, 4) {
-                let len = Int(UInt32(hdr[0]) << 24 | UInt32(hdr[1]) << 16 | UInt32(hdr[2]) << 8 | UInt32(hdr[3]))
-                if len <= 0 || len > 16 * 1024 * 1024 { break }
-                var buf = [UInt8](repeating: 0, count: len)
-                if !self.readExact(cfd, &buf, len) { break }
-                let tag = buf[0]
-                let body = Data(buf[1...])
-                if tag == 0x10 {
-                    handler(body)
-                } else if tag == 0x11 {
-                    self.handleStatus(body)
+            let rx = BufferedIpcReader(capacity: 65536)
+            while let frame = rx.readTaggedFrame(cfd, maxLen: 16 * 1024 * 1024) {
+                if frame.tag == 0x10 {
+                    handler(frame.body)
+                } else if frame.tag == 0x11 {
+                    self.handleStatus(frame.body)
                 }
             }
             self.lock.lock()
@@ -11904,32 +12603,10 @@ final class VDLink {
         toHost(msg)
     }
 
-    private func readExact(_ fd: Int32, _ buf: inout [UInt8], _ count: Int) -> Bool {
-        var off = 0
-        while off < count {
-            let n = buf.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress! + off, count - off) }
-            if n <= 0 { return false }
-            off += n
-        }
-        return true
-    }
-
-    private func writeFrame(tag: UInt8, payload: Data) {
+    private func writevHeader(_ header: UnsafePointer<UInt8>, headerCount: Int, payload: Data) {
         lock.lock(); let fd = clientFD; lock.unlock()
         guard fd >= 0 else { return }
-        var lenBE = UInt32(1 + payload.count).bigEndian
-        var frame = Data(capacity: 5 + payload.count)
-        frame.append(Data(bytes: &lenBE, count: 4))
-        frame.append(tag)
-        frame.append(payload)
-        frame.withUnsafeBytes { raw in
-            var off = 0
-            while off < raw.count {
-                let n = Darwin.write(fd, raw.baseAddress! + off, raw.count - off)
-                if n <= 0 { break }
-                off += n
-            }
-        }
+        ipcWritevHeader(fd, header: header, headerCount: headerCount, payload: payload)
     }
 
     func sendVideo(_ annexB: Data, poseId: UInt32, isKey: Bool, elapsedTenths: UInt16) {
@@ -11941,22 +12618,36 @@ final class VDLink {
         sendQ.async { [weak self] in
             guard let self else { return }
             defer { self.lock.lock(); self.pendingVideo = false; self.lock.unlock() }
-            var body = Data(capacity: 7 + annexB.count)
-            var pidBE = poseId.bigEndian
-            var encBE = elapsedTenths.bigEndian
-            body.append(Data(bytes: &pidBE, count: 4))
-            body.append(isKey ? 1 : 0)
-            body.append(Data(bytes: &encBE, count: 2))
-            body.append(annexB)
-            self.writeFrame(tag: 0x01, payload: body)
+            let totalLen = UInt32(8 + annexB.count)
+            var hdr = (
+                UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+                UInt8(0x01),
+                UInt8((poseId >> 24) & 0xFF), UInt8((poseId >> 16) & 0xFF),
+                UInt8((poseId >> 8) & 0xFF), UInt8(poseId & 0xFF),
+                UInt8(isKey ? 1 : 0),
+                UInt8((elapsedTenths >> 8) & 0xFF), UInt8(elapsedTenths & 0xFF)
+            )
+            withUnsafeBytes(of: &hdr) { raw in
+                self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 12, payload: annexB)
+            }
         }
     }
 
     func sendAudio(_ audioPayload: Data) {
         guard isConnected, audioPayload.count > 8, audioPayload.first == 2 else { return }
-        let body = audioPayload.dropFirst(4) // [rateBE: 4][raw 48kHz stereo i16 PCM]
+        let body = audioPayload[audioPayload.startIndex + 4 ..< audioPayload.endIndex] // [rateBE: 4][raw 48kHz stereo i16 PCM]
         sendQ.async { [weak self] in
-            self?.writeFrame(tag: 0x02, payload: Data(body))
+            guard let self else { return }
+            let totalLen = UInt32(1 + body.count)
+            var hdr = (
+                UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+                UInt8(0x02)
+            )
+            withUnsafeBytes(of: &hdr) { raw in
+                self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 5, payload: body)
+            }
         }
     }
 
@@ -11971,7 +12662,16 @@ final class VDLink {
         lock.unlock()
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return }
         sendQ.async { [weak self] in
-            self?.writeFrame(tag: 0x03, payload: data)
+            guard let self else { return }
+            let totalLen = UInt32(1 + data.count)
+            var hdr = (
+                UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+                UInt8(0x03)
+            )
+            withUnsafeBytes(of: &hdr) { raw in
+                self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 5, payload: data)
+            }
         }
     }
 }

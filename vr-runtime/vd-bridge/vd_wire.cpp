@@ -2,7 +2,10 @@
 #include "vd_wire.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 
 namespace obelisk::vd
@@ -336,5 +339,357 @@ std::optional<std::vector<GameEntry>> parse_games(std::span<const uint8_t> b)
 		out.push_back(*e);
 	}
 	return out;
+}
+
+FovPort to_fov_port(const FovRad & f)
+{
+	return {std::tan(f.up), std::tan(-f.down), std::tan(-f.left), std::tan(f.right)};
+}
+
+Quat norm_quat(Quat q)
+{
+	float n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+	if (not std::isfinite(n) or n < 1e-6f)
+		return {0, 0, 0, 1};
+	float inv = 1.0f / n;
+	return {q.x * inv, q.y * inv, q.z * inv, q.w * inv};
+}
+
+bool valid_pose(Quat q, Vec3 p)
+{
+	float n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+	return std::isfinite(n2) and n2 >= 0.25f and n2 <= 4.0f and
+	       std::isfinite(p.x) and std::isfinite(p.y) and std::isfinite(p.z);
+}
+
+Vec3 rotate_vec(Quat q, Vec3 v)
+{
+	float tx = 2.0f * (q.y * v.z - q.z * v.y);
+	float ty = 2.0f * (q.z * v.x - q.x * v.z);
+	float tz = 2.0f * (q.x * v.y - q.y * v.x);
+	return {
+	        v.x + q.w * tx + (q.y * tz - q.z * ty),
+	        v.y + q.w * ty + (q.z * tx - q.x * tz),
+	        v.z + q.w * tz + (q.x * ty - q.y * tx),
+	};
+}
+
+void build_view_matrix(Quat orient, Vec3 pos, float out[16])
+{
+	Quat q = norm_quat(orient);
+	float x = q.x, y = q.y, z = q.z, w = q.w;
+	float r[9] = {
+	        1.0f - 2.0f * (y * y + z * z), 2.0f * (x * y + z * w),        2.0f * (x * z - y * w),
+	        2.0f * (x * y - z * w),        1.0f - 2.0f * (x * x + z * z), 2.0f * (y * z + x * w),
+	        2.0f * (x * z + y * w),        2.0f * (y * z - x * w),        1.0f - 2.0f * (x * x + y * y),
+	};
+	std::memset(out, 0, sizeof(float) * 16);
+	out[0] = r[0]; out[4] = r[1]; out[8]  = r[2];
+	out[1] = r[3]; out[5] = r[4]; out[9]  = r[5];
+	out[2] = r[6]; out[6] = r[7]; out[10] = r[8];
+	out[12] = -(out[0] * pos.x + out[4] * pos.y + out[8] * pos.z);
+	out[13] = -(out[1] * pos.x + out[5] * pos.y + out[9] * pos.z);
+	out[14] = -(out[2] * pos.x + out[6] * pos.y + out[10] * pos.z);
+	out[15] = 1.0f;
+}
+
+void build_proj_matrix(FovRad fov, float out[16])
+{
+	float l = std::tan(fov.left);
+	float r = std::tan(fov.right);
+	float d = std::tan(fov.down);
+	float u = std::tan(fov.up);
+	constexpr float n = 0.05f, f = 100.0f;
+	std::memset(out, 0, sizeof(float) * 16);
+	out[0] = 2.0f / (r - l);
+	out[5] = 2.0f / (u - d);
+	out[8] = (r + l) / (r - l);
+	out[9] = (u + d) / (u - d);
+	out[10] = -(f + n) / (f - n);
+	out[11] = -1.0f;
+	out[14] = -2.0f * f * n / (f - n);
+}
+
+namespace
+{
+size_t format_f32(char * out, float v)
+{
+	if (not std::isfinite(v) or v == 0.0f)
+	{
+		out[0] = '0';
+		return 1;
+	}
+	if (v == 1.0f)
+	{
+		out[0] = '1';
+		return 1;
+	}
+	if (v == -1.0f)
+	{
+		out[0] = '-';
+		out[1] = '1';
+		return 2;
+	}
+	double vd = double(v);
+	if (std::abs(vd) >= 1e9)
+	{
+		int n = std::snprintf(out, 32, "%.5f", vd);
+		return n > 0 ? size_t(n) : 0;
+	}
+	int64_t scaled = int64_t(std::llround(vd * 100000.0));
+	if (scaled == 0)
+	{
+		out[0] = '0';
+		return 1;
+	}
+	bool neg = scaled < 0;
+	uint64_t u = neg ? uint64_t(-scaled) : uint64_t(scaled);
+	uint64_t ipart = u / 100000;
+	uint32_t fpart = uint32_t(u % 100000);
+	char buf[32];
+	char * p = buf + sizeof(buf);
+	if (fpart != 0)
+	{
+		for (int d = 0; d < 5; ++d)
+		{
+			*--p = char('0' + (fpart % 10));
+			fpart /= 10;
+		}
+		*--p = '.';
+	}
+	do
+	{
+		*--p = char('0' + (ipart % 10));
+		ipart /= 10;
+	} while (ipart != 0);
+	if (neg)
+		*--p = '-';
+	size_t len = size_t((buf + sizeof(buf)) - p);
+	std::memcpy(out, p, len);
+	return len;
+}
+
+void append_f32(std::string & s, float v)
+{
+	char buf[32];
+	size_t len = format_f32(buf, v);
+	s.append(buf, len);
+}
+
+void append_u32(std::string & s, uint32_t v)
+{
+	char buf[16];
+	char * p = buf + sizeof(buf);
+	do
+	{
+		*--p = char('0' + (v % 10));
+		v /= 10;
+	} while (v != 0);
+	s.append(p, size_t((buf + sizeof(buf)) - p));
+}
+
+bool fov_equal(const std::array<FovRad, 2> & a, const std::array<FovRad, 2> & b)
+{
+	for (int i = 0; i < 2; ++i)
+	{
+		if (a[i].left != b[i].left or a[i].right != b[i].right or a[i].up != b[i].up or a[i].down != b[i].down)
+			return false;
+	}
+	return true;
+}
+
+void ensure_fov_cache(FovJsonCache & cache, const std::array<FovRad, 2> & fov)
+{
+	if (cache.valid and fov_equal(cache.fov, fov))
+		return;
+	cache.fov = fov;
+	cache.valid = true;
+	float pmat[16];
+	for (int e = 0; e < 2; ++e)
+	{
+		build_proj_matrix(fov[e], pmat);
+		auto & ps = cache.proj_prefix[e];
+		ps.clear();
+		ps.reserve(192);
+		ps.append("{\"P\":[");
+		for (int i = 0; i < 16; ++i)
+		{
+			if (i > 0)
+				ps.push_back(',');
+			append_f32(ps, pmat[i]);
+		}
+		ps.append("],\"V\":[");
+
+		auto & ts = cache.fov_tans[e];
+		ts.clear();
+		ts.reserve(64);
+		ts.push_back(','); append_f32(ts, std::tan(fov[e].left));
+		ts.push_back(','); append_f32(ts, std::tan(fov[e].right));
+		ts.push_back(','); append_f32(ts, std::tan(fov[e].down));
+		ts.push_back(','); append_f32(ts, std::tan(fov[e].up));
+	}
+}
+
+size_t find_start_code(const uint8_t * data, size_t size, size_t from, size_t & sc_len)
+{
+	size_t i = from;
+	while (i + 3 <= size)
+	{
+		const void * z = std::memchr(data + i, 0, size - i - 2);
+		if (not z)
+			break;
+		size_t pos = size_t(static_cast<const uint8_t *>(z) - data);
+		if (data[pos + 1] == 0)
+		{
+			if (data[pos + 2] == 1)
+			{
+				sc_len = 3;
+				return pos;
+			}
+			if (pos + 4 <= size and data[pos + 2] == 0 and data[pos + 3] == 1)
+			{
+				sc_len = 4;
+				return pos;
+			}
+			i = (data[pos + 2] != 0) ? (pos + 3) : (pos + 1);
+		}
+		else
+		{
+			i = pos + 2;
+		}
+	}
+	sc_len = 0;
+	return size;
+}
+} // namespace
+
+void build_pose_json(uint32_t seq, const TrackingSample & t, float ipd, const std::array<FovRad, 2> & fov,
+                     std::array<EyePose, 2> & eyes_out, std::string & scratch, FovJsonCache * fov_cache)
+{
+	FovJsonCache local_cache;
+	FovJsonCache & cache = fov_cache ? *fov_cache : local_cache;
+	ensure_fov_cache(cache, fov);
+
+	bool head_ok = valid_pose(t.head.orientation, t.head.position);
+	Quat hq = head_ok ? norm_quat(t.head.orientation) : Quat{0, 0, 0, 1};
+	Vec3 hp = head_ok ? t.head.position : Vec3{0, 1.5f, 0};
+	float half_ipd = std::clamp(ipd * 0.5f, 0.025f, 0.042f);
+	for (int e = 0; e < 2; ++e)
+	{
+		Vec3 off = rotate_vec(hq, {e == 0 ? -half_ipd : half_ipd, 0.0f, 0.0f});
+		eyes_out[e] = {hq, {hp.x + off.x, hp.y + off.y, hp.z + off.z}};
+	}
+
+	scratch.clear();
+	scratch.reserve(4096);
+	scratch.append("{\"type\":\"pose\",\"id\":");
+	append_u32(scratch, seq);
+	scratch.append(",\"views\":[");
+
+	float vmat[16];
+	for (int e = 0; e < 2; ++e)
+	{
+		if (e == 1)
+			scratch.push_back(',');
+		build_view_matrix(eyes_out[e].orientation, eyes_out[e].position, vmat);
+		scratch.append(cache.proj_prefix[e]);
+		for (int i = 0; i < 16; ++i)
+		{
+			if (i > 0)
+				scratch.push_back(',');
+			append_f32(scratch, vmat[i]);
+		}
+		scratch.append("]}");
+	}
+
+	scratch.append("],\"xr\":[1");
+	for (int e = 0; e < 2; ++e)
+	{
+		scratch.push_back(','); append_f32(scratch, eyes_out[e].position.x);
+		scratch.push_back(','); append_f32(scratch, eyes_out[e].position.y);
+		scratch.push_back(','); append_f32(scratch, eyes_out[e].position.z);
+		scratch.push_back(','); append_f32(scratch, eyes_out[e].orientation.x);
+		scratch.push_back(','); append_f32(scratch, eyes_out[e].orientation.y);
+		scratch.push_back(','); append_f32(scratch, eyes_out[e].orientation.z);
+		scratch.push_back(','); append_f32(scratch, eyes_out[e].orientation.w);
+		scratch.append(cache.fov_tans[e]);
+	}
+
+	auto append_bit = [&](bool on) { scratch.append(on ? ",1" : ",0", 2); };
+	for (int h = 0; h < 2; ++h)
+	{
+		const auto & cp = t.controller[h];
+		bool trk = (cp.tracked & controller_tracked) != 0 and valid_pose(cp.orientation, cp.position);
+		if (not trk)
+		{
+			static constexpr char kUntracked27[] = ",0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0";
+			scratch.append(kUntracked27, sizeof(kUntracked27) - 1);
+			continue;
+		}
+		bool r = (h == 1);
+		Quat cq = norm_quat(cp.orientation);
+		Vec3 cpos = cp.position;
+		scratch.append(",1", 2);
+		char tup[256];
+		size_t tlen = 0;
+		auto add_tup = [&](float val) {
+			tup[tlen++] = ',';
+			tlen += format_f32(tup + tlen, val);
+		};
+		add_tup(cpos.x);
+		add_tup(cpos.y);
+		add_tup(cpos.z);
+		add_tup(cq.x);
+		add_tup(cq.y);
+		add_tup(cq.z);
+		add_tup(cq.w);
+		scratch.append(tup, tlen);
+		scratch.append(tup, tlen);
+
+		const auto & in = t.input;
+		scratch.push_back(','); append_f32(scratch, in.trigger[h] / 255.0f);
+		scratch.push_back(','); append_f32(scratch, in.grip[h] / 255.0f);
+		scratch.push_back(','); append_f32(scratch, std::clamp(in.thumb_x[h] / 32767.0f, -1.0f, 1.0f));
+		scratch.push_back(','); append_f32(scratch, std::clamp(in.thumb_y[h] / 32767.0f, -1.0f, 1.0f));
+		append_bit((in.buttons & (r ? button_right_thumb : button_left_thumb)) != 0);
+		append_bit((in.buttons & (r ? button_a : button_x)) != 0);
+		append_bit((in.buttons & (r ? button_b : button_y)) != 0);
+		append_bit((in.touches & (r ? touch_right_trigger : touch_left_trigger)) != 0);
+		append_bit((in.touches & (r ? touch_right_thumb : touch_left_thumb)) != 0);
+		append_bit((in.touches & (r ? touch_a : touch_x)) != 0);
+		append_bit((in.touches & (r ? touch_b : touch_y)) != 0);
+		append_bit(h == 0 and (in.buttons & button_enter) != 0);
+	}
+	scratch.append("]}");
+}
+
+void annexb_to_avcc(std::span<const uint8_t> annexb, std::vector<uint8_t> & out)
+{
+	out.clear();
+	out.reserve(annexb.size() + 64);
+	const uint8_t * data = annexb.data();
+	const size_t size = annexb.size();
+	size_t sc = 0;
+	size_t i = find_start_code(data, size, 0, sc);
+	while (i < size)
+	{
+		size_t body = i + sc;
+		size_t next_sc = 0;
+		size_t end = find_start_code(data, size, body, next_sc);
+		uint32_t nlen = uint32_t(end - body);
+		if (nlen > 0)
+		{
+			size_t old_sz = out.size();
+			out.resize(old_sz + 4 + nlen);
+			uint8_t * dst = out.data() + old_sz;
+			dst[0] = uint8_t(nlen >> 24);
+			dst[1] = uint8_t(nlen >> 16);
+			dst[2] = uint8_t(nlen >> 8);
+			dst[3] = uint8_t(nlen);
+			std::memcpy(dst + 4, data + body, nlen);
+		}
+		i = end;
+		sc = next_sc;
+	}
 }
 } // namespace obelisk::vd

@@ -203,4 +203,31 @@ std::string setting_changed_payload(const std::string & name, const std::string 
 std::vector<uint8_t> video_format_message(const VideoFormat &);
 std::vector<uint8_t> frame_message(const FrameMetadata &, std::span<const uint8_t> data);
 std::vector<uint8_t> slice_message(const SliceHeader &, std::span<const uint8_t> data);
+struct FovRad
+{
+	float left = -0.85f, right = 0.85f, up = 0.85f, down = -0.85f;
+};
+
+inline constexpr std::array<FovRad, 2> kDefaultFov{
+        FovRad{-0.96f, 0.82f, 0.87f, -0.96f},
+        FovRad{-0.82f, 0.96f, 0.87f, -0.96f},
+};
+
+struct FovJsonCache
+{
+	bool valid = false;
+	std::array<FovRad, 2> fov{};
+	std::array<std::string, 2> proj_prefix;
+	std::array<std::string, 2> fov_tans;
+};
+
+FovPort to_fov_port(const FovRad & f);
+Quat norm_quat(Quat q);
+bool valid_pose(Quat q, Vec3 p);
+Vec3 rotate_vec(Quat q, Vec3 v);
+void build_view_matrix(Quat orient, Vec3 pos, float out[16]);
+void build_proj_matrix(FovRad fov, float out[16]);
+void build_pose_json(uint32_t seq, const TrackingSample & t, float ipd, const std::array<FovRad, 2> & fov,
+                     std::array<EyePose, 2> & eyes_out, std::string & scratch, FovJsonCache * fov_cache = nullptr);
+void annexb_to_avcc(std::span<const uint8_t> annexb, std::vector<uint8_t> & out);
 } // namespace obelisk::vd

@@ -17,10 +17,13 @@
 #include <arpa/inet.h>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <limits>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
@@ -177,6 +180,182 @@ void test_crypto_and_channel()
 		      "read installed VD Streamer key");
 		printf("[test] Installed VD Streamer key read: PASS\n");
 	}
+}
+
+std::vector<uint8_t> annexb_to_avcc_scalar_ref(std::span<const uint8_t> annexb)
+{
+	std::vector<uint8_t> out;
+	auto is_start = [&](size_t i, size_t & sc_len) {
+		if (i + 3 <= annexb.size() and annexb[i] == 0 and annexb[i + 1] == 0)
+		{
+			if (annexb[i + 2] == 1)
+			{
+				sc_len = 3;
+				return true;
+			}
+			if (i + 4 <= annexb.size() and annexb[i + 2] == 0 and annexb[i + 3] == 1)
+			{
+				sc_len = 4;
+				return true;
+			}
+		}
+		return false;
+	};
+	size_t i = 0;
+	while (i < annexb.size())
+	{
+		size_t sc = 0;
+		if (not is_start(i, sc))
+		{
+			++i;
+			continue;
+		}
+		size_t body = i + sc;
+		size_t end = body;
+		while (end < annexb.size())
+		{
+			size_t sc2 = 0;
+			if (is_start(end, sc2))
+				break;
+			++end;
+		}
+		uint32_t nlen = uint32_t(end - body);
+		if (nlen > 0)
+		{
+			uint8_t hdr[4] = {uint8_t(nlen >> 24), uint8_t(nlen >> 16), uint8_t(nlen >> 8), uint8_t(nlen)};
+			out.insert(out.end(), hdr, hdr + 4);
+			out.insert(out.end(), annexb.begin() + body, annexb.begin() + end);
+		}
+		i = end;
+	}
+	return out;
+}
+
+std::vector<double> parse_json_array(std::string_view json, std::string_view key)
+{
+	size_t kpos = json.find(key);
+	check(kpos != std::string_view::npos, "missing JSON array key");
+	size_t b = json.find('[', kpos);
+	size_t e = json.find(']', b);
+	check(b != std::string_view::npos and e != std::string_view::npos, "unterminated JSON array");
+	std::vector<double> vals;
+	const char * p = json.data() + b + 1;
+	const char * end = json.data() + e;
+	while (p < end)
+	{
+		while (p < end and (*p == ',' or *p == ' '))
+			++p;
+		if (p >= end)
+			break;
+		char * next = nullptr;
+		double v = std::strtod(p, &next);
+		check(next != p, "invalid number in JSON array");
+		vals.push_back(v);
+		p = next;
+	}
+	return vals;
+}
+
+void test_pose_json_and_annexb_bench()
+{
+	TrackingSample ts;
+	ts.frame_index = 100;
+	ts.head.tracked = true;
+	ts.head.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+	ts.head.position = {0.0f, 1.5f, -0.25f};
+	ts.controller[0].tracked = 0; // untracked -> 27 zeros
+	ts.controller[1].tracked = controller_tracked;
+	ts.controller[1].position = {0.31234f, 1.12345f, -0.45678f};
+	ts.controller[1].orientation = {0.1f, 0.2f, 0.3f, 0.92736185f};
+	ts.input.trigger[1] = 255;
+	ts.input.grip[1] = 128;
+	ts.input.thumb_x[1] = -32767;
+	ts.input.thumb_y[1] = 16384;
+	ts.input.buttons = button_a;
+	ts.input.touches = touch_right_trigger | touch_a;
+
+	std::array<EyePose, 2> eyes{};
+	std::string scratch;
+	FovJsonCache cache;
+	build_pose_json(42, ts, 0.064f, kDefaultFov, eyes, scratch, &cache);
+
+	check(scratch.starts_with("{\"type\":\"pose\",\"id\":42,\"views\":["), "pose json prefix");
+	auto xr = parse_json_array(scratch, "\"xr\":[");
+	check(xr.size() == 77, "xr array has 77 elements");
+	check(xr[0] == 1.0, "xr[0] == 1");
+	check(std::abs(xr[1] - (-0.032)) < 2e-5 and std::abs(xr[12] - 0.032) < 2e-5, "eye IPD offsets");
+	check(std::abs(xr[2] - 1.5) < 2e-5 and std::abs(xr[3] - (-0.25)) < 2e-5, "head position");
+	for (size_t i = 23; i < 50; ++i)
+		check(xr[i] == 0.0, "untracked left controller zeros");
+	check(xr[50] == 1.0, "right controller tracked");
+	for (size_t j = 0; j < 7; ++j)
+		check(std::abs(xr[51 + j] - xr[58 + j]) < 1e-9, "controller grip/aim 7-tuple match");
+	check(xr[65] == 1.0 and std::abs(xr[66] - (128.0 / 255.0)) < 2e-5, "trigger/grip");
+	check(xr[67] == -1.0 and xr[70] == 1.0 and xr[71] == 0.0 and xr[72] == 1.0, "thumb/buttons/touches");
+
+	// Non-finite inputs must sanitize to 0 and FOV cache must update when FOV changes
+	TrackingSample nan_ts = ts;
+	nan_ts.head.position.x = std::numeric_limits<float>::quiet_NaN();
+	std::array<FovRad, 2> alt_fov{FovRad{-0.9f, 0.9f, 0.9f, -0.9f}, FovRad{-0.9f, 0.9f, 0.9f, -0.9f}};
+	build_pose_json(43, nan_ts, 0.064f, alt_fov, eyes, scratch, &cache);
+	auto xr_nan = parse_json_array(scratch, "\"xr\":[");
+	check(xr_nan.size() == 77 and std::abs(xr_nan[8] - std::tan(-0.9)) < 2e-5, "FOV cache updated");
+	check(std::abs(xr_nan[1] - (-0.032)) < 2e-5, "NaN head pos fell back cleanly");
+
+	// Annex-B -> AVCC vs scalar reference across edge cases
+	std::vector<std::vector<uint8_t>> cases = {
+	        {},
+	        {0, 0, 1},
+	        {0, 0, 0, 1},
+	        {9, 8, 7, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xCE, 0, 0, 0, 0, 1, 0x65, 0x88, 0, 0},
+	        {0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0x40, 0x01, 0x00, 0x00, 0x00},
+	};
+	std::vector<uint8_t> rnd(16384);
+	uint32_t rng = 0xCAFEBABEu;
+	for (size_t i = 0; i < rnd.size(); ++i)
+	{
+		rng = rng * 1664525u + 1013904223u;
+		rnd[i] = (rng >> 24) < 32 ? 0 : ((rng >> 16) < 16 ? 1 : uint8_t(rng >> 8));
+	}
+	cases.push_back(rnd);
+	std::vector<uint8_t> avcc_out;
+	for (const auto & c: cases)
+	{
+		annexb_to_avcc(c, avcc_out);
+		auto ref = annexb_to_avcc_scalar_ref(c);
+		check(avcc_out == ref, "annexb_to_avcc matches scalar reference");
+	}
+	printf("[test] build_pose_json + annexb_to_avcc verification: PASS\n");
+
+	// Microbenchmarks
+	constexpr int kIters = 50000;
+	ts.controller[0] = ts.controller[1];
+	auto t0 = std::chrono::steady_clock::now();
+	uint64_t json_bytes = 0;
+	for (int i = 0; i < kIters; ++i)
+	{
+		build_pose_json(uint32_t(i + 1), ts, 0.064f, kDefaultFov, eyes, scratch, &cache);
+		json_bytes += scratch.size();
+	}
+	auto t1 = std::chrono::steady_clock::now();
+	double pose_ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / kIters;
+
+	std::vector<uint8_t> frame(4096, 0xAB);
+	for (size_t off = 0; off + 4 < frame.size(); off += 512)
+	{
+		frame[off] = 0; frame[off + 1] = 0; frame[off + 2] = 0; frame[off + 3] = 1;
+	}
+	auto t2 = std::chrono::steady_clock::now();
+	uint64_t avcc_bytes = 0;
+	for (int i = 0; i < kIters; ++i)
+	{
+		annexb_to_avcc(frame, avcc_out);
+		avcc_bytes += avcc_out.size();
+	}
+	auto t3 = std::chrono::steady_clock::now();
+	double avcc_ns = std::chrono::duration<double, std::nano>(t3 - t2).count() / kIters;
+	printf("[bench] build_pose_json: %.0f ns/call (avg %llu bytes) | annexb_to_avcc(4KB): %.0f ns/call (%llu bytes)\n",
+	       pose_ns, (unsigned long long)(json_bytes / kIters), avcc_ns, (unsigned long long)(avcc_bytes / kIters));
 }
 
 void test_e2e_bridge(const char * bridge_path)
@@ -370,6 +549,7 @@ int main(int argc, char ** argv)
 {
 	signal(SIGPIPE, SIG_IGN);
 	test_crypto_and_channel();
+	test_pose_json_and_annexb_bench();
 	if (argc >= 2)
 		test_e2e_bridge(argv[1]);
 	return 0;

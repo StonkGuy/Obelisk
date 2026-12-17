@@ -159,21 +159,6 @@ std::string json_escape(std::string_view s)
 	return out;
 }
 
-struct FovRad
-{
-	float left = -0.85f, right = 0.85f, up = 0.85f, down = -0.85f;
-};
-
-constexpr std::array<FovRad, 2> kDefaultFov{
-        FovRad{-0.96f, 0.82f, 0.87f, -0.96f},
-        FovRad{-0.82f, 0.96f, 0.87f, -0.96f},
-};
-
-FovPort to_fov_port(const FovRad & f)
-{
-	return {std::tan(f.up), std::tan(-f.down), std::tan(-f.left), std::tan(f.right)};
-}
-
 std::optional<FovRad> from_fov_json(const std::optional<std::string> & raw)
 {
 	Settings o;
@@ -196,231 +181,6 @@ std::string hmd_name(int32_t t)
 		case HmdType::quest3s: return "Meta Quest 3S";
 	}
 	return "Virtual Desktop Headset";
-}
-
-Quat norm_quat(Quat q)
-{
-	float n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
-	if (not std::isfinite(n) or n < 1e-6f)
-		return {0, 0, 0, 1};
-	float inv = 1.0f / n;
-	return {q.x * inv, q.y * inv, q.z * inv, q.w * inv};
-}
-
-bool valid_pose(Quat q, Vec3 p)
-{
-	float n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
-	return std::isfinite(n2) and n2 >= 0.25f and n2 <= 4.0f and
-	       std::isfinite(p.x) and std::isfinite(p.y) and std::isfinite(p.z);
-}
-
-Vec3 rotate_vec(Quat q, Vec3 v)
-{
-	// q * (v, 0) * conj(q)
-	float tx = 2.0f * (q.y * v.z - q.z * v.y);
-	float ty = 2.0f * (q.z * v.x - q.x * v.z);
-	float tz = 2.0f * (q.x * v.y - q.y * v.x);
-	return {
-	        v.x + q.w * tx + (q.y * tz - q.z * ty),
-	        v.y + q.w * ty + (q.z * tx - q.x * tz),
-	        v.z + q.w * tz + (q.x * ty - q.y * tx),
-	};
-}
-
-void build_view_matrix(Quat orient, Vec3 pos, float out[16])
-{
-	Quat q = norm_quat(orient);
-	float x = q.x, y = q.y, z = q.z, w = q.w;
-	float r[9] = {
-	        1.0f - 2.0f * (y * y + z * z), 2.0f * (x * y + z * w),        2.0f * (x * z - y * w),
-	        2.0f * (x * y - z * w),        1.0f - 2.0f * (x * x + z * z), 2.0f * (y * z + x * w),
-	        2.0f * (x * z + y * w),        2.0f * (y * z - x * w),        1.0f - 2.0f * (x * x + y * y),
-	};
-	std::memset(out, 0, sizeof(float) * 16);
-	out[0] = r[0]; out[4] = r[1]; out[8]  = r[2];
-	out[1] = r[3]; out[5] = r[4]; out[9]  = r[5];
-	out[2] = r[6]; out[6] = r[7]; out[10] = r[8];
-	out[12] = -(out[0] * pos.x + out[4] * pos.y + out[8] * pos.z);
-	out[13] = -(out[1] * pos.x + out[5] * pos.y + out[9] * pos.z);
-	out[14] = -(out[2] * pos.x + out[6] * pos.y + out[10] * pos.z);
-	out[15] = 1.0f;
-}
-
-void build_proj_matrix(FovRad fov, float out[16])
-{
-	float l = std::tan(fov.left);
-	float r = std::tan(fov.right);
-	float d = std::tan(fov.down);
-	float u = std::tan(fov.up);
-	constexpr float n = 0.05f, f = 100.0f;
-	std::memset(out, 0, sizeof(float) * 16);
-	out[0] = 2.0f / (r - l);
-	out[5] = 2.0f / (u - d);
-	out[8] = (r + l) / (r - l);
-	out[9] = (u + d) / (u - d);
-	out[10] = -(f + n) / (f - n);
-	out[11] = -1.0f;
-	out[14] = -2.0f * f * n / (f - n);
-}
-
-void append_f32(std::string & s, float v)
-{
-	char buf[32];
-	if (not std::isfinite(v))
-		v = 0.0f;
-	int n = std::snprintf(buf, sizeof buf, "%.5f", double(v));
-	if (n > 0)
-		s.append(buf, size_t(n));
-}
-
-std::string build_pose_json(uint32_t seq, const TrackingSample & t, float ipd, const std::array<FovRad, 2> & fov,
-                            std::array<EyePose, 2> & eyes_out, std::string & scratch)
-{
-	Quat hq = valid_pose(t.head.orientation, t.head.position) ? norm_quat(t.head.orientation) : Quat{0, 0, 0, 1};
-	Vec3 hp = valid_pose(t.head.orientation, t.head.position) ? t.head.position : Vec3{0, 1.5f, 0};
-	float half_ipd = std::clamp(ipd * 0.5f, 0.025f, 0.042f);
-	for (int e = 0; e < 2; ++e)
-	{
-		Vec3 off = rotate_vec(hq, {e == 0 ? -half_ipd : half_ipd, 0.0f, 0.0f});
-		eyes_out[e] = {hq, {hp.x + off.x, hp.y + off.y, hp.z + off.z}};
-	}
-
-	scratch.clear();
-	scratch.reserve(4096);
-	char hdr[64];
-	int hn = std::snprintf(hdr, sizeof hdr, "{\"type\":\"pose\",\"id\":%u,\"views\":[", seq);
-	scratch.append(hdr, size_t(hn));
-
-	float pmat[16], vmat[16];
-	for (int e = 0; e < 2; ++e)
-	{
-		if (e == 1)
-			scratch.push_back(',');
-		build_proj_matrix(fov[e], pmat);
-		build_view_matrix(eyes_out[e].orientation, eyes_out[e].position, vmat);
-		scratch.append("{\"P\":[");
-		for (int i = 0; i < 16; ++i)
-		{
-			if (i > 0)
-				scratch.push_back(',');
-			append_f32(scratch, pmat[i]);
-		}
-		scratch.append("],\"V\":[");
-		for (int i = 0; i < 16; ++i)
-		{
-			if (i > 0)
-				scratch.push_back(',');
-			append_f32(scratch, vmat[i]);
-		}
-		scratch.append("]}");
-	}
-
-	scratch.append("],\"xr\":[1");
-	for (int e = 0; e < 2; ++e)
-	{
-		scratch.push_back(','); append_f32(scratch, eyes_out[e].position.x);
-		scratch.push_back(','); append_f32(scratch, eyes_out[e].position.y);
-		scratch.push_back(','); append_f32(scratch, eyes_out[e].position.z);
-		scratch.push_back(','); append_f32(scratch, eyes_out[e].orientation.x);
-		scratch.push_back(','); append_f32(scratch, eyes_out[e].orientation.y);
-		scratch.push_back(','); append_f32(scratch, eyes_out[e].orientation.z);
-		scratch.push_back(','); append_f32(scratch, eyes_out[e].orientation.w);
-		scratch.push_back(','); append_f32(scratch, std::tan(fov[e].left));
-		scratch.push_back(','); append_f32(scratch, std::tan(fov[e].right));
-		scratch.push_back(','); append_f32(scratch, std::tan(fov[e].down));
-		scratch.push_back(','); append_f32(scratch, std::tan(fov[e].up));
-	}
-
-	auto bit = [](uint16_t m, uint16_t b) { return (m & b) ? 1.0f : 0.0f; };
-	for (int h = 0; h < 2; ++h)
-	{
-		const auto & cp = t.controller[h];
-		bool trk = (cp.tracked & controller_tracked) != 0 and valid_pose(cp.orientation, cp.position);
-		if (not trk)
-		{
-			for (int k = 0; k < 27; ++k)
-				scratch.append(",0");
-			continue;
-		}
-		bool r = (h == 1);
-		Quat cq = norm_quat(cp.orientation);
-		Vec3 cpos = cp.position;
-		scratch.append(",1");
-		for (int g = 0; g < 2; ++g)
-		{
-			scratch.push_back(','); append_f32(scratch, cpos.x);
-			scratch.push_back(','); append_f32(scratch, cpos.y);
-			scratch.push_back(','); append_f32(scratch, cpos.z);
-			scratch.push_back(','); append_f32(scratch, cq.x);
-			scratch.push_back(','); append_f32(scratch, cq.y);
-			scratch.push_back(','); append_f32(scratch, cq.z);
-			scratch.push_back(','); append_f32(scratch, cq.w);
-		}
-		const auto & in = t.input;
-		scratch.push_back(','); append_f32(scratch, in.trigger[h] / 255.0f);
-		scratch.push_back(','); append_f32(scratch, in.grip[h] / 255.0f);
-		scratch.push_back(','); append_f32(scratch, std::clamp(in.thumb_x[h] / 32767.0f, -1.0f, 1.0f));
-		scratch.push_back(','); append_f32(scratch, std::clamp(in.thumb_y[h] / 32767.0f, -1.0f, 1.0f));
-		scratch.push_back(','); append_f32(scratch, bit(in.buttons, r ? button_right_thumb : button_left_thumb));
-		scratch.push_back(','); append_f32(scratch, bit(in.buttons, r ? button_a : button_x));
-		scratch.push_back(','); append_f32(scratch, bit(in.buttons, r ? button_b : button_y));
-		scratch.push_back(','); append_f32(scratch, bit(in.touches, r ? touch_right_trigger : touch_left_trigger));
-		scratch.push_back(','); append_f32(scratch, bit(in.touches, r ? touch_right_thumb : touch_left_thumb));
-		scratch.push_back(','); append_f32(scratch, bit(in.touches, r ? touch_a : touch_x));
-		scratch.push_back(','); append_f32(scratch, bit(in.touches, r ? touch_b : touch_y));
-		scratch.push_back(','); append_f32(scratch, h == 0 ? bit(in.buttons, button_enter) : 0.0f);
-	}
-	scratch.append("]}");
-	return scratch;
-}
-
-void annexb_to_avcc(std::span<const uint8_t> annexb, std::vector<uint8_t> & out)
-{
-	out.clear();
-	out.reserve(annexb.size() + 64);
-	auto is_start = [&](size_t i, size_t & sc_len) {
-		if (i + 3 <= annexb.size() and annexb[i] == 0 and annexb[i + 1] == 0)
-		{
-			if (annexb[i + 2] == 1)
-			{
-				sc_len = 3;
-				return true;
-			}
-			if (i + 4 <= annexb.size() and annexb[i + 2] == 0 and annexb[i + 3] == 1)
-			{
-				sc_len = 4;
-				return true;
-			}
-		}
-		return false;
-	};
-	size_t i = 0;
-	while (i < annexb.size())
-	{
-		size_t sc = 0;
-		if (not is_start(i, sc))
-		{
-			++i;
-			continue;
-		}
-		size_t body = i + sc;
-		size_t end = body;
-		while (end < annexb.size())
-		{
-			size_t sc2 = 0;
-			if (is_start(end, sc2))
-				break;
-			++end;
-		}
-		uint32_t nlen = uint32_t(end - body);
-		if (nlen > 0)
-		{
-			uint8_t hdr[4] = {uint8_t(nlen >> 24), uint8_t(nlen >> 16), uint8_t(nlen >> 8), uint8_t(nlen)};
-			out.insert(out.end(), hdr, hdr + 4);
-			out.insert(out.end(), annexb.begin() + body, annexb.begin() + end);
-		}
-		i = end;
-	}
 }
 
 std::string local_hostname()
@@ -523,6 +283,8 @@ public:
 			if (::connect(s, (sockaddr *)&addr, sizeof addr) == 0)
 			{
 				fd = s;
+				rx_pos = 0;
+				rx_end = 0;
 				return true;
 			}
 			::close(s);
@@ -538,6 +300,8 @@ public:
 		std::lock_guard lk(write_mutex);
 		int f = fd;
 		fd = -1;
+		rx_pos = 0;
+		rx_end = 0;
 		if (f >= 0)
 		{
 			::shutdown(f, SHUT_RDWR);
@@ -550,12 +314,35 @@ public:
 		size_t got = 0;
 		while (got < n)
 		{
-			ssize_t r = ::recv(fd, dst + got, n - got, 0);
-			if (r < 0 and errno == EINTR)
+			if (rx_pos < rx_end)
+			{
+				size_t take = std::min(rx_end - rx_pos, n - got);
+				std::memcpy(dst + got, rx_buf.data() + rx_pos, take);
+				rx_pos += take;
+				got += take;
 				continue;
-			if (r <= 0)
-				return false;
-			got += size_t(r);
+			}
+			size_t rem = n - got;
+			ssize_t r = 0;
+			if (rem >= rx_buf.size() / 2)
+			{
+				r = ::recv(fd, dst + got, rem, 0);
+				if (r < 0 and errno == EINTR)
+					continue;
+				if (r <= 0)
+					return false;
+				got += size_t(r);
+			}
+			else
+			{
+				r = ::recv(fd, rx_buf.data(), rx_buf.size(), 0);
+				if (r < 0 and errno == EINTR)
+					continue;
+				if (r <= 0)
+					return false;
+				rx_pos = 0;
+				rx_end = size_t(r);
+			}
 		}
 		return true;
 	}
@@ -600,6 +387,9 @@ public:
 private:
 	int fd = -1;
 	std::mutex write_mutex;
+	std::array<uint8_t, 65536> rx_buf{};
+	size_t rx_pos = 0;
+	size_t rx_end = 0;
 };
 
 struct PoseEntry
@@ -607,7 +397,7 @@ struct PoseEntry
 	uint32_t seq = 0;
 	int32_t vd_frame_index = 0;
 	std::array<EyePose, 2> eyes{};
-	std::array<FovRad, 2> fov = kDefaultFov;
+	std::array<FovPort, 2> fov_ports{to_fov_port(kDefaultFov[0]), to_fov_port(kDefaultFov[1])};
 	bool valid = false;
 };
 
@@ -665,6 +455,7 @@ public:
 
 		accept_th = std::thread([this] { accept_loop(); });
 		sender_th = std::thread([this] { sender_loop(); });
+		audio_sender_th = std::thread([this] { audio_sender_loop(); });
 		return true;
 	}
 
@@ -678,10 +469,21 @@ public:
 		{
 			std::lock_guard lk(send_mutex);
 			send_queue.clear();
+			free_bits.clear();
 			send_cv.notify_all();
+		}
+		{
+			std::lock_guard lk(audio_queue_mutex);
+			for (auto & slot: audio_ring)
+				slot.chan.reset();
+			audio_head = 0;
+			audio_count = 0;
+			audio_cv.notify_all();
 		}
 		if (sender_th.joinable())
 			sender_th.join();
+		if (audio_sender_th.joinable())
+			audio_sender_th.join();
 		std::vector<std::unique_ptr<Task>> rs;
 		{
 			std::lock_guard lk(tasks_mutex);
@@ -701,39 +503,69 @@ public:
 	{
 		if (not is_connected.load(std::memory_order_acquire) or annexb.empty())
 			return;
+		std::vector<uint8_t> bits;
+		bool send_req_idr = false;
 		{
 			std::lock_guard lk(send_mutex);
 			if (not send_queue.empty())
 			{
 				size_t dropped = 0;
-				std::erase_if(send_queue, [&](const Outgoing & o) {
-					if (not o.fmt)
+				for (auto it = send_queue.begin(); it != send_queue.end();)
+				{
+					if (not it->fmt)
 					{
 						++dropped;
-						return true;
+						if (free_bits.size() < 2)
+						{
+							it->bits.clear();
+							free_bits.push_back(std::move(it->bits));
+						}
+						it = send_queue.erase(it);
 					}
-					return false;
-				});
+					else
+					{
+						++it;
+					}
+				}
 				if (not is_idr)
 				{
 					frames_dropped += dropped + 1;
-					ipc.send_status("{\"event\":\"request_idr\"}");
-					return;
+					send_req_idr = true;
 				}
-				frames_dropped += dropped;
+				else
+				{
+					frames_dropped += dropped;
+				}
 			}
+			if (not send_req_idr and not free_bits.empty())
+			{
+				bits = std::move(free_bits.back());
+				free_bits.pop_back();
+			}
+		}
+		if (send_req_idr)
+		{
+			ipc.send_status("{\"event\":\"request_idr\"}");
+			return;
 		}
 
 		std::shared_ptr<Channel> v;
-		bool annexb_out = true;
+		bool annexb_out = use_annexb.load(std::memory_order_acquire);
 		uint32_t ew = cfg.eye_w, eh = cfg.eye_h, rw = (ew * 3 / 2 + 1) & ~1u, rh = (eh * 3 / 2 + 1) & ~1u;
 		{
 			std::lock_guard lk(m);
 			v = ch[video];
-			annexb_out = use_annexb;
 		}
 		if (not v)
+		{
+			std::lock_guard lk(send_mutex);
+			if (free_bits.size() < 2)
+			{
+				bits.clear();
+				free_bits.push_back(std::move(bits));
+			}
 			return;
+		}
 
 		PoseEntry pe = lookup_pose(pose_id);
 		int64_t now = now_ns();
@@ -751,7 +583,7 @@ public:
 		for (int e = 0; e < 2; ++e)
 		{
 			md.pose.eye[e] = pe.eyes[e];
-			md.pose.fov[e] = to_fov_port(pe.fov[e]);
+			md.pose.fov[e] = pe.fov_ports[e];
 		}
 		{
 			std::lock_guard hl(haptic_mutex);
@@ -765,14 +597,10 @@ public:
 		out.chan = std::move(v);
 		out.md = md;
 		if (annexb_out)
-		{
-			out.bits.assign(annexb.begin(), annexb.end());
-		}
+			bits.assign(annexb.begin(), annexb.end());
 		else
-		{
-			annexb_to_avcc(annexb, avcc_scratch);
-			out.bits = std::move(avcc_scratch);
-		}
+			annexb_to_avcc(annexb, bits);
+		out.bits = std::move(bits);
 		out.md.data_size = int32_t(out.bits.size());
 
 		std::lock_guard lk(send_mutex);
@@ -782,13 +610,30 @@ public:
 
 	void send_audio(std::span<const uint8_t> pcm_bytes)
 	{
+		if (not is_connected.load(std::memory_order_acquire) or pcm_bytes.empty())
+			return;
 		std::shared_ptr<Channel> a;
 		{
 			std::lock_guard lk(audio_ch_mutex);
 			a = audio_ch;
 		}
-		if (not a or not is_connected.load(std::memory_order_acquire) or pcm_bytes.empty())
+		if (not a)
 			return;
+		std::lock_guard lk(audio_queue_mutex);
+		if (audio_count == kAudioRingSlots)
+		{
+			audio_head = (audio_head + 1) % kAudioRingSlots;
+			--audio_count;
+		}
+		size_t tail = (audio_head + audio_count) % kAudioRingSlots;
+		audio_ring[tail].chan = std::move(a);
+		audio_ring[tail].pcm.assign(pcm_bytes.begin(), pcm_bytes.end());
+		++audio_count;
+		audio_cv.notify_one();
+	}
+
+	static void send_audio_now(Channel & a, std::span<const uint8_t> pcm_bytes)
+	{
 		const size_t n_chunks = (pcm_bytes.size() + speaker_packet_bytes - 1) / speaker_packet_bytes;
 		struct ChunkStorage
 		{
@@ -818,7 +663,7 @@ public:
 			chunks[i].spans = {std::span<const uint8_t>(chunks[i].hdr), part};
 			msgs[i] = chunks[i].spans;
 		}
-		a->send_messages({msgs, n_chunks});
+		a.send_messages({msgs, n_chunks});
 	}
 
 	void handle_ctrl_json(std::string_view json)
@@ -880,7 +725,7 @@ private:
 	uint16_t bound_control = 0, bound_data = 0, bound_video = 0, bound_audio = 0, bound_discovery = 0;
 
 	std::atomic<bool> quit{false};
-	std::thread accept_th, sender_th;
+	std::thread accept_th, sender_th, audio_sender_th;
 	struct Task { std::atomic<bool> done{false}; std::thread th; };
 	std::mutex tasks_mutex;
 	std::vector<std::unique_ptr<Task>> readers;
@@ -893,9 +738,10 @@ private:
 	bool have_mobile = false;
 	std::string hmd_title = "Virtual Desktop Headset";
 	bool headset_hevc = true;
-	bool use_annexb = true;
+	std::atomic<bool> use_annexb{true};
 	float ipd = default_ipd_m;
 	std::array<FovRad, 2> fov = kDefaultFov;
+	std::array<FovPort, 2> fov_ports{to_fov_port(kDefaultFov[0]), to_fov_port(kDefaultFov[1])};
 	std::atomic<bool> is_connected{false};
 	std::atomic<bool> mic_on{true};
 	std::string peer_ip;
@@ -909,7 +755,6 @@ private:
 	std::array<float, 2> haptic_amp{};
 	std::array<int64_t, 2> haptic_until{};
 	int64_t last_submit_ns = 0;
-	std::vector<uint8_t> avcc_scratch;
 	std::atomic<uint64_t> frames_dropped{0};
 
 	struct Outgoing
@@ -922,6 +767,19 @@ private:
 	std::mutex send_mutex;
 	std::condition_variable send_cv;
 	std::deque<Outgoing> send_queue;
+	std::vector<std::vector<uint8_t>> free_bits;
+
+	static constexpr size_t kAudioRingSlots = 8;
+	struct AudioSlot
+	{
+		std::shared_ptr<Channel> chan;
+		std::vector<uint8_t> pcm;
+	};
+	std::mutex audio_queue_mutex;
+	std::condition_variable audio_cv;
+	std::array<AudioSlot, kAudioRingSlots> audio_ring{};
+	size_t audio_head = 0;
+	size_t audio_count = 0;
 
 	void spawn(std::function<void()> fn)
 	{
@@ -941,11 +799,11 @@ private:
 		readers.push_back(std::move(t));
 	}
 
-	uint32_t record_pose(int32_t vd_idx, const std::array<EyePose, 2> & eyes, const std::array<FovRad, 2> & f)
+	uint32_t record_pose(int32_t vd_idx, const std::array<EyePose, 2> & eyes, const std::array<FovPort, 2> & fp)
 	{
 		uint32_t seq = pose_seq.fetch_add(1, std::memory_order_relaxed) + 1;
 		std::lock_guard lk(ring_mutex);
-		pose_ring[pose_ring_pos++ % pose_ring.size()] = {seq, vd_idx, eyes, f, true};
+		pose_ring[pose_ring_pos++ % pose_ring.size()] = {seq, vd_idx, eyes, fp, true};
 		return seq;
 	}
 
@@ -986,6 +844,35 @@ private:
 				o.chan->send(video_format_message(*o.fmt));
 			else
 				send_video_frame(*o.chan, o.md, o.bits, {});
+			lk.lock();
+			if (not o.fmt and free_bits.size() < 2)
+			{
+				o.bits.clear();
+				free_bits.push_back(std::move(o.bits));
+			}
+		}
+	}
+
+	void audio_sender_loop()
+	{
+		set_rt_qos();
+		std::vector<uint8_t> local_pcm;
+		std::shared_ptr<Channel> local_chan;
+		std::unique_lock lk(audio_queue_mutex);
+		while (true)
+		{
+			audio_cv.wait(lk, [&] { return quit or audio_count > 0; });
+			if (quit and audio_count == 0)
+				return;
+			auto & slot = audio_ring[audio_head];
+			local_chan = std::move(slot.chan);
+			local_pcm.swap(slot.pcm);
+			audio_head = (audio_head + 1) % kAudioRingSlots;
+			--audio_count;
+			lk.unlock();
+			if (local_chan and is_connected.load(std::memory_order_acquire) and not local_pcm.empty())
+				send_audio_now(*local_chan, local_pcm);
+			local_chan.reset();
 			lk.lock();
 		}
 	}
@@ -1237,10 +1124,12 @@ private:
 	{
 		try
 		{
+			std::string streamer_json;
 			{
 				std::lock_guard lk(m);
-				chan->send(control_message(Msg::reload_streamer_settings, streamer.to_json()));
+				streamer_json = streamer.to_json();
 			}
+			chan->send(control_message(Msg::reload_streamer_settings, streamer_json));
 			while (not quit)
 			{
 				uint8_t hdr[5];
@@ -1322,6 +1211,8 @@ private:
 	void apply_mobile()
 	{
 		bool became_ready = false;
+		std::shared_ptr<Channel> ctrl_ch;
+		std::string active_codec_payload;
 		{
 			std::lock_guard lk(m);
 			if (mobile.empty())
@@ -1333,17 +1224,23 @@ private:
 			ipd = std::clamp(float(mobile.number(key_ipd).value_or(default_ipd_m)), 0.04f, 0.09f);
 			fov = {from_fov_json(mobile.raw(key_fov_left)).value_or(kDefaultFov[0]),
 			       from_fov_json(mobile.raw(key_fov_right)).value_or(kDefaultFov[1])};
+			fov_ports = {to_fov_port(fov[0]), to_fov_port(fov[1])};
 			auto features = mobile.number(key_features);
 			headset_hevc = not features or (uint32_t(*features) & feature_hevc);
-			use_annexb = mobile.boolean(key_annexb).value_or(true);
+			use_annexb.store(mobile.boolean(key_annexb).value_or(true), std::memory_order_release);
 			std::string active = std::to_string(int((cfg.prefer_hevc and headset_hevc) ? VideoCodec::hevc : VideoCodec::h264));
 			if (streamer.raw(key_active_codec) != active)
 			{
 				streamer.set_raw(key_active_codec, active);
 				if (ch[control])
-					ch[control]->send(control_message(Msg::streamer_setting_changed, setting_changed_payload(key_active_codec, active)));
+				{
+					ctrl_ch = ch[control];
+					active_codec_payload = setting_changed_payload(key_active_codec, active);
+				}
 			}
 		}
+		if (ctrl_ch)
+			ctrl_ch->send(control_message(Msg::streamer_setting_changed, active_codec_payload));
 		if (became_ready)
 			update_connection();
 	}
@@ -1382,6 +1279,7 @@ private:
 		{
 			std::vector<uint8_t> in, out(frame_data_face);
 			std::string pose_scratch;
+			FovJsonCache fov_cache;
 			while (not quit)
 			{
 				uint8_t prefix[frame_data_prefix];
@@ -1405,16 +1303,18 @@ private:
 
 				float cur_ipd = default_ipd_m;
 				std::array<FovRad, 2> cur_fov = kDefaultFov;
+				std::array<FovPort, 2> cur_fov_ports{};
 				{
 					std::lock_guard lk(m);
 					cur_ipd = ipd;
 					cur_fov = fov;
+					cur_fov_ports = fov_ports;
 				}
 				std::array<EyePose, 2> eye_poses{};
 				uint32_t next_id = pose_seq.load(std::memory_order_relaxed) + 1;
-				std::string json = build_pose_json(next_id, *sample, cur_ipd, cur_fov, eye_poses, pose_scratch);
-				record_pose(sample->frame_index, eye_poses, cur_fov);
-				ipc.send_frame(TAG_QUEST_MSG_OUT, {reinterpret_cast<const uint8_t *>(json.data()), json.size()});
+				build_pose_json(next_id, *sample, cur_ipd, cur_fov, eye_poses, pose_scratch, &fov_cache);
+				record_pose(sample->frame_index, eye_poses, cur_fov_ports);
+				ipc.send_frame(TAG_QUEST_MSG_OUT, {reinterpret_cast<const uint8_t *>(pose_scratch.data()), pose_scratch.size()});
 			}
 		}
 		catch (...)
@@ -1480,11 +1380,12 @@ int main(int argc, char ** argv)
 			uint32_t total = uint32_t(len_be[0]) << 24 | uint32_t(len_be[1]) << 16 | uint32_t(len_be[2]) << 8 | len_be[3];
 			if (total == 0 or total > 16u * 1024u * 1024u)
 				break;
-			buf.resize(total);
+			if (buf.size() < total)
+				buf.resize(total);
 			if (not ipc.read_exact(buf.data(), total))
 				break;
 			uint8_t tag = buf[0];
-			std::span<const uint8_t> body(buf.data() + 1, buf.size() - 1);
+			std::span<const uint8_t> body(buf.data() + 1, total - 1);
 			if (tag == TAG_VIDEO_IN and body.size() >= 7)
 			{
 				uint32_t pose_id = uint32_t(body[0]) << 24 | uint32_t(body[1]) << 16 | uint32_t(body[2]) << 8 | body[3];

@@ -37,7 +37,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
     env,
-    io::{Read, Write},
+    io::{BufReader, IoSlice, Read, Write},
     net::{IpAddr, SocketAddr, TcpStream, UdpSocket},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -46,6 +46,20 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[cfg(target_os = "macos")]
+fn set_rt_qos() {
+    extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    // QOS_CLASS_USER_INTERACTIVE = 0x21 (sys/qos.h)
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(0x21, 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_rt_qos() {}
 
 const TAG_VIDEO_IN: u8 = 0x01;
 const TAG_AUDIO_IN: u8 = 0x02;
@@ -141,19 +155,42 @@ impl IpcWriter {
 
     fn send(&self, tag: u8, payload: &[u8]) -> bool {
         let total = 1usize + payload.len();
-        let len_be = (total as u32).to_be_bytes();
+        let lb = (total as u32).to_be_bytes();
+        let hdr5 = [lb[0], lb[1], lb[2], lb[3], tag];
         let mut s = match self.stream.lock() {
             Ok(g) => g,
             Err(_) => return false,
         };
-        if s.write_all(&len_be).is_err() {
-            return false;
-        }
-        if s.write_all(&[tag]).is_err() {
-            return false;
-        }
-        if !payload.is_empty() && s.write_all(payload).is_err() {
-            return false;
+        let mut hdr_off = 0usize;
+        let mut pay_off = 0usize;
+        while hdr_off < hdr5.len() || pay_off < payload.len() {
+            let written = if hdr_off < hdr5.len() {
+                if pay_off < payload.len() {
+                    let bufs = [
+                        IoSlice::new(&hdr5[hdr_off..]),
+                        IoSlice::new(&payload[pay_off..]),
+                    ];
+                    s.write_vectored(&bufs)
+                } else {
+                    s.write(&hdr5[hdr_off..])
+                }
+            } else {
+                s.write(&payload[pay_off..])
+            };
+            match written {
+                Ok(0) => return false,
+                Ok(n) => {
+                    let hdr_rem = hdr5.len() - hdr_off;
+                    if n <= hdr_rem {
+                        hdr_off += n;
+                    } else {
+                        hdr_off = hdr5.len();
+                        pay_off += n - hdr_rem;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
         }
         true
     }
@@ -394,9 +431,132 @@ fn sanitize(v: f32) -> f32 {
     }
 }
 
+fn push_u32(s: &mut String, mut v: u32) {
+    let mut buf = [0u8; 10];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if let Ok(txt) = std::str::from_utf8(&buf[i..]) {
+        s.push_str(txt);
+    }
+}
+
 fn push_num(s: &mut String, v: f32) {
-    use std::fmt::Write;
-    let _ = write!(s, "{:.5}", sanitize(v));
+    if !v.is_finite() || v == 0.0 {
+        s.push('0');
+        return;
+    }
+    if v == 1.0 {
+        s.push('1');
+        return;
+    }
+    if v == -1.0 {
+        s.push_str("-1");
+        return;
+    }
+    let vd = v as f64;
+    if vd.abs() >= 1e9 {
+        use std::fmt::Write;
+        let _ = write!(s, "{:.5}", vd);
+        return;
+    }
+    let scaled = (vd * 100_000.0).round() as i64;
+    if scaled == 0 {
+        s.push('0');
+        return;
+    }
+    let neg = scaled < 0;
+    let u = if neg { (-scaled) as u64 } else { scaled as u64 };
+    let mut ipart = u / 100_000;
+    let mut fpart = (u % 100_000) as u32;
+    let mut buf = [0u8; 32];
+    let mut i = buf.len();
+    if fpart != 0 {
+        for _ in 0..5 {
+            i -= 1;
+            buf[i] = b'0' + (fpart % 10) as u8;
+            fpart /= 10;
+        }
+        i -= 1;
+        buf[i] = b'.';
+    }
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (ipart % 10) as u8;
+        ipart /= 10;
+        if ipart == 0 {
+            break;
+        }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    if let Ok(txt) = std::str::from_utf8(&buf[i..]) {
+        s.push_str(txt);
+    }
+}
+
+#[derive(Default)]
+struct PoseJsonCache {
+    valid: bool,
+    fov_key: [f32; 8],
+    proj_prefix: [String; 2],
+    fov_tans: [String; 2],
+    tup: String,
+}
+
+impl PoseJsonCache {
+    fn ensure(&mut self, fov: &[Fov; 2]) {
+        let key = [
+            fov[0].left,
+            fov[0].right,
+            fov[0].down,
+            fov[0].up,
+            fov[1].left,
+            fov[1].right,
+            fov[1].down,
+            fov[1].up,
+        ];
+        if self.valid && self.fov_key == key {
+            return;
+        }
+        self.fov_key = key;
+        self.valid = true;
+        for e in 0..2 {
+            let p = proj_matrix(&fov[e]);
+            let ps = &mut self.proj_prefix[e];
+            ps.clear();
+            ps.reserve(192);
+            ps.push_str("{\"P\":[");
+            for i in 0..16 {
+                if i > 0 {
+                    ps.push(',');
+                }
+                push_num(ps, p[i]);
+            }
+            ps.push_str("],\"V\":[");
+
+            let ts = &mut self.fov_tans[e];
+            ts.clear();
+            ts.reserve(64);
+            for val in [
+                fov[e].left.tan(),
+                fov[e].right.tan(),
+                fov[e].down.tan(),
+                fov[e].up.tan(),
+            ] {
+                ts.push(',');
+                push_num(ts, val);
+            }
+        }
+    }
 }
 
 fn apply_button_entries(buttons: &mut [HandButtons; 2], entries: &[ButtonEntry]) {
@@ -490,7 +650,14 @@ fn apply_button_entries(buttons: &mut [HandButtons; 2], entries: &[ButtonEntry])
 
 /// Converts an ALVR `Tracking` packet + latest `ViewsConfig` + `HandButtons` into the exact
 /// `{"type":"pose",...}` JSON line consumed by `ObeliskVRRenderer` and `questvrbridge_openxr.dll`.
-fn build_pose_json(pose_id: u32, tracking: &Tracking, input: &SharedInput) -> String {
+/// Writes into `out` in-place and returns the head orientation quaternion.
+fn build_pose_json(
+    pose_id: u32,
+    tracking: &Tracking,
+    input: &SharedInput,
+    cache: &mut PoseJsonCache,
+    out: &mut String,
+) -> Quat {
     let mut head_pose = Pose {
         orientation: Quat::IDENTITY,
         position: Vec3::new(0.0, 1.5, 0.0),
@@ -516,6 +683,8 @@ fn build_pose_json(pose_id: u32, tracking: &Tracking, input: &SharedInput) -> St
         }
     }
 
+    cache.ensure(&input.views.fov);
+
     let half_ipd = (input.views.ipd_m * 0.5).clamp(0.025, 0.042);
     let eye_poses = [
         Pose {
@@ -528,126 +697,125 @@ fn build_pose_json(pose_id: u32, tracking: &Tracking, input: &SharedInput) -> St
         },
     ];
 
-    let mut s = String::with_capacity(4096);
-    s.push_str("{\"type\":\"pose\",\"id\":");
-    s.push_str(&pose_id.to_string());
-    s.push_str(",\"views\":[");
+    out.clear();
+    out.reserve(4096);
+    out.push_str("{\"type\":\"pose\",\"id\":");
+    push_u32(out, pose_id);
+    out.push_str(",\"views\":[");
 
     for e in 0..2 {
         if e == 1 {
-            s.push(',');
+            out.push(',');
         }
-        let p = proj_matrix(&input.views.fov[e]);
         let v = view_matrix(&eye_poses[e]);
-        s.push_str("{\"P\":[");
+        out.push_str(&cache.proj_prefix[e]);
         for i in 0..16 {
             if i > 0 {
-                s.push(',');
+                out.push(',');
             }
-            push_num(&mut s, p[i]);
+            push_num(out, v[i]);
         }
-        s.push_str("],\"V\":[");
-        for i in 0..16 {
-            if i > 0 {
-                s.push(',');
-            }
-            push_num(&mut s, v[i]);
-        }
-        s.push_str("]}");
+        out.push_str("]}");
     }
 
-    s.push_str("],\"xr\":[1");
-    let add = |s: &mut String, val: f32| {
-        s.push(',');
-        push_num(s, val);
-    };
+    out.push_str("],\"xr\":[1");
 
     for e in 0..2 {
         let ep = &eye_poses[e];
         let q = ep.orientation.normalize();
-        add(&mut s, ep.position.x);
-        add(&mut s, ep.position.y);
-        add(&mut s, ep.position.z);
-        add(&mut s, q.x);
-        add(&mut s, q.y);
-        add(&mut s, q.z);
-        add(&mut s, q.w);
-        add(&mut s, input.views.fov[e].left.tan());
-        add(&mut s, input.views.fov[e].right.tan());
-        add(&mut s, input.views.fov[e].down.tan());
-        add(&mut s, input.views.fov[e].up.tan());
+        for val in [
+            ep.position.x,
+            ep.position.y,
+            ep.position.z,
+            q.x,
+            q.y,
+            q.z,
+            q.w,
+        ] {
+            out.push(',');
+            push_num(out, val);
+        }
+        out.push_str(&cache.fov_tans[e]);
     }
 
     for h in 0..2 {
         if let Some(hp) = hand_pose[h] {
             let q = hp.orientation.normalize();
             let b = &input.buttons[h];
-            add(&mut s, 1.0);
-            // Grip pose + Aim pose
-            for _ in 0..2 {
-                add(&mut s, hp.position.x);
-                add(&mut s, hp.position.y);
-                add(&mut s, hp.position.z);
-                add(&mut s, q.x);
-                add(&mut s, q.y);
-                add(&mut s, q.z);
-                add(&mut s, q.w);
+            out.push_str(",1");
+            // Grip pose + Aim pose (format 7-tuple once, append twice)
+            cache.tup.clear();
+            for val in [
+                hp.position.x,
+                hp.position.y,
+                hp.position.z,
+                q.x,
+                q.y,
+                q.z,
+                q.w,
+            ] {
+                cache.tup.push(',');
+                push_num(&mut cache.tup, val);
             }
-            add(&mut s, b.trigger);
-            add(&mut s, b.squeeze);
-            add(&mut s, b.stick_x);
-            add(&mut s, b.stick_y);
-            add(&mut s, if b.stick_click { 1.0 } else { 0.0 });
-            add(&mut s, if b.btn_a { 1.0 } else { 0.0 });
-            add(&mut s, if b.btn_b { 1.0 } else { 0.0 });
-            add(&mut s, if b.trig_touch { 1.0 } else { 0.0 });
-            add(&mut s, if b.stick_touch { 1.0 } else { 0.0 });
-            add(&mut s, if b.a_touch { 1.0 } else { 0.0 });
-            add(&mut s, if b.b_touch { 1.0 } else { 0.0 });
-            add(&mut s, if h == 0 && b.menu { 1.0 } else { 0.0 });
+            out.push_str(&cache.tup);
+            out.push_str(&cache.tup);
+            for val in [b.trigger, b.squeeze, b.stick_x, b.stick_y] {
+                out.push(',');
+                push_num(out, val);
+            }
+            for on in [
+                b.stick_click,
+                b.btn_a,
+                b.btn_b,
+                b.trig_touch,
+                b.stick_touch,
+                b.a_touch,
+                b.b_touch,
+                h == 0 && b.menu,
+            ] {
+                out.push_str(if on { ",1" } else { ",0" });
+            }
         } else {
-            for _ in 0..27 {
-                s.push_str(",0");
-            }
+            out.push_str(",0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0");
         }
     }
-    s.push(']');
+    out.push(']');
 
     // Forward full 26-joint OpenXR hand skeletons when provided by Vision Pro / ALVR
     for h in 0..2 {
         if let Some(skel) = &tracking.hand_skeletons[h] {
-            s.push_str(if h == 0 { ",\"hj0\":[" } else { ",\"hj1\":[" });
+            out.push_str(if h == 0 { ",\"hj0\":[" } else { ",\"hj1\":[" });
             for (j, jp) in skel.iter().enumerate() {
                 if j > 0 {
-                    s.push(',');
+                    out.push(',');
                 }
                 let q = jp.orientation.normalize();
                 let vals = [jp.position.x, jp.position.y, jp.position.z, q.x, q.y, q.z, q.w];
                 for (k, &v) in vals.iter().enumerate() {
                     if k > 0 {
-                        s.push(',');
+                        out.push(',');
                     }
-                    push_num(&mut s, v);
+                    push_num(out, v);
                 }
             }
-            s.push(']');
+            out.push(']');
         }
     }
 
-    s.push('}');
-    s
+    out.push('}');
+    head_pose.orientation
 }
 
 /// Converts ALVR `FaceData` (world-space eye gaze + Meta/FB 63–70 weight expressions) into
 /// `ObeliskVRRenderer`'s `0x0C` binary packet format (head-local VIEW-space eye quaternions) for `VRCFaceTrackingOSC`.
-pub fn build_face_packet(face: &FaceData, head_orient: Quat) -> Option<Vec<u8>> {
+pub fn build_face_packet(face: &FaceData, head_orient: Quat, out: &mut Vec<u8>) -> bool {
     let has_left = face.eye_gazes[0].is_some();
     let has_right = face.eye_gazes[1].is_some();
     let has_eyes = has_left || has_right;
     let weights = face.fb_face_expression.as_deref().unwrap_or(&[]);
     let has_face = !weights.is_empty();
     if !has_eyes && !has_face {
-        return None;
+        return false;
     }
 
     let mut flags: u8 = 0;
@@ -661,7 +829,9 @@ pub fn build_face_packet(face: &FaceData, head_orient: Quat) -> Option<Vec<u8>> 
         flags |= 0x04;
     }
     let w_count = weights.len().min(u16::MAX as usize) as u16;
-    let mut out = Vec::with_capacity(1 + 43 + (w_count as usize) * 4);
+    let need = 1 + 43 + (w_count as usize) * 4;
+    out.clear();
+    out.reserve(need);
     out.push(0x0C);
     out.push(flags);
     out.extend_from_slice(&w_count.to_le_bytes());
@@ -687,7 +857,7 @@ pub fn build_face_packet(face: &FaceData, head_orient: Quat) -> Option<Vec<u8>> 
     for &w in weights.iter().take(w_count as usize) {
         out.extend_from_slice(&sanitize(w).to_le_bytes());
     }
-    Some(out)
+    true
 }
 
 fn build_session_config(cfg: &BridgeConfig, view_res: UVec2, fps: f32) -> SessionConfig {
@@ -1007,6 +1177,7 @@ fn run_client_session(
     let sock_alive = Arc::clone(&alive);
     let sock_state = Arc::clone(&state);
     let stream_loop_thread = thread::spawn(move || {
+        set_rt_qos();
         while sock_alive.load(Ordering::Relaxed) && !sock_state.shutdown.load(Ordering::Relaxed) {
             match stream_socket.recv() {
                 Ok(()) => {}
@@ -1027,6 +1198,10 @@ fn run_client_session(
     let trk_input = Arc::clone(&shared_input);
     let trk_ipc = Arc::clone(&ipc);
     let tracking_thread = thread::spawn(move || {
+        set_rt_qos();
+        let mut pose_buf = String::with_capacity(4096);
+        let mut pose_cache = PoseJsonCache::default();
+        let mut face_buf = Vec::with_capacity(512);
         while trk_alive.load(Ordering::Relaxed) && !trk_state.shutdown.load(Ordering::Relaxed) {
             match tracking_receiver.recv(STREAM_RECV_TIMEOUT) {
                 Ok(pkt) => {
@@ -1037,17 +1212,17 @@ fn run_client_session(
                     let pose_id = trk_state.pose_seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
                     trk_active.record_pose_ts(pose_id, tracking.target_timestamp);
                     let inp_snap = trk_input.lock().unwrap().clone();
-                    let line = build_pose_json(pose_id, &tracking, &inp_snap);
-                    trk_ipc.send_quest_msg(line.as_bytes());
+                    let head_orient = build_pose_json(
+                        pose_id,
+                        &tracking,
+                        &inp_snap,
+                        &mut pose_cache,
+                        &mut pose_buf,
+                    );
+                    trk_ipc.send_quest_msg(pose_buf.as_bytes());
 
-                    let head_orient = tracking
-                        .device_motions
-                        .iter()
-                        .find(|(id, _)| *id == *HEAD_ID)
-                        .map(|(_, m)| m.pose.orientation)
-                        .unwrap_or(Quat::IDENTITY);
-                    if let Some(face_pkt) = build_face_packet(&tracking.face_data, head_orient) {
-                        trk_ipc.send_quest_msg(&face_pkt);
+                    if build_face_packet(&tracking.face_data, head_orient, &mut face_buf) {
+                        trk_ipc.send_quest_msg(&face_buf);
                     }
                 }
                 Err(alvr_common::ConnectionError::TryAgain(_)) => {}
@@ -1065,6 +1240,7 @@ fn run_client_session(
     let mic_ipc = Arc::clone(&ipc);
     let mic_sample_rate = caps.microphone_sample_rate;
     let mic_thread = thread::spawn(move || {
+        set_rt_qos();
         let mut buf = Vec::with_capacity(4096);
         while mic_alive.load(Ordering::Relaxed) && !mic_state.shutdown.load(Ordering::Relaxed) {
             match mic_receiver.recv(STREAM_RECV_TIMEOUT) {
@@ -1165,8 +1341,8 @@ fn run_client_session(
     }));
 }
 
-fn read_exact_ipc(s: &mut TcpStream, buf: &mut [u8]) -> bool {
-    s.read_exact(buf).is_ok()
+fn read_exact_ipc<R: Read>(r: &mut R, buf: &mut [u8]) -> bool {
+    r.read_exact(buf).is_ok()
 }
 
 fn parse_args() -> BridgeConfig {
@@ -1254,7 +1430,7 @@ fn main() {
             Err(_) => thread::sleep(Duration::from_millis(100)),
         }
     }
-    let Some(mut ipc_read) = ipc_stream_opt else {
+    let Some(ipc_read) = ipc_stream_opt else {
         eprintln!("[alvr-bridge] Could not connect to ObeliskVRRenderer IPC on {ipc_addr}");
         std::process::exit(1);
     };
@@ -1280,10 +1456,12 @@ fn main() {
     let ipc_state = Arc::clone(&state);
     let ipc_out = Arc::clone(&ipc_write);
     let ipc_thread = thread::spawn(move || {
+        set_rt_qos();
+        let mut ipc_reader = BufReader::with_capacity(256 * 1024, ipc_read);
         let mut len_buf = [0u8; 4];
         let mut payload = Vec::with_capacity(256 * 1024);
         while !ipc_state.shutdown.load(Ordering::Relaxed) {
-            if !read_exact_ipc(&mut ipc_read, &mut len_buf) {
+            if !read_exact_ipc(&mut ipc_reader, &mut len_buf) {
                 ipc_state.shutdown.store(true, Ordering::Relaxed);
                 break;
             }
@@ -1292,13 +1470,15 @@ fn main() {
                 ipc_state.shutdown.store(true, Ordering::Relaxed);
                 break;
             }
-            payload.resize(total, 0);
-            if !read_exact_ipc(&mut ipc_read, &mut payload) {
+            if payload.len() < total {
+                payload.resize(total, 0);
+            }
+            if !read_exact_ipc(&mut ipc_reader, &mut payload[..total]) {
                 ipc_state.shutdown.store(true, Ordering::Relaxed);
                 break;
             }
             let tag = payload[0];
-            let body = &payload[1..];
+            let body = &payload[1..total];
             match tag {
                 TAG_VIDEO_IN if body.len() >= 5 => {
                     let pose_id = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
@@ -1502,19 +1682,23 @@ mod tests {
             ],
         );
 
-        let pose_json = build_pose_json(42, &trk, &input);
-        let parsed: Value = serde_json::from_str(&pose_json).expect("valid pose JSON");
+        let mut pose_buf = String::with_capacity(4096);
+        let mut pose_cache = PoseJsonCache::default();
+        let head_q = build_pose_json(42, &trk, &input, &mut pose_cache, &mut pose_buf);
+        assert_eq!(head_q, Quat::IDENTITY);
+        let parsed: Value = serde_json::from_str(&pose_buf).expect("valid pose JSON");
         assert_eq!(parsed["type"], "pose");
         assert_eq!(parsed["id"], 42);
         assert_eq!(parsed["views"].as_array().unwrap().len(), 2);
         assert_eq!(parsed["xr"].as_array().unwrap().len(), 77);
         assert_eq!(parsed["hj0"].as_array().unwrap().len(), 26 * 7);
 
-        let face = build_face_packet(&trk.face_data, Quat::IDENTITY).expect("face packet");
-        assert_eq!(face[0], 0x0C);
-        assert_eq!(face[1], 0x07); // left eye (0x01) + right eye (0x02) + face weights (0x04)
-        assert_eq!(u16::from_le_bytes([face[2], face[3]]), 63);
-        assert_eq!(face.len(), 1 + 43 + 63 * 4);
+        let mut face_buf = Vec::new();
+        assert!(build_face_packet(&trk.face_data, Quat::IDENTITY, &mut face_buf));
+        assert_eq!(face_buf[0], 0x0C);
+        assert_eq!(face_buf[1], 0x07); // left eye (0x01) + right eye (0x02) + face weights (0x04)
+        assert_eq!(u16::from_le_bytes([face_buf[2], face_buf[3]]), 63);
+        assert_eq!(face_buf.len(), 1 + 43 + 63 * 4);
     }
 
     #[test]

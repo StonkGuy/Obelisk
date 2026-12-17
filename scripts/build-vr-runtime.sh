@@ -9,6 +9,9 @@ fi
 VR_SOURCE="$PROJECT_ROOT/vr-runtime"
 VR_BUILD="$PROJECT_ROOT/build/vr-runtime"
 RENDERER_SOURCE="$VR_SOURCE/renderer/main.swift"
+RS_NEON_SOURCE="$VR_SOURCE/renderer/rs_gf256_neon.c"
+RS_NEON_HEADER="$VR_SOURCE/renderer/rs_gf256_neon.h"
+RS_NEON_OBJ="$VR_BUILD/rs_gf256_neon.o"
 RENDERER_BIN="$VR_BUILD/ObeliskVRRenderer"
 SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
 MINIMUM_MACOS="${MACOSX_DEPLOYMENT_TARGET:-26.4}"
@@ -16,13 +19,24 @@ BUILD_SETTINGS="$SDK_PATH|$MINIMUM_MACOS|${CONFIGURATION:-Debug}"
 PREVIOUS_SETTINGS="$(cat "$VR_BUILD/settings" 2>/dev/null || true)"
 
 mkdir -p "$VR_BUILD"
+if [[ ! -f "$RS_NEON_OBJ" \
+    || "$RS_NEON_SOURCE" -nt "$RS_NEON_OBJ" \
+    || "$RS_NEON_HEADER" -nt "$RS_NEON_OBJ" \
+    || "$0" -nt "$RS_NEON_OBJ" \
+    || "$BUILD_SETTINGS" != "$PREVIOUS_SETTINGS" ]]; then
+    echo "Building rs_gf256_neon.o..."
+    xcrun --sdk macosx clang -arch arm64 "-mmacosx-version-min=$MINIMUM_MACOS" -O3 -c \
+        "$RS_NEON_SOURCE" -o "$RS_NEON_OBJ"
+fi
+
 if [[ ! -x "$RENDERER_BIN" \
     || "$RENDERER_SOURCE" -nt "$RENDERER_BIN" \
+    || "$RS_NEON_OBJ" -nt "$RENDERER_BIN" \
     || "$0" -nt "$RENDERER_BIN" \
     || "$BUILD_SETTINGS" != "$PREVIOUS_SETTINGS" ]]; then
     echo "Building ObeliskVRRenderer..."
     xcrun --sdk macosx swiftc -target "arm64-apple-macos$MINIMUM_MACOS" -O \
-        "$RENDERER_SOURCE" -o "$RENDERER_BIN"
+        "$RENDERER_SOURCE" "$RS_NEON_OBJ" -o "$RENDERER_BIN"
     printf '%s\n' "$BUILD_SETTINGS" > "$VR_BUILD/settings"
 fi
 
