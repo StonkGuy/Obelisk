@@ -622,6 +622,9 @@ impl Adapter for LinuxEngine {
             if config.settings.metalfx_framegen {
                 arguments.extend(["--metalfx-framegen".to_owned(), "on".to_owned()]);
             }
+            if config.settings.low_latency {
+                arguments.extend(["--max-drawables".to_owned(), "2".to_owned()]);
+            }
         } else if config.settings.vr_headless {
             arguments.extend(["--headless".to_owned(), "on".to_owned()]);
         }
@@ -845,21 +848,30 @@ fn guest_environment(config: &Config) -> Vec<(String, String)> {
         ("NPT_DEBUG", "force_vtest".into()),
     ];
     // wsd holds a game to its frame cap: Neptune's swapchain waits for it
-    // even without vsync, and OpenGL asks for the same rate through
+    // when latch pacing is active, and OpenGL asks for the same rate through
     // WINE_GL_FRAME_LOCK, which reads a value under 20 as a divisor.
+    // In low-latency mode without FrameGen, avoid forcing NPT_WSD_PACING=latch
+    // so pacing ack stays decoupled from buffer release.
+    let force_latch = !(config.settings.low_latency && !config.settings.metalfx_framegen);
     let frame_cap = resolved_frame_cap(config)
-    .into_iter()
-    .flat_map(|cap| {
-        let gl_frame_lock = (cap >= 20).then(|| ("WINE_GL_FRAME_LOCK".to_owned(), cap.to_string()));
-        std::iter::once(("NPT_WSD_PACING".to_owned(), "latch".to_owned())).chain(gl_frame_lock)
-    });
+        .into_iter()
+        .flat_map(move |cap| {
+            let wsd_pacing =
+                force_latch.then(|| ("NPT_WSD_PACING".to_owned(), "latch".to_owned()));
+            let gl_frame_lock =
+                (cap >= 20).then(|| ("WINE_GL_FRAME_LOCK".to_owned(), cap.to_string()));
+            wsd_pacing.into_iter().chain(gl_frame_lock)
+        });
     // Neptune's swapchain lets the game queue one frame ahead, not three (desktop mode only).
     let low_latency = (config.settings.low_latency && !config.settings.vr_mode.is_enabled())
         .then(|| ("NPT_MAX_FRAME_LATENCY".to_owned(), "1".to_owned()));
+    let vr_headless_mirror = (config.settings.vr_mode.is_enabled() && config.settings.vr_headless)
+        .then(|| ("NPT_VR_HEADLESS_MIRROR".to_owned(), "1".to_owned()));
     own.into_iter()
         .map(|(name, value)| (name.to_owned(), value))
         .chain(frame_cap)
         .chain(low_latency)
+        .chain(vr_headless_mirror)
         .chain(super::scroll_percent(config))
         .chain(locale)
         .chain(config.settings.variables.clone())

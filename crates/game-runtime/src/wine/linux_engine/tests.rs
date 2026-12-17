@@ -391,9 +391,20 @@ fn dxmt_s_render_server_knows_the_game_s_program_and_keeps_its_shaders_per_game(
     assert_eq!(lines[3], "Game.exe");
     assert!(
         lines[4].starts_with('/')
-            && lines[4].ends_with("/com.zagrios.obelisk.game.My-Game.dxmt/dxmt"),
+            && lines[4].ends_with("/com.zagrios.obelisk/dxmt-cache/My-Game"),
         "{}",
         lines[4]
+    );
+
+    let (_, server_with_home) = run_launcher(
+        &root,
+        &["--program", "Game.exe"],
+        &[("OBELISK_APP_NAME", "My Game"), ("HOME", root.to_str().unwrap())],
+    );
+    let home_lines: Vec<&str> = server_with_home.lines().collect();
+    assert_eq!(
+        home_lines[4],
+        format!("{}/Library/Caches/com.zagrios.obelisk/dxmt-cache/My-Game", root.display())
     );
 
     // D3DMetal's server is no DXMT, and a launch that names no program
@@ -429,6 +440,8 @@ fn low_input_delay_reaches_neptune_s_swapchain_in_the_guest() {
     let (on, off) = (started(true), started(false));
 
     assert!(options(&on, "--env").contains(&"NPT_MAX_FRAME_LATENCY=1"));
+    assert_eq!(options(&on, "--max-drawables"), ["2"]);
+    assert!(options(&off, "--max-drawables").is_empty());
     config.settings.scroll_percent = 50;
     let slower = wine::target::<Plain>(
         &config,
@@ -1184,9 +1197,12 @@ fn vr_headless_passes_headless_flag_only_in_vr_mode() {
     let mut vr = linux_config(&root);
     vr.settings.vr_mode = crate::vr::VrMode::OpenXr;
     vr.settings.vr_headless = true;
+    vr.settings.low_latency = true;
     let vr_target =
         wine::target::<Plain>(&vr, &game(&install), &launched, HashMap::new(), None).unwrap();
     assert_eq!(options(&vr_target, "--headless"), vec!["on"]);
+    assert!(options(&vr_target, "--max-drawables").is_empty());
+    assert!(options(&vr_target, "--env").contains(&"NPT_VR_HEADLESS_MIRROR=1"));
 
     let mut vr_visible = linux_config(&root);
     vr_visible.settings.vr_mode = crate::vr::VrMode::OpenXr;
@@ -1558,6 +1574,27 @@ fn smart_frame_pacing_matches_display_refresh_for_metalfx_and_respects_overrides
     .unwrap();
     assert_eq!(options(&host_target, "--frame-rate"), ["72"]);
     assert_eq!(options(&host_target, "--metal-hud"), ["log"]);
+
+    // Low-latency Spatial without FrameGen emits --frame-rate + --max-drawables 2
+    // without forcing NPT_WSD_PACING=latch.
+    let mut low_lat_spatial = spatial_60.clone();
+    low_lat_spatial.settings.low_latency = true;
+    let low_lat_target = wine::target::<Plain>(
+        &low_lat_spatial,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(options(&low_lat_target, "--frame-rate"), ["60"]);
+    assert_eq!(options(&low_lat_target, "--max-drawables"), ["2"]);
+    let low_lat_vars = options(&low_lat_target, "--env");
+    assert!(
+        !low_lat_vars.iter().any(|v| v.starts_with("NPT_WSD_PACING=")),
+        "{low_lat_vars:?}"
+    );
+    assert!(low_lat_vars.contains(&"WINE_GL_FRAME_LOCK=60"), "{low_lat_vars:?}");
 
     // End-to-end wine::target emits --frame-rate and NPT_WSD_PACING=latch for FrameGen.
     let fg_target = wine::target::<Plain>(

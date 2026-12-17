@@ -20,6 +20,8 @@
 #   --game-mode on|off        whether macOS turns Game Mode on while the game is full screen (default on)
 #   --frame-rate N            the most frames a second wsd shows the game, the screen's refresh rate over a whole
 #                             number of refreshes (default: every frame)
+#   --max-drawables N         maximum CAMetalLayer drawable queue depth for wsd (e.g. 2 for low-latency)
+#   --low-latency on|off      sets wsd max drawables to 2 when --max-drawables is unset
 #   --metal-hud off|on|log    whether wsd enables Metal's Performance HUD (default off; also OBELISK_METAL_HUD=1 or
 #                             OBELISK_METAL_HUD_LOG=1 for explicit opt-in)
 #   --program NAME            the file name of the game's program, for DXMT's per-game options
@@ -33,7 +35,7 @@ set -u
 unset DYLD_INSERT_LIBRARIES
 runtime=$1 home=$2 install=$3 cwd=$4
 shift 4
-graphics=dxmt wine_dir= render_percent= metalfx_spatial=off metalfx_framegen=off voice_processing=off headless=off game_mode=on frame_rate= metal_hud= program= binds= guest_env=()
+graphics=dxmt wine_dir= render_percent= metalfx_spatial=off metalfx_framegen=off voice_processing=off headless=off game_mode=on frame_rate= max_drawables= low_latency=off metal_hud= program= dxmt_config=${DXMT_CONFIG:-} binds= guest_env=()
 while [ $# -gt 0 ] && [ "$1" != "--" ]; do
     [ $# -ge 2 ] || exit 2
     case $1 in
@@ -46,6 +48,11 @@ while [ $# -gt 0 ] && [ "$1" != "--" ]; do
     --headless) headless=$2 ;;
     --game-mode) game_mode=$2 ;;
     --frame-rate) frame_rate=$2 ;;
+    --max-drawables)
+        [[ $2 =~ ^[0-9]+$ ]] && [ "$2" -ge 1 ] || exit 2
+        max_drawables=$2
+        ;;
+    --low-latency) low_latency=$2 ;;
     --metal-hud)
         case $2 in
         on|off|log) metal_hud=$2 ;;
@@ -54,7 +61,12 @@ while [ $# -gt 0 ] && [ "$1" != "--" ]; do
         ;;
     --program) program=$2 ;;
     --bind) binds="$binds;$2" ;;
-    --env) guest_env+=(--env "$2") ;;
+    --env)
+        case $2 in
+        DXMT_CONFIG=*) dxmt_config=${2#DXMT_CONFIG=} ;;
+        esac
+        guest_env+=(--env "$2")
+        ;;
     --pass)
         [[ $2 =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || exit 2
         [ -n "${!2+set}" ] && guest_env+=(--env "$2=${!2}")
@@ -220,12 +232,19 @@ wsd_args=(--dir "$sockets")
 [ "$metalfx_spatial" = on ] && wsd_args+=(--metalfx-spatial)
 [ "$metalfx_framegen" = on ] && wsd_args+=(--metalfx-framegen)
 [ "$voice_processing" = on ] && wsd_args+=(--voice-processing)
+if [ "$headless" != on ] && [ "${WSD_HEADLESS:-}" = 1 ]; then
+    headless=on
+fi
+if [ -z "$max_drawables" ] && [ "$low_latency" = on ]; then
+    max_drawables=2
+fi
 [ "$headless" = on ] && wsd_args+=(--headless)
 (
     for kv in ${hud_env[@]+"${hud_env[@]}"}; do
         export "$kv"
     done
     [ "$headless" = on ] && export WSD_HEADLESS=1
+    [ -n "$max_drawables" ] && export WSD_MAX_DRAWABLES="$max_drawables"
     exec "$app/Contents/MacOS/wsd" "${wsd_args[@]}"
 ) &
 helpers+=($!)
@@ -238,15 +257,24 @@ if [ "$graphics" = d3dmetal ]; then
     server="$runtime/graphics/x86_64"
     d3dmetal="$server/lib/libd3dmetal-native.dylib"
     RENDER_SERVER_EXEC_PATH="$render" NPT_BACKEND=d3dmetal DMN_RESIDENCY_SET=0 \
+        NPT_TRUSTED_GUEST_ZEROCOPY="${NPT_TRUSTED_GUEST_ZEROCOPY:-1}" \
         NPT_D3D11_LIBRARY_PATH="$d3dmetal" NPT_DXGI_LIBRARY_PATH="$d3dmetal" NPT_D3D12_LIBRARY_PATH="$d3dmetal" \
         D3DMETAL_FRAMEWORK_PATH="$runtime/../lib/external/D3DMetal.framework" \
         "$server/bin/virgl_test_server" --no-virgl --no-fork --socket-path "$sockets/vtest.sock" &
 else
     dxmt="$runtime/graphics/dxmt-native.framework/Versions/A/dxmt-native"
-    # DXMT runs outside the guest: it learns the game's program from here, and keeps its compiled shaders beside
-    # Metal's for the helper's bundle rather than under the name of the render server every game shares.
+    if [ -n "${HOME:-}" ]; then
+        dxmt_cache_dir="$HOME/Library/Caches/com.zagrios.obelisk/dxmt-cache/$app_id"
+    else
+        dxmt_cache_dir="$(getconf DARWIN_USER_CACHE_DIR)com.zagrios.obelisk/dxmt-cache/$app_id"
+    fi
+    mkdir -p "$dxmt_cache_dir" 2>/dev/null || true
+    # DXMT runs outside the guest: it learns the game's program from here, and keeps its compiled shaders in a
+    # persistent per-game cache rather than an ephemeral temp dir or a shared render-server cache.
     env ${program:+"DXMT_APP_NAME=$program"} \
-        DXMT_SHADER_CACHE_PATH="$(getconf DARWIN_USER_CACHE_DIR)com.zagrios.obelisk.game.$app_id.dxmt/dxmt" \
+        ${dxmt_config:+"DXMT_CONFIG=$dxmt_config"} \
+        DXMT_SHADER_CACHE_PATH="$dxmt_cache_dir" \
+        NPT_TRUSTED_GUEST_ZEROCOPY="${NPT_TRUSTED_GUEST_ZEROCOPY:-1}" \
         RENDER_SERVER_EXEC_PATH="$render" NPT_BACKEND=dxmt \
         NPT_D3D11_LIBRARY_PATH="$dxmt" NPT_DXGI_LIBRARY_PATH="$dxmt" NPT_D3D12_LIBRARY_PATH="$dxmt" \
         "$runtime/graphics/bin/virgl_test_server" --no-virgl --no-fork --socket-path "$sockets/vtest.sock" &

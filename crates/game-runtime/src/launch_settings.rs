@@ -318,7 +318,8 @@ pub fn of(
     display_rate: Option<u32>,
 ) -> View {
     let profile = profile::of(game, install);
-    View::new(game, &profile, load(library, game, install), locale, display_rate)
+    let choices = load_for_display(library, game, install, display_rate);
+    View::new(game, &profile, choices, locale, display_rate)
 }
 
 /// Keeps `choices` for that installation, without those its profile or its
@@ -769,13 +770,18 @@ fn file(library: &Path, install: &Path) -> Option<PathBuf> {
 /// First-time launch setting defaults for games that benefit from pre-tuned
 /// desktop settings out of the box (applied only before the player saves any
 /// choices; desktop-only options are automatically skipped when VR mode is on).
-fn first_time_choices(game: profile::Game<'_>) -> Choices {
+fn default_metalfx_framegen(display_rate: Option<u32>, low_latency: bool) -> bool {
+    !low_latency && display_rate.is_some_and(|hz| hz > 60)
+}
+
+fn first_time_choices(game: profile::Game<'_>, display_rate: Option<u32>) -> Choices {
     if matches!(game, profile::Game::Steam { app_id: 438100 }) {
+        let low_latency = true;
         Choices {
             render_percent: Some(50),
             metalfx_spatial: true,
-            metalfx_framegen: true,
-            low_latency: true,
+            metalfx_framegen: default_metalfx_framegen(display_rate, low_latency),
+            low_latency,
             frame_cap: Some(DISPLAY_FRAME_CAP),
             ..Choices::default()
         }
@@ -787,12 +793,23 @@ fn first_time_choices(game: profile::Game<'_>) -> Choices {
 /// The player's choices for the installation in `install`. When no choices
 /// file exists yet, returns the game's first-time defaults.
 fn load(library: &Path, game: profile::Game<'_>, install: &Path) -> Choices {
+    load_for_display(library, game, install, None)
+}
+
+fn load_for_display(
+    library: &Path,
+    game: profile::Game<'_>,
+    install: &Path,
+    display_rate: Option<u32>,
+) -> Choices {
     let Some(path) = file(library, install) else {
-        return first_time_choices(game);
+        return first_time_choices(game, display_rate);
     };
     match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => first_time_choices(game),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            first_time_choices(game, display_rate)
+        }
         Err(_) => Choices::default(),
     }
 }
@@ -810,7 +827,7 @@ fn save(
     let Some(file) = file(library, install) else {
         return Err(std::io::ErrorKind::InvalidInput.into());
     };
-    if choices.is_empty() && first_time_choices(game).is_empty() {
+    if choices.is_empty() && first_time_choices(game, None).is_empty() {
         return remove(library, install);
     }
     fs::create_dir_all(library.join(FOLDER))?;

@@ -1176,7 +1176,7 @@ fn vrchat_gets_first_time_desktop_defaults_and_keeps_overrides() {
     let first = of(library, vrchat, install, None, None);
     assert_eq!(first.settings.render_percent, 50);
     assert!(first.settings.metalfx_spatial);
-    assert!(first.settings.metalfx_framegen);
+    assert!(!first.settings.metalfx_framegen);
     assert!(first.settings.low_latency);
     assert_eq!(first.choices.frame_cap, Some(DISPLAY_FRAME_CAP));
     assert_eq!(first.settings.frame_cap, None);
@@ -1184,8 +1184,14 @@ fn vrchat_gets_first_time_desktop_defaults_and_keeps_overrides() {
 
     let at_60 = of(library, vrchat, install, None, Some(60));
     assert_eq!(at_60.settings.frame_cap, Some(60));
+    assert!(!at_60.settings.metalfx_framegen);
     let at_120 = of(library, vrchat, install, None, Some(120));
     assert_eq!(at_120.settings.frame_cap, Some(120));
+    assert!(!at_120.settings.metalfx_framegen);
+    assert!(!default_metalfx_framegen(Some(60), false));
+    assert!(default_metalfx_framegen(Some(120), false));
+    assert!(!default_metalfx_framegen(Some(120), true));
+    assert!(!default_metalfx_framegen(None, false));
 
     // Turning defaults off explicitly persists across subsequent loads.
     let turned_off = choose(library, vrchat, install, None, None, Choices::default()).unwrap();

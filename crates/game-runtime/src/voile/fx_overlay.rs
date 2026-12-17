@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
@@ -50,6 +50,8 @@ pub(crate) struct OverlayRelease {
     pub fexdarwin_run: Option<OverlayAsset>,
     pub virgl_render_server: Option<OverlayAsset>,
     pub libvirglrenderer: Option<OverlayAsset>,
+    #[serde(default)]
+    pub dxmt_native: Option<OverlayAsset>,
     #[serde(default)]
     pub neptune_windows: Option<OverlayAsset>,
     #[serde(default)]
@@ -99,6 +101,7 @@ fn built_in() -> OverlayRelease {
             size: 2_066_768,
             sha256: "28f3cb3c5d0b35cec17735ab0e421dbc187480f18b7aa0d5b6f05af595702916".into(),
         }),
+        dxmt_native: None,
         neptune_windows: Some(OverlayAsset {
             url: format!("{BASE}/neptune-windows-x86_64.tar.gz"),
             size: 1_632_578,
@@ -485,6 +488,7 @@ fn is_valid_release(rel: &OverlayRelease) -> bool {
         && rel.fexdarwin_run.as_ref().is_none_or(is_valid_asset)
         && rel.virgl_render_server.as_ref().is_none_or(is_valid_asset)
         && rel.libvirglrenderer.as_ref().is_none_or(is_valid_asset)
+        && rel.dxmt_native.as_ref().is_none_or(is_valid_asset)
         && rel.neptune_windows.as_ref().is_none_or(is_valid_asset)
         && rel.gst_rtsp_root.as_ref().is_none_or(is_valid_asset)
         && rel.wine_media_clipboard.as_ref().is_none_or(is_valid_asset)
@@ -589,6 +593,10 @@ pub(crate) async fn refresh(voile_root: &Path) {
         resolve_asset(&client, &gh.assets, "virgl_render_server-arm64").await;
     let libvirglrenderer =
         resolve_asset(&client, &gh.assets, "libvirglrenderer.1.dylib-arm64").await;
+    let dxmt_native = match resolve_asset(&client, &gh.assets, "dxmt-native-arm64").await {
+        Some(asset) => Some(asset),
+        None => resolve_asset(&client, &gh.assets, "dxmt-native.framework-arm64.tar.gz").await,
+    };
     let neptune_windows =
         resolve_asset(&client, &gh.assets, "neptune-windows-x86_64.tar.gz").await;
     let gst_rtsp_root =
@@ -605,6 +613,7 @@ pub(crate) async fn refresh(voile_root: &Path) {
         fexdarwin_run,
         virgl_render_server,
         libvirglrenderer,
+        dxmt_native,
         neptune_windows,
         gst_rtsp_root,
         wine_media_clipboard,
@@ -662,7 +671,7 @@ fn matches_neptune(base_dir: &Path) -> bool {
         .and_then(|l| l.get("neptune"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    sha.starts_with("265be8a") || sha.starts_with("be783d9")
+    sha.starts_with("265be8a") || sha.starts_with("be783d9") || sha.starts_with("8dbe6c04")
 }
 
 fn has_compatible_wine_ffmpeg(base_dir: &Path) -> bool {
@@ -706,6 +715,8 @@ pub(crate) async fn install(
     let want_neptune = neptune_ok
         && overlay.virgl_render_server.is_some()
         && overlay.libvirglrenderer.is_some();
+    let want_dxmt_native =
+        base_dir.join("linux/graphics").is_dir() && overlay.dxmt_native.is_some();
     let want_neptune_windows =
         neptune_ok && base_dir.join("linux/windows").is_dir() && overlay.neptune_windows.is_some();
     let wine_compat = has_compatible_wine_ffmpeg(&base_dir);
@@ -722,6 +733,9 @@ pub(crate) async fn install(
     if want_neptune {
         total += overlay.virgl_render_server.as_ref().unwrap().size;
         total += overlay.libvirglrenderer.as_ref().unwrap().size;
+    }
+    if want_dxmt_native {
+        total += overlay.dxmt_native.as_ref().unwrap().size;
     }
     if want_neptune_windows {
         total += overlay.neptune_windows.as_ref().unwrap().size;
@@ -748,6 +762,7 @@ pub(crate) async fn install(
     let downloaded = match download_all(
         &overlay,
         want_neptune,
+        want_dxmt_native,
         want_neptune_windows,
         want_gst_root,
         want_wine,
@@ -790,6 +805,7 @@ struct DownloadedFiles {
     fexdarwin_run: Option<PathBuf>,
     virgl_render_server: Option<PathBuf>,
     libvirglrenderer: Option<PathBuf>,
+    dxmt_native: Option<PathBuf>,
     neptune_windows: Option<PathBuf>,
     gst_rtsp_root: Option<PathBuf>,
     wine_media_clipboard: Option<PathBuf>,
@@ -801,6 +817,7 @@ struct DownloadedFiles {
 async fn download_all(
     overlay: &OverlayRelease,
     want_neptune: bool,
+    want_dxmt_native: bool,
     want_neptune_windows: bool,
     want_gst_root: bool,
     want_wine: bool,
@@ -850,6 +867,17 @@ async fn download_all(
         (Some(srv), Some(lib))
     } else {
         (None, None)
+    };
+    let dxmt_native = if want_dxmt_native {
+        let asset = overlay.dxmt_native.as_ref().unwrap();
+        let filename = if asset.url.ends_with(".tar.gz") || asset.url.ends_with(".tgz") {
+            "dxmt-native.tar.gz"
+        } else {
+            "dxmt-native"
+        };
+        Some(download_asset(&client, asset, dir, filename, progress, received, total).await?)
+    } else {
+        None
     };
     let neptune_windows = if want_neptune_windows {
         Some(
@@ -939,6 +967,7 @@ async fn download_all(
         fexdarwin_run,
         virgl_render_server,
         libvirglrenderer,
+        dxmt_native,
         neptune_windows,
         gst_rtsp_root,
         wine_media_clipboard,
@@ -995,12 +1024,85 @@ fn run_cmd(program: &str, args: &[&Path]) -> Result<(), Failure> {
     status.success().then_some(()).ok_or(Failure::Damaged)
 }
 
+fn verify_macho_codesign(path: &Path) -> Result<(), Failure> {
+    let status = std::process::Command::new("/usr/bin/codesign")
+        .arg("--verify")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(Failure::Damaged);
+    }
+    Ok(())
+}
+
 fn install_macho(src: &Path, dst: &Path, verify_codesign: bool) -> Result<(), Failure> {
     fs::set_permissions(src, fs::Permissions::from_mode(0o755))?;
     if verify_codesign {
-        let status = std::process::Command::new("/usr/bin/codesign")
-            .arg("--verify")
+        verify_macho_codesign(src)?;
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(src, dst)?;
+    fs::set_permissions(dst, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+fn is_gzip_archive(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        return true;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    file.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b]
+}
+
+fn ensure_symlink(link: &Path, target: &str) -> std::io::Result<()> {
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::symlink_metadata(link) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                && fs::read_link(link).is_ok_and(|cur| cur == Path::new(target))
+            {
+                return Ok(());
+            }
+            if meta.is_dir() {
+                fs::remove_dir_all(link)?;
+            } else {
+                fs::remove_file(link)?;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    std::os::unix::fs::symlink(target, link)
+}
+
+fn install_dxmt_native_framework(
+    voile_root: &Path,
+    staged: &Path,
+    src: &Path,
+    verify_codesign: bool,
+) -> Result<(), Failure> {
+    let fw_root = staged.join("linux/graphics/dxmt-native.framework");
+    let fw_bin = fw_root.join("Versions/A/dxmt-native");
+    if is_gzip_archive(src) {
+        let unpack = tempfile::Builder::new()
+            .prefix(UNFINISHED)
+            .tempdir_in(voile_root)?;
+        let status = std::process::Command::new("/usr/bin/tar")
+            .arg("-xzf")
             .arg(src)
+            .arg("-C")
+            .arg(unpack.path())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1008,12 +1110,38 @@ fn install_macho(src: &Path, dst: &Path, verify_codesign: bool) -> Result<(), Fa
         if !status.success() {
             return Err(Failure::Damaged);
         }
+        let nested_fw = unpack.path().join("dxmt-native.framework");
+        let nested_bin = nested_fw.join("Versions/A/dxmt-native");
+        let direct_bin = unpack.path().join("Versions/A/dxmt-native");
+        let contents_bin = unpack.path().join("Contents/Versions/A/dxmt-native");
+        let flat_bin = unpack.path().join("dxmt-native");
+        if nested_bin.is_file() {
+            fs::set_permissions(&nested_bin, fs::Permissions::from_mode(0o755))?;
+            if verify_codesign {
+                verify_macho_codesign(&nested_bin)?;
+            }
+            fs::create_dir_all(&fw_root)?;
+            run_cmd("/usr/bin/ditto", &[nested_fw.as_path(), fw_root.as_path()])?;
+        } else if direct_bin.is_file() {
+            fs::set_permissions(&direct_bin, fs::Permissions::from_mode(0o755))?;
+            if verify_codesign {
+                verify_macho_codesign(&direct_bin)?;
+            }
+            fs::create_dir_all(&fw_root)?;
+            run_cmd("/usr/bin/ditto", &[unpack.path(), fw_root.as_path()])?;
+        } else if contents_bin.is_file() {
+            install_macho(&contents_bin, &fw_bin, verify_codesign)?;
+        } else if flat_bin.is_file() {
+            install_macho(&flat_bin, &fw_bin, verify_codesign)?;
+        } else {
+            return Err(Failure::Damaged);
+        }
+    } else {
+        install_macho(src, &fw_bin, verify_codesign)?;
     }
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::copy(src, dst)?;
-    fs::set_permissions(dst, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&fw_bin, fs::Permissions::from_mode(0o755))?;
+    ensure_symlink(&fw_root.join("Versions/Current"), "A")?;
+    ensure_symlink(&fw_root.join("dxmt-native"), "Versions/Current/dxmt-native")?;
     Ok(())
 }
 
@@ -1071,6 +1199,9 @@ fn apply_staged_inner(
             &staged.join("linux/graphics/lib/libvirglrenderer.1.dylib"),
             verify_codesign,
         )?;
+    }
+    if let Some(dxmt) = &files.dxmt_native {
+        install_dxmt_native_framework(voile_root, &staged, dxmt, verify_codesign)?;
     }
     if let Some(tarball) = &files.neptune_windows {
         let unpack = tempfile::Builder::new()
@@ -1435,6 +1566,7 @@ mod tests {
             fexdarwin_run: Some(fex),
             virgl_render_server: None,
             libvirglrenderer: None,
+            dxmt_native: None,
             neptune_windows: Some(npt_tarball),
             gst_rtsp_root: Some(gst_tarball),
             wine_media_clipboard: Some(tarball),
@@ -1528,5 +1660,106 @@ mod tests {
         assert!(!pe.exists());
         assert!(!needs_install(&root));
         assert!(!read_stamp(&root.join("current")).unwrap().proton_experimental);
+    }
+
+    #[test]
+    fn matches_neptune_accepts_voile_v26_3_0_27() {
+        let tmp = tempfile::tempdir().unwrap();
+        let v26 = fake_base_voile(tmp.path(), "v26.3.0-26");
+        assert!(matches_neptune(&v26));
+
+        let v27 = tmp.path().join("v26.3.0-27");
+        fs::create_dir_all(&v27).unwrap();
+        fs::write(
+            v27.join("runtime.json"),
+            r#"{"version":"v26.3.0-27","contract":1,"linux":{"neptune":"8dbe6c0412345678"}}"#,
+        )
+        .unwrap();
+        assert!(matches_neptune(&v27));
+
+        let unknown = tmp.path().join("v26.3.0-99");
+        fs::create_dir_all(&unknown).unwrap();
+        fs::write(
+            unknown.join("runtime.json"),
+            r#"{"version":"v26.3.0-99","contract":1,"linux":{"neptune":"deadbeef0000"}}"#,
+        )
+        .unwrap();
+        assert!(!matches_neptune(&unknown));
+    }
+
+    #[test]
+    fn apply_staged_overlays_dxmt_native_raw_and_bundle_tarball() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Voile");
+        let prefixes = tmp.path().join("Prefixes");
+        let base = fake_base_voile(&root, "v26.3.0-27");
+        fs::write(
+            base.join("runtime.json"),
+            r#"{"version":"v26.3.0-27","contract":1,"linux":{"neptune":"8dbe6c041234"}}"#,
+        )
+        .unwrap();
+
+        let dl = tmp.path().join("dl");
+        fs::create_dir_all(&dl).unwrap();
+        let wsd = dl.join("wsd");
+        let dxmt_raw = dl.join("dxmt-native");
+        fs::write(&wsd, "new-wsd").unwrap();
+        fs::write(&dxmt_raw, "custom-dxmt-raw").unwrap();
+
+        let files_raw = DownloadedFiles {
+            wsd: wsd.clone(),
+            fexdarwin_run: None,
+            virgl_render_server: None,
+            libvirglrenderer: None,
+            dxmt_native: Some(dxmt_raw),
+            neptune_windows: None,
+            gst_rtsp_root: None,
+            wine_media_clipboard: None,
+            proton_experimental: None,
+            proton_ge: None,
+        };
+        apply_staged_inner(&root, &prefixes, &base, "v26.3.0-27", &built_in().tag, &files_raw, false)
+            .unwrap();
+        let fw = root.join("current/linux/graphics/dxmt-native.framework");
+        assert_eq!(fs::read_to_string(fw.join("Versions/A/dxmt-native")).unwrap(), "custom-dxmt-raw");
+        assert_eq!(fs::read_link(fw.join("Versions/Current")).unwrap(), Path::new("A"));
+        assert_eq!(
+            fs::read_link(fw.join("dxmt-native")).unwrap(),
+            Path::new("Versions/Current/dxmt-native")
+        );
+
+        let bundle_src = tmp.path().join("dxmt-bundle-src");
+        fs::create_dir_all(bundle_src.join("Contents/Versions/A")).unwrap();
+        fs::write(bundle_src.join("Contents/Versions/A/dxmt-native"), "custom-dxmt-contents").unwrap();
+        let dxmt_tar = dl.join("dxmt-native.tar.gz");
+        let status = std::process::Command::new("/usr/bin/tar")
+            .args(["-czf", dxmt_tar.to_str().unwrap(), "-C", bundle_src.to_str().unwrap(), "."])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let files_tar = DownloadedFiles {
+            wsd,
+            fexdarwin_run: None,
+            virgl_render_server: None,
+            libvirglrenderer: None,
+            dxmt_native: Some(dxmt_tar),
+            neptune_windows: None,
+            gst_rtsp_root: None,
+            wine_media_clipboard: None,
+            proton_experimental: None,
+            proton_ge: None,
+        };
+        apply_staged_inner(&root, &prefixes, &base, "v26.3.0-27", &built_in().tag, &files_tar, false)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(fw.join("Versions/A/dxmt-native")).unwrap(),
+            "custom-dxmt-contents"
+        );
+        assert_eq!(fs::read_link(fw.join("Versions/Current")).unwrap(), Path::new("A"));
+        assert_eq!(
+            fs::read_link(fw.join("dxmt-native")).unwrap(),
+            Path::new("Versions/Current/dxmt-native")
+        );
     }
 }

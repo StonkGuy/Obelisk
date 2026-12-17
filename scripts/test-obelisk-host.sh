@@ -85,12 +85,14 @@ mkdir -p "$MOCK_RT/engine" "$MOCK_RT/graphics/bin" "$MOCK_RT/graphics/libexec" \
 cat <<'SH' > "$MOCK_RT/engine/wsd"
 #!/bin/sh
 printf '%s:%s\n' "${MTL_HUD_ENABLED-unset}" "${MTL_HUD_OPACITY-unset}" > "$OBELISK_TEST_ROOT/wsd-hud.txt"
+printf '%s:%s\n' "${WSD_HEADLESS-unset}" "${WSD_MAX_DRAWABLES-unset}" > "$OBELISK_TEST_ROOT/wsd-env.txt"
 printf '%s\n' "$@" > "$OBELISK_TEST_ROOT/wsd-args.txt"
 exec /usr/bin/nc -lU "$2/wsd.sock"
 SH
 cat <<'SH' > "$MOCK_RT/graphics/bin/virgl_test_server"
 #!/bin/sh
 printf '%s:%s\n' "${MTL_HUD_ENABLED-unset}" "${MTL_HUD_OPACITY-unset}" > "$OBELISK_TEST_ROOT/vtest-hud.txt"
+printf '%s:%s\n' "${NPT_TRUSTED_GUEST_ZEROCOPY-unset}" "${DXMT_SHADER_CACHE_PATH-unset}" > "$OBELISK_TEST_ROOT/vtest-env.txt"
 exec /usr/bin/nc -lU "$4"
 SH
 printf '#!/bin/sh\nexit 0\n' > "$MOCK_RT/graphics/libexec/virgl_render_server"
@@ -132,6 +134,15 @@ env -i PATH=/usr/bin:/bin TMPDIR="$TMP_ROOT" OBELISK_TEST_ROOT="$TMP_ROOT" \
     -- /opt/game/Game.exe
 [ "$(cat "$TMP_ROOT/wsd-hud.txt")" = "1:1" ]
 [ "$(cat "$TMP_ROOT/vtest-hud.txt")" = "unset:unset" ]
+
+# Verify zero-copy, persistent DXMT shader cache, low-latency drawables, and VR headless
+env -i PATH=/usr/bin:/bin HOME="$TMP_ROOT/userhome" TMPDIR="$TMP_ROOT" OBELISK_TEST_ROOT="$TMP_ROOT" \
+    OBELISK_APP_NAME="VRChat" \
+    /bin/bash "$LAUNCH_SH" "$MOCK_RT" "$TMP_ROOT/home" "$TMP_ROOT/install" /opt/game \
+    --max-drawables 2 --headless on -- /opt/game/VRChat.exe
+[ "$(cat "$TMP_ROOT/wsd-env.txt")" = "1:2" ]
+grep -qx -- "--headless" "$TMP_ROOT/wsd-args.txt"
+[ "$(cat "$TMP_ROOT/vtest-env.txt")" = "1:$TMP_ROOT/userhome/Library/Caches/com.zagrios.obelisk/dxmt-cache/VRChat" ]
 echo "[PASS] launch.sh HUD isolation & frame-rate forwarding"
 
 if command -v cargo >/dev/null 2>&1 && cargo --version >/dev/null 2>&1; then
