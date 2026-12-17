@@ -1520,7 +1520,7 @@ enum NeptuneShare {
     }
 
     private static func deallocSendPort(_ port: mach_port_t) {
-        guard port != mach_port_t(MACH_PORT_NULL), port != mach_port_t(MACH_PORT_DEAD) else { return }
+        guard port != mach_port_t(MACH_PORT_NULL), port != ~mach_port_t(0) else { return }
         var refs: mach_port_urefs_t = 0
         if mach_port_get_refs(mach_task_self_, port, MACH_PORT_RIGHT_SEND, &refs) == KERN_SUCCESS, refs > 0 {
             mach_port_deallocate(mach_task_self_, port)
