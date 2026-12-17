@@ -364,6 +364,16 @@ struct VRALVRStatusEvent: Sendable {
     let message: String?
 }
 
+struct VRVDStatusEvent: Sendable {
+    let event: String
+    let displayName: String?
+    let ip: String?
+    let codec: String?
+    let encrypted: Bool?
+    let pairing: Bool?
+    let message: String?
+}
+
 /// Discovers Apple Vision Pro (and other ALVR clients) advertising `_alvr._tcp.` via macOS Bonjour.
 private final class ALVRBonjourBrowser: NSObject, NetServiceBrowserDelegate, NetServiceDelegate, @unchecked Sendable {
     private let browser = NetServiceBrowser()
@@ -593,6 +603,7 @@ private final class VRNetworkBridge: @unchecked Sendable {
         let onRecordingUpdate: @Sendable (VRRecordingStatusUpdate) -> Void
         let onOverlayUpdate: @Sendable (VROverlayConfigUpdate) -> Void
         let onALVRUpdate: @Sendable (VRALVRStatusEvent) -> Void
+        let onVDUpdate: @Sendable (VRVDStatusEvent) -> Void
     }
 
     private let runningState = OSAllocatedUnfairLock(initialState: false)
@@ -883,6 +894,17 @@ private final class VRNetworkBridge: @unchecked Sendable {
                             message: obj["message"] as? String
                         )
                         self.handlers.onALVRUpdate(ev)
+                    case "vd":
+                        let ev = VRVDStatusEvent(
+                            event: (obj["event"] as? String) ?? "",
+                            displayName: obj["displayName"] as? String,
+                            ip: obj["ip"] as? String,
+                            codec: obj["codec"] as? String,
+                            encrypted: obj["encrypted"] as? Bool,
+                            pairing: obj["pairing"] as? Bool,
+                            message: obj["message"] as? String
+                        )
+                        self.handlers.onVDUpdate(ev)
                     default:
                         break
                     }
@@ -1481,6 +1503,42 @@ final class VRModel {
     var alvrDiscoveredDevices: [VRALVRDevice] = []
     @ObservationIgnored private var alvrBrowser: ALVRBonjourBrowser?
 
+    // MARK: Native Virtual Desktop Bridge
+
+    var vdEnabled: Bool {
+        didSet {
+            defaults.set(vdEnabled, forKey: Keys.vdEnabled)
+            if vdEnabled {
+                if isRunning { restartServer() }
+            } else {
+                vdConnected = false
+                vdDisplayName = ""
+                vdPeerIP = ""
+                vdCodec = ""
+                vdPairing = false
+                vdError = nil
+                vdPendingPair = false
+                if isRunning { restartServer() }
+            }
+        }
+    }
+
+    var vdConnected = false
+    var vdDisplayName = ""
+    var vdPeerIP = ""
+    var vdCodec = ""
+    var vdEncrypted = true
+    var vdPairing = false
+    var vdError: String?
+    @ObservationIgnored private var vdPendingPair = false
+
+    var vdStreamerInstalled: Bool {
+        let fm = FileManager.default
+        let sys = "/Applications/Virtual Desktop Streamer.app"
+        let usr = (NSHomeDirectory() as NSString).appendingPathComponent("Applications/Virtual Desktop Streamer.app")
+        return fm.fileExists(atPath: sys) || fm.fileExists(atPath: usr)
+    }
+
     var resolvedRecordingSaveDir: String {
         let trimmed = recordingSaveDir.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
@@ -1622,6 +1680,7 @@ final class VRModel {
         static let alvrEnabled = "obelisk.vr.alvr.enabled"
         static let alvrAutoConnect = "obelisk.vr.alvr.autoConnect"
         static let alvrManualIP = "obelisk.vr.alvr.manualIP"
+        static let vdEnabled = "obelisk.vr.vd.enabled"
         static let steamVRPath = "obelisk.vr.steamVRPath"
         static let dismissedVRminTag = "obelisk.vr.dismissedVRminTag"
         static let lastQuestWiFiIP = "obelisk.vr.lastQuestWiFiIP"
@@ -1735,6 +1794,7 @@ final class VRModel {
         alvrEnabled = defaults.object(forKey: Keys.alvrEnabled) as? Bool ?? false
         alvrAutoConnect = defaults.object(forKey: Keys.alvrAutoConnect) as? Bool ?? true
         alvrManualIP = defaults.string(forKey: Keys.alvrManualIP) ?? ""
+        vdEnabled = defaults.object(forKey: Keys.vdEnabled) as? Bool ?? false
         let savedSteamVRPath = defaults.string(forKey: Keys.steamVRPath) ?? ""
         customSteamVRPath = savedSteamVRPath
         dismissedVRminTag = defaults.string(forKey: Keys.dismissedVRminTag) ?? ""
@@ -2081,6 +2141,11 @@ final class VRModel {
         if alvrEnabled && !trimmedAlvrIp.isEmpty {
             env["VR_ALVR_IP"] = trimmedAlvrIp
         }
+        env["VR_VD"] = vdEnabled ? "1" : "0"
+        if vdEnabled && vdPendingPair {
+            env["VR_VD_PAIR"] = "1"
+            vdPendingPair = false
+        }
         env["VRMIN_LANG"] = L10n.languageCode == "es" ? "es" : "en"
         process.environment = env
         persistFaceTrackingToggle(faceTrackingOSC)
@@ -2118,6 +2183,12 @@ final class VRModel {
                 self.alvrDisplayName = ""
                 self.alvrPeerIP = ""
                 self.alvrBatteryPct = nil
+                self.vdConnected = false
+                self.vdDisplayName = ""
+                self.vdPeerIP = ""
+                self.vdCodec = ""
+                self.vdPairing = false
+                self.vdError = nil
                 self.liveWiFiQuestDevice = nil
                 self.gameStreaming = false
                 self.faceTrackingActive = false
@@ -2906,6 +2977,13 @@ final class VRModel {
         pkillAlvr.standardError = FileHandle.nullDevice
         if (try? pkillAlvr.run()) != nil { pkillAlvr.waitUntilExit() }
 
+        let pkillVd = Process()
+        pkillVd.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        pkillVd.arguments = ["-TERM", "-x", "ObeliskVDBridge"]
+        pkillVd.standardOutput = FileHandle.nullDevice
+        pkillVd.standardError = FileHandle.nullDevice
+        if (try? pkillVd.run()) != nil { pkillVd.waitUntilExit() }
+
         let pkill = Process()
         pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
         pkill.arguments = ["-TERM", "-x", "ObeliskVRRenderer"]
@@ -3157,6 +3235,32 @@ final class VRModel {
         guard !AppIdentity.isTestHost else { return }
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
         let file = dataDirectory.appendingPathComponent("alvr-connect.json")
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) {
+            try? data.write(to: file, options: .atomic)
+        }
+    }
+
+    // MARK: Virtual Desktop Control
+
+    func vdStartPairing() {
+        vdError = nil
+        if !vdEnabled { vdEnabled = true }
+        if isRunning {
+            writeVDCommand(["type": "pair", "on": true])
+        } else {
+            vdPendingPair = true
+            startServer()
+        }
+    }
+
+    func vdDisconnect() {
+        writeVDCommand(["type": "disconnect"])
+    }
+
+    private func writeVDCommand(_ obj: [String: Any]) {
+        guard !AppIdentity.isTestHost else { return }
+        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let file = dataDirectory.appendingPathComponent("vd-command.json")
         if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) {
             try? data.write(to: file, options: .atomic)
         }
@@ -3650,6 +3754,35 @@ final class VRModel {
                         if let pl = ev.plugged { self.alvrBatteryPlugged = pl }
                     case "error":
                         self.alvrError = ev.message
+                    default:
+                        break
+                    }
+                }
+            },
+            onVDUpdate: { [weak self] ev in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    switch ev.event {
+                    case "listening":
+                        if let enc = ev.encrypted { self.vdEncrypted = enc }
+                        if let pair = ev.pairing { self.vdPairing = pair }
+                        self.vdError = nil
+                    case "pairing":
+                        if let pair = ev.pairing { self.vdPairing = pair }
+                    case "connected":
+                        self.vdConnected = true
+                        self.vdDisplayName = ev.displayName ?? "Virtual Desktop Headset"
+                        self.vdPeerIP = ev.ip ?? ""
+                        self.vdCodec = ev.codec ?? ""
+                        if let enc = ev.encrypted { self.vdEncrypted = enc }
+                        self.vdPairing = false
+                        self.vdError = nil
+                    case "disconnected":
+                        self.vdConnected = false
+                    case "offer_refused":
+                        self.vdError = "Unpaired headset tried to connect. Click Pair New Headset and reconnect from Virtual Desktop."
+                    case "error":
+                        self.vdError = ev.message
                     default:
                         break
                     }

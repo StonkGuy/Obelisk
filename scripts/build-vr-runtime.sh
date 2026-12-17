@@ -47,6 +47,43 @@ if [[ -f "$ALVR_MANIFEST" ]]; then
     chmod +x "$HELPERS_DEST/ObeliskALVRBridge"
 fi
 
+# Build native zero-OpenSSL Virtual Desktop LAN bridge helper
+VD_DIR="$PROJECT_ROOT/vr-runtime/vd-bridge"
+VD_BUILD_DIR="$PROJECT_ROOT/.build/vd-bridge"
+VD_BIN="$VD_BUILD_DIR/ObeliskVDBridge"
+if [[ -f "$VD_DIR/vd_bridge_main.cpp" ]]; then
+    mkdir -p "$VD_BUILD_DIR"
+    NEEDS_VD_BUILD=0
+    if [[ ! -x "$VD_BIN" ]]; then
+        NEEDS_VD_BUILD=1
+    else
+        for f in "$VD_DIR"/*.cpp "$VD_DIR"/*.h "$VD_DIR/third_party/lz4.c" "$VD_DIR/third_party/lz4.h" "$VD_DIR/third_party/xxhash.h"; do
+            if [[ "$f" -nt "$VD_BIN" ]]; then
+                NEEDS_VD_BUILD=1
+                break
+            fi
+        done
+    fi
+    if [[ "$NEEDS_VD_BUILD" -eq 1 ]]; then
+        echo "Building ObeliskVDBridge..."
+        clang -O3 -arch arm64 -c "$VD_DIR/third_party/lz4.c" -o "$VD_BUILD_DIR/lz4.o"
+        clang++ -std=c++20 -O3 -arch arm64 -I"$VD_DIR" \
+            "$VD_DIR/vd_crypto_apple.cpp" \
+            "$VD_DIR/vd_wire.cpp" \
+            "$VD_DIR/vd_settings.cpp" \
+            "$VD_DIR/vd_discovery.cpp" \
+            "$VD_DIR/vd_accounts.cpp" \
+            "$VD_DIR/vd_streamer_key.cpp" \
+            "$VD_DIR/vd_channel.cpp" \
+            "$VD_DIR/vd_bridge_main.cpp" \
+            "$VD_BUILD_DIR/lz4.o" \
+            -framework Security -framework CoreFoundation \
+            -o "$VD_BIN"
+    fi
+    cp "$VD_BIN" "$HELPERS_DEST/ObeliskVDBridge"
+    chmod +x "$HELPERS_DEST/ObeliskVDBridge"
+fi
+
 # Copy Windows VR runtime payloads (OpenXR, OpenComposite, SteamVR driver_vrmin)
 cp "$VR_SOURCE/openxr/questvrbridge_openxr.dll" \
    "$VR_SOURCE/openxr/questvrbridge_openxr.json" \
@@ -103,6 +140,11 @@ if [[ -x "$HELPERS_DEST/ObeliskALVRBridge" ]]; then
     /usr/bin/codesign --force --sign "$IDENTITY" "$TIMESTAMP" --options runtime \
         --identifier com.zagrios.obelisk.alvr-bridge \
         "$HELPERS_DEST/ObeliskALVRBridge"
+fi
+if [[ -x "$HELPERS_DEST/ObeliskVDBridge" ]]; then
+    /usr/bin/codesign --force --sign "$IDENTITY" "$TIMESTAMP" --options runtime \
+        --identifier com.zagrios.obelisk.vd-bridge \
+        "$HELPERS_DEST/ObeliskVDBridge"
 fi
 if [[ -d "$RESOURCES_DEST/VRminMic.driver" ]]; then
     /usr/bin/codesign --force --sign "$IDENTITY" "$TIMESTAMP" --options runtime \

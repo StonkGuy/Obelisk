@@ -287,7 +287,19 @@ final class Foveator {
     struct QuadVertex { var pos: SIMD4<Float>; var uv: SIMD2<Float>; var pad: SIMD2<Float> }
     /// (siempre: también agranda con MetalFX la imagen del juego dibujada más chica y la ubica si se recortó el campo de visión)
     static let shared: Foveator? = Foveator()
-    let dev: MTLDevice, queue: MTLCommandQueue, pipe: MTLRenderPipelineState, copyPipe: MTLRenderPipelineState, quadPipe: MTLRenderPipelineState, lut: MTLTexture
+    private static let vdFovLock = NSLock()
+    private static var _vdFoveationActive = false
+    static var vdFoveationActive: Bool {
+        get { vdFovLock.lock(); defer { vdFovLock.unlock() }; return _vdFoveationActive }
+        set { vdFovLock.lock(); _vdFoveationActive = newValue; vdFovLock.unlock() }
+    }
+    static func vdForward(_ u: Double) -> Double {
+        let x = min(1.0, max(0.0, u))
+        if x < 0.125 { return sqrt(0.5 * x) }
+        if x < 0.875 { return 0.25 + (x - 0.125) * (2.0 / 3.0) }
+        return 1.0 - sqrt(0.5 * max(0.0, 1.0 - x))
+    }
+    let dev: MTLDevice, queue: MTLCommandQueue, pipe: MTLRenderPipelineState, copyPipe: MTLRenderPipelineState, quadPipe: MTLRenderPipelineState, lut: MTLTexture, vdLut: MTLTexture
     let eyesNv12Pipe: MTLComputePipelineState, sbsNv12Pipe: MTLComputePipelineState, bgraNv12Pipe: MTLComputePipelineState, fovNv12Pipe: MTLComputePipelineState
     let eyesBinFovNv12Pipe: MTLComputePipelineState, sbsBinFovNv12Pipe: MTLComputePipelineState
     let cache: CVMetalTextureCache
@@ -296,6 +308,7 @@ final class Foveator {
     private var nv12TexCache: [IOSurfaceID: (w: Int, h: Int, y: MTLTexture, uv: MTLTexture)] = [:]
     private var bgraTexCache: [IOSurfaceID: (w: Int, h: Int, tex: MTLTexture)] = [:]
     private var binKey: SIMD4<Int> = .zero
+    private var binIsVD = false
     private var bxLBuf: MTLBuffer?, bxRBuf: MTLBuffer?, byBuf: MTLBuffer?
     private var src: MTLTexture?
     private let sourceMipLevels: Int
@@ -693,7 +706,15 @@ final class Foveator {
             v.withUnsafeBytes { l.replace(region: MTLRegionMake2D(0, row, 1024, 1), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: 4096) }
         }
         lut = l
-        sourceMipLevels = 1 + Int(ceil(log2(maxFootprint)))
+        guard let vl = d.makeTexture(descriptor: ld) else { return nil }
+        let vdRow = (0..<1024).map { Float(Self.vdForward(Double($0) / 1023.0)) }
+        vdRow.withUnsafeBytes { raw in
+            for row in 0..<3 {
+                vl.replace(region: MTLRegionMake2D(0, row, 1024, 1), mipmapLevel: 0, withBytes: raw.baseAddress!, bytesPerRow: 4096)
+            }
+        }
+        vdLut = vl
+        sourceMipLevels = max(5, 1 + Int(ceil(log2(maxFootprint))))
         var tc: CVMetalTextureCache?
         CVMetalTextureCacheCreate(nil, nil, d, nil, &tc)
         guard let t = tc else { return nil }
@@ -712,7 +733,8 @@ final class Foveator {
     }
     /// De la imagen completa a la codificada (en el mismo buffer de comandos)
     func warp(_ cb: MTLCommandBuffer, _ s: MTLTexture, into dst: MTLTexture) {
-        if FOVEA.on, let b = cb.makeBlitCommandEncoder() { b.generateMipmaps(for: s); b.endEncoding() }
+        let vdFov = Foveator.vdFoveationActive
+        if FOVEA.on || vdFov, let b = cb.makeBlitCommandEncoder() { b.generateMipmaps(for: s); b.endEncoding() }
         let rp = MTLRenderPassDescriptor()
         rp.colorAttachments[0].texture = dst
         rp.colorAttachments[0].loadAction = .dontCare
@@ -720,7 +742,7 @@ final class Foveator {
         guard let e = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
         e.setRenderPipelineState(pipe)
         e.setFragmentTexture(s, index: 0)
-        e.setFragmentTexture(lut, index: 1)
+        e.setFragmentTexture(vdFov ? vdLut : lut, index: 1)
         var p = SIMD4<Float>(Float(W / 2), Float(H), Float(s.width / 2), Float(s.height))
         e.setFragmentBytes(&p, length: 16, index: 0)
         e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -762,20 +784,39 @@ final class Foveator {
         }
         return edges
     }
+    private func buildVDBinEdges(outDim: Int, srcDim: Int) -> [UInt32] {
+        var edges = [UInt32](repeating: 0, count: outDim + 1)
+        var prev: UInt32 = 0
+        let maxInterior = UInt32(max(srcDim - 1, 0))
+        for i in 0...outDim {
+            if i == outDim {
+                edges[i] = UInt32(max(srcDim, 0))
+            } else {
+                let t = Self.vdForward(Double(i) / Double(max(outDim, 1)))
+                var px = UInt32(min(max(0, Int((t * Double(srcDim)).rounded(.down))), Int(maxInterior)))
+                if px < prev { px = prev }
+                edges[i] = px
+                prev = px
+            }
+        }
+        return edges
+    }
     private func ensureBinTables(srcEyeW: Int, srcEyeH: Int, outEyeW: Int, outH: Int) -> (MTLBuffer, MTLBuffer, MTLBuffer)? {
         let key = SIMD4<Int>(srcEyeW, srcEyeH, outEyeW, outH)
-        if binKey == key, let l = bxLBuf, let r = bxRBuf, let y = byBuf {
+        let isVD = Foveator.vdFoveationActive
+        if binKey == key && binIsVD == isVD, let l = bxLBuf, let r = bxRBuf, let y = byBuf {
             return (l, r, y)
         }
-        let bL = buildBinEdges(outDim: outEyeW, srcDim: srcEyeW, center: FOVEA.cx[0])
-        let bR = buildBinEdges(outDim: outEyeW, srcDim: srcEyeW, center: FOVEA.cx[1])
-        let bY = buildBinEdges(outDim: outH, srcDim: srcEyeH, center: FOVEA.cy)
+        let bL = isVD ? buildVDBinEdges(outDim: outEyeW, srcDim: srcEyeW) : buildBinEdges(outDim: outEyeW, srcDim: srcEyeW, center: FOVEA.cx[0])
+        let bR = isVD ? buildVDBinEdges(outDim: outEyeW, srcDim: srcEyeW) : buildBinEdges(outDim: outEyeW, srcDim: srcEyeW, center: FOVEA.cx[1])
+        let bY = isVD ? buildVDBinEdges(outDim: outH, srcDim: srcEyeH) : buildBinEdges(outDim: outH, srcDim: srcEyeH, center: FOVEA.cy)
         guard let bufL = dev.makeBuffer(bytes: bL, length: bL.count * 4, options: .storageModeShared),
               let bufR = dev.makeBuffer(bytes: bR, length: bR.count * 4, options: .storageModeShared),
               let bufY = dev.makeBuffer(bytes: bY, length: bY.count * 4, options: .storageModeShared) else {
             return nil
         }
         binKey = key
+        binIsVD = isVD
         bxLBuf = bufL; bxRBuf = bufR; byBuf = bufY
         return (bufL, bufR, bufY)
     }
@@ -872,13 +913,15 @@ final class Foveator {
         let isNv12 = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         let outW = CVPixelBufferGetWidth(pb), outH = CVPixelBufferGetHeight(pb)
         let fullCoverage = rects.count >= 2 && rects[0].z > 0.999 && rects[0].w > 0.999 && rects[1].z > 0.999 && rects[1].w > 0.999
+        let vdFov = Foveator.vdFoveationActive
+        let fovActive = FOVEA.on || vdFov
         let targetEyeW = FOVEA.on ? EYE : outW / 2
         let targetH = FOVEA.on ? SH : outH
         let needsMetalFX = !skipMacUpscale && (targetEyeW > ew + 8 || targetH > eh + 8)
         // Zero-blit single-pass fast path (both unfoveated SBS and foveated integer bx/by bin table dispatch):
         // sample directly from the shared game texture into NV12 without intermediate eyeIn blit, source pass, or mipmaps.
-        let useBinFov = FOVEA.on && !VRRecorder.shared.isRecording
-        if isNv12 && (!FOVEA.on || useBinFov) && quads.isEmpty && fullCoverage && !needsMetalFX && (outW % 4 == 0) && (outH % 2 == 0)
+        let useBinFov = fovActive && !VRRecorder.shared.isRecording
+        if isNv12 && (!fovActive || useBinFov) && quads.isEmpty && fullCoverage && !needsMetalFX && (outW % 4 == 0) && (outH % 2 == 0)
             && src.usage.contains(.shaderRead) && (useBinFov || src.pixelFormat == view || src.usage.contains(.pixelFormatView)) {
             let sTexForBin: MTLTexture? = useBinFov ? src : ((src.pixelFormat == view) ? src : src.makeTextureView(pixelFormat: view))
             if let sTex = sTexForBin,
@@ -1083,9 +1126,11 @@ final class Foveator {
         let outW = CVPixelBufferGetWidth(pb), outH = CVPixelBufferGetHeight(pb)
         let isNv12 = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         let fullCoverage = rects.count >= 2 && rects[0].z > 0.999 && rects[0].w > 0.999 && rects[1].z > 0.999 && rects[1].w > 0.999
-        let canDirectBinFov = isNv12 && FOVEA.on && quads.isEmpty && fullCoverage && !VRRecorder.shared.isRecording && (outW % 4 == 0) && (outH % 2 == 0)
-        let directEyesNv12 = isNv12 && !FOVEA.on && quads.isEmpty && fullCoverage && (outW % 4 == 0) && (outH % 2 == 0)
-        let directToDst = !isNv12 && !FOVEA.on && outW == SW && outH == SH
+        let vdFov = Foveator.vdFoveationActive
+        let fovActive = FOVEA.on || vdFov
+        let canDirectBinFov = isNv12 && fovActive && quads.isEmpty && fullCoverage && !VRRecorder.shared.isRecording && (outW % 4 == 0) && (outH % 2 == 0)
+        let directEyesNv12 = isNv12 && !fovActive && quads.isEmpty && fullCoverage && (outW % 4 == 0) && (outH % 2 == 0)
+        let directToDst = !isNv12 && !fovActive && outW == SW && outH == SH
 
         var keepRefs: [AnyObject] = []
         var dstBgra: MTLTexture? = nil
@@ -1222,16 +1267,16 @@ final class Foveator {
                 enc.endEncoding()
             }
             var recDoneFovea: (() -> Void)? = nil
-            if FOVEA.on, let full = fullTex, VRRecorder.shared.isRecording {
+            if fovActive, let full = fullTex, VRRecorder.shared.isRecording {
                 recDoneFovea = VRRecorder.shared.encodeLinearBgra(full, on: cb)
             }
             if isNv12, let full = fullTex, let ty = dstY, let tuv = dstUV {
-                if FOVEA.on || W != SW || H != SH {
-                    if FOVEA.on, let b = cb.makeBlitCommandEncoder() { b.generateMipmaps(for: full); b.endEncoding() }
+                if fovActive || W != SW || H != SH {
+                    if fovActive, let b = cb.makeBlitCommandEncoder() { b.generateMipmaps(for: full); b.endEncoding() }
                     var p = SIMD4<Float>(Float(W / 2), Float(H), Float(full.width / 2), Float(full.height))
                     dispatchNv12(cb, pipe: fovNv12Pipe, w: W, h: H) { ce in
                         ce.setTexture(full, index: 0)
-                        ce.setTexture(lut, index: 1)
+                        ce.setTexture(vdFov ? vdLut : lut, index: 1)
                         ce.setTexture(ty, index: 2)
                         ce.setTexture(tuv, index: 3)
                         ce.setBytes(&p, length: 16, index: 0)
@@ -4066,8 +4111,8 @@ final class GameLink {
             vigiaSkip += 1
             if vigiaSkip % 20 != 0 { shared.endFrame(); return }
         }
-        if let fv = Foveator.shared, FOVEA.on || ew != EYE || eh != SH || GameProfiles.shared.activeK < 0.999 || !quads.isEmpty || gpu != nil {
-            let useHeadsetUpscale = HEADSET_UPSCALE && !FOVEA.on && W == SW && H == SH && quads.isEmpty && GameProfiles.shared.activeK >= 0.999 && (ew < EYE - 8 || eh < SH - 8)
+        if let fv = Foveator.shared, FOVEA.on || Foveator.vdFoveationActive || ew != EYE || eh != SH || GameProfiles.shared.activeK < 0.999 || !quads.isEmpty || gpu != nil {
+            let useHeadsetUpscale = HEADSET_UPSCALE && !FOVEA.on && !Foveator.vdFoveationActive && W == SW && H == SH && quads.isEmpty && GameProfiles.shared.activeK >= 0.999 && (ew < EYE - 8 || eh < SH - 8)
             let outW = useHeadsetUpscale ? max(256, (ew * 2) & ~3) : W
             let outH = useHeadsetUpscale ? max(256, eh & ~1) : H
             var po: CVPixelBuffer? = nv12Buffer(width: outW, height: outH)
@@ -4109,7 +4154,7 @@ final class GameLink {
         CVPixelBufferUnlockBaseAddress(pb, [])
         Perf.shared.addMac(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
         let fn = shared.nextFrameNo(), key = shared.takeKey(), enc = encoder
-        if !FOVEA.on && VRRecorder.shared.isRecording { VRRecorder.shared.submitPixelBuffer(pb) }
+        if !FOVEA.on && !Foveator.vdFoveationActive && VRRecorder.shared.isRecording { VRRecorder.shared.submitPixelBuffer(pb) }
         hold(pb, poseId); encodeQueue.async { enc.encode(pb, frameNo: fn, poseId: poseId, forceKey: key, start: start) }
     }
     /// Cuadro del juego que ya está en la GPU (copia directa)
@@ -4147,7 +4192,7 @@ final class GameLink {
             return false
         }   // el codificador está atrasado: descartar
         let start = DispatchTime.now().uptimeNanoseconds
-        let useHeadsetUpscale = HEADSET_UPSCALE && !FOVEA.on && W == SW && H == SH && quads.isEmpty && GameProfiles.shared.activeK >= 0.999 && (ew < EYE - 8 || eh < SH - 8)
+        let useHeadsetUpscale = HEADSET_UPSCALE && !FOVEA.on && !Foveator.vdFoveationActive && W == SW && H == SH && quads.isEmpty && GameProfiles.shared.activeK >= 0.999 && (ew < EYE - 8 || eh < SH - 8)
         let outW = useHeadsetUpscale ? max(256, (ew * 2) & ~3) : W
         let outH = useHeadsetUpscale ? max(256, eh & ~1) : H
         var po: CVPixelBuffer? = nv12Buffer(width: outW, height: outH)
@@ -4162,7 +4207,7 @@ final class GameLink {
             Perf.shared.addMac(Double(copiedNs - start) / 1e6)
             if gpuMs > 0 { Perf.shared.addMacGpu(gpuMs) }
             self?.hold(pb, poseId, sgsr: useHeadsetUpscale)
-            if !FOVEA.on && VRRecorder.shared.isRecording { VRRecorder.shared.submitPixelBuffer(pb) }
+            if !FOVEA.on && !Foveator.vdFoveationActive && VRRecorder.shared.isRecording { VRRecorder.shared.submitPixelBuffer(pb) }
             eq.async { enc.encode(pb, frameNo: fn, poseId: poseId, forceKey: key, start: start, headsetSgsr: useHeadsetUpscale) }
         }
         let ok: Bool
@@ -11714,19 +11759,252 @@ final class ALVRLink {
     }
 }
 
+// MARK: - Virtual Desktop Native Bridge
+final class VDLink {
+    private let lock = NSLock()
+    private let sendQ = DispatchQueue(label: "vd.send", qos: .userInteractive)
+    private var proc: Process?
+    private var listenFD: Int32 = -1
+    private var clientFD: Int32 = -1
+    private var _connected = false
+    private var _displayName = ""
+    private var _peerIP = ""
+    private var lastCmdMtime: Date?
+    private let cmdWatcher = VnodeWatcher(path: "vd-command.json")
+    private var pendingVideo = false
+
+    var isConnected: Bool { lock.lock(); defer { lock.unlock() }; return _connected }
+    var onConnect: (() -> Void)?
+    var onDisconnect: (() -> Void)?
+    var onRequestIDR: (() -> Void)?
+
+    func start(handler: @escaping (Data) -> Void) {
+        guard env["VR_VD"] == "1" else { return }
+        let selfURL = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+        let bridgeURL = selfURL.appendingPathComponent("ObeliskVDBridge")
+        guard FileManager.default.isExecutableFile(atPath: bridgeURL.path) else {
+            print("[vd] ObeliskVDBridge helper not found at \(bridgeURL.path)")
+            return
+        }
+
+        let s = socket(AF_INET, SOCK_STREAM, 0)
+        guard s >= 0 else { return }
+        var one: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bindOk = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        guard bindOk, Darwin.listen(s, 2) == 0 else { Darwin.close(s); return }
+        var bound = sockaddr_in()
+        var blen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(s, $0, &blen)
+            }
+        }
+        let port = UInt16(bigEndian: bound.sin_port)
+        lock.lock(); listenFD = s; lock.unlock()
+
+        let p = Process()
+        p.executableURL = bridgeURL
+        var args = [
+            "--ipc-port", "\(port)",
+            "--eye-w", "\(W / 2)",
+            "--eye-h", "\(H)",
+            "--fps", "\(FPS)",
+            "--mbps", "\(BITRATE / 1_000_000)",
+            "--codec", (CODEC_HEVC ? "hevc" : "h264")
+        ]
+        if env["VR_VD_PAIR"] == "1" { args.append("--pair") }
+        p.arguments = args
+        do {
+            try p.run()
+            lock.lock(); proc = p; lock.unlock()
+            print("[vd] Started ObeliskVDBridge (PID \(p.processIdentifier), IPC 127.0.0.1:\(port))")
+        } catch {
+            print("[vd] Failed to spawn ObeliskVDBridge: \(error.localizedDescription)")
+            Darwin.close(s)
+            return
+        }
+
+        Thread.detachNewThread { [weak self] in
+            guard let self else { return }
+            let cfd = Darwin.accept(s, nil, nil)
+            guard cfd >= 0 else { return }
+            var nd: Int32 = 1
+            setsockopt(cfd, Int32(IPPROTO_TCP), TCP_NODELAY, &nd, socklen_t(MemoryLayout<Int32>.size))
+            self.lock.lock(); self.clientFD = cfd; self.lock.unlock()
+
+            var hdr = [UInt8](repeating: 0, count: 4)
+            while self.readExact(cfd, &hdr, 4) {
+                let len = Int(UInt32(hdr[0]) << 24 | UInt32(hdr[1]) << 16 | UInt32(hdr[2]) << 8 | UInt32(hdr[3]))
+                if len <= 0 || len > 16 * 1024 * 1024 { break }
+                var buf = [UInt8](repeating: 0, count: len)
+                if !self.readExact(cfd, &buf, len) { break }
+                let tag = buf[0]
+                let body = Data(buf[1...])
+                if tag == 0x10 {
+                    handler(body)
+                } else if tag == 0x11 {
+                    self.handleStatus(body)
+                }
+            }
+            self.lock.lock()
+            let was = self._connected
+            self._connected = false
+            self.clientFD = -1
+            self.lock.unlock()
+            Darwin.close(cfd)
+            if was {
+                self.onDisconnect?()
+                toHost(["qvb": "vd", "event": "disconnected"])
+            }
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        let p = proc; proc = nil
+        let cfd = clientFD; clientFD = -1
+        let lfd = listenFD; listenFD = -1
+        _connected = false
+        lock.unlock()
+        if cfd >= 0 { Darwin.close(cfd) }
+        if lfd >= 0 { Darwin.close(lfd) }
+        if let p, p.isRunning { p.terminate() }
+    }
+
+    private func handleStatus(_ body: Data) {
+        guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let ev = obj["event"] as? String else { return }
+        if ev == "request_idr" {
+            onRequestIDR?()
+            return
+        }
+        if ev == "connected" {
+            let name = (obj["displayName"] as? String) ?? "Virtual Desktop Headset"
+            let ip = (obj["ip"] as? String) ?? ""
+            lock.lock(); _connected = true; _displayName = name; _peerIP = ip; lock.unlock()
+            print("[vd] Connected: \(name) (\(ip))")
+            onConnect?()
+        } else if ev == "disconnected" {
+            lock.lock(); _connected = false; lock.unlock()
+            print("[vd] Disconnected")
+            onDisconnect?()
+        }
+        var msg = obj
+        msg["qvb"] = "vd"
+        toHost(msg)
+    }
+
+    private func readExact(_ fd: Int32, _ buf: inout [UInt8], _ count: Int) -> Bool {
+        var off = 0
+        while off < count {
+            let n = buf.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress! + off, count - off) }
+            if n <= 0 { return false }
+            off += n
+        }
+        return true
+    }
+
+    private func writeFrame(tag: UInt8, payload: Data) {
+        lock.lock(); let fd = clientFD; lock.unlock()
+        guard fd >= 0 else { return }
+        var lenBE = UInt32(1 + payload.count).bigEndian
+        var frame = Data(capacity: 5 + payload.count)
+        frame.append(Data(bytes: &lenBE, count: 4))
+        frame.append(tag)
+        frame.append(payload)
+        frame.withUnsafeBytes { raw in
+            var off = 0
+            while off < raw.count {
+                let n = Darwin.write(fd, raw.baseAddress! + off, raw.count - off)
+                if n <= 0 { break }
+                off += n
+            }
+        }
+    }
+
+    func sendVideo(_ annexB: Data, poseId: UInt32, isKey: Bool, elapsedTenths: UInt16) {
+        guard isConnected else { return }
+        lock.lock()
+        if pendingVideo && !isKey { lock.unlock(); return }
+        pendingVideo = true
+        lock.unlock()
+        sendQ.async { [weak self] in
+            guard let self else { return }
+            defer { self.lock.lock(); self.pendingVideo = false; self.lock.unlock() }
+            var body = Data(capacity: 7 + annexB.count)
+            var pidBE = poseId.bigEndian
+            var encBE = elapsedTenths.bigEndian
+            body.append(Data(bytes: &pidBE, count: 4))
+            body.append(isKey ? 1 : 0)
+            body.append(Data(bytes: &encBE, count: 2))
+            body.append(annexB)
+            self.writeFrame(tag: 0x01, payload: body)
+        }
+    }
+
+    func sendAudio(_ audioPayload: Data) {
+        guard isConnected, audioPayload.count > 8, audioPayload.first == 2 else { return }
+        let body = audioPayload.dropFirst(4) // [rateBE: 4][raw 48kHz stereo i16 PCM]
+        sendQ.async { [weak self] in
+            self?.writeFrame(tag: 0x02, payload: Data(body))
+        }
+    }
+
+    func pollCommandFile() {
+        guard cmdWatcher.takeDirty() else { return }
+        let path = "vd-command.json"
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let mtime = attrs[.modificationDate] as? Date else { return }
+        lock.lock()
+        if let prev = lastCmdMtime, prev == mtime { lock.unlock(); return }
+        lastCmdMtime = mtime
+        lock.unlock()
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return }
+        sendQ.async { [weak self] in
+            self?.writeFrame(tag: 0x03, payload: data)
+        }
+    }
+}
+
 let native = NativeLink(shared: shared)
 let alvr = ALVRLink()
+let vd = VDLink()
 Link.mirror = {
     native.send($0)
-    if $0.first == 2 { alvr.sendAudio($0) }
+    if $0.first == 2 {
+        alvr.sendAudio($0)
+        vd.sendAudio($0)
+    }
 }
 Link.videoSink = { annexB, poseId, isKey, isLtrRefresh, ltrToken, elapsed in
     if alvr.isConnected { alvr.sendVideo(annexB, poseId: poseId, isKey: isKey) }
+    if vd.isConnected { vd.sendVideo(annexB, poseId: poseId, isKey: isKey, elapsedTenths: elapsed) }
     let sentQuest = native.isConnected ? native.sendVideoUDP(annexB, poseId: poseId, isKey: isKey, isLtrRefresh: isLtrRefresh, ltrToken: ltrToken, elapsedTenths: elapsed) : false
-    return sentQuest || alvr.isConnected
+    return sentQuest || alvr.isConnected || vd.isConnected
 }
 alvr.onConnect = {
     AdaptiveRelease.shared.reset()
+    encoder.requestRecovery(preferLtr: false)
+}
+vd.onConnect = {
+    Foveator.vdFoveationActive = !native.isConnected
+    AdaptiveRelease.shared.reset()
+    encoder.requestRecovery(preferLtr: false)
+}
+vd.onDisconnect = {
+    Foveator.vdFoveationActive = false
+}
+vd.onRequestIDR = {
     encoder.requestRecovery(preferLtr: false)
 }
 native.onUdpAck = { tok, reqRec in
@@ -11752,7 +12030,7 @@ VRRecorder.shared.onRequestResend = { renderQueue.async { renderer.lobby?.reques
 OverlayConfig.shared.onRequestResend = { renderQueue.async { renderer.lobby?.requestResend() } }
 if #available(macOS 14.2, *), let a = audioTap as? AudioTap {
     a.gameActive = { shared.gameActive }
-    a.questConnected = { native.isConnected || alvr.isConnected }
+    a.questConnected = { native.isConnected || alvr.isConnected || vd.isConnected }
     a.deskActive = { native.isConnected && (renderer.lobby?.mode2D == true || renderer.lobby?.uiInHeadset == true) }
 }
 native.onDisconnect = { renderQueue.async { renderer.lobby?.stopWindows(); renderer.lobby?.stopMonitor() } }
@@ -11767,12 +12045,13 @@ native.onDeskDrop = { p in
 NeptuneShare.start()
 native.start(handler: { handleQuestMessage($0) })
 alvr.start(handler: { handleQuestMessage($0) })
+vd.start(handler: { handleQuestMessage($0) })
 
 // Micrófono del visor: el Quest graba solo mientras hay un juego abierto (y se le vuelve a avisar si se reconecta)
 let micQueue = DispatchQueue(label: "mic.estado")
 var micSent: Bool? = nil
 native.onConnect = { [prev = native.onConnect] in AdaptiveRelease.shared.reset(); prev?(); micQueue.async { micSent = nil } }
-atexit { alvr.stop(); VRRecorder.shared.stopSync(); MicOut.shared.restoreDefaultInput() }
+atexit { alvr.stop(); vd.stop(); VRRecorder.shared.stopSync(); MicOut.shared.restoreDefaultInput() }
 signal(SIGTERM, SIG_IGN)
 signal(SIGINT, SIG_IGN)
 let shutdownQueue = DispatchQueue(label: "vr.shutdown", qos: .userInitiated)
@@ -11782,6 +12061,7 @@ let handleShutdownSignal: @Sendable () -> Void = {
     shuttingDown = true
     MicOut.shared.restoreDefaultInput()
     alvr.stop()
+    vd.stop()
     VRRecorder.shared.stopSync()
     _exit(0)
 }
@@ -11798,8 +12078,10 @@ micTimer.setEventHandler {
     VRRecorder.shared.onGameActive(shared.gameActive)
     VRRecorder.shared.tick()
     alvr.pollCommandFile()
+    vd.pollCommandFile()
+    Foveator.vdFoveationActive = vd.isConnected && !native.isConnected
     let in2D = renderer.lobby?.mode2D == true
-    let anyHeadset = native.isConnected || alvr.isConnected
+    let anyHeadset = native.isConnected || alvr.isConnected || vd.isConnected
     let wantGameMic = MicOut.isEnabled && anyHeadset && shared.gameActive && !in2D
     let wantAnyMic = (MicOut.isEnabled || VRRecorder.shared.wantsMicAudio) && anyHeadset && shared.gameActive && !in2D
     MicOut.shared.setSessionActive(wantGameMic)
@@ -11845,7 +12127,7 @@ let t0 = DispatchTime.now().uptimeNanoseconds
 let timer = DispatchSource.makeTimerSource(flags: .strict, queue: renderQueue)
 timer.schedule(deadline: .now(), repeating: .nanoseconds(1_000_000_000 / FPS), leeway: .microseconds(500))
 timer.setEventHandler {
-    guard link.isConnected || native.isConnected || alvr.isConnected else { return }
+    guard link.isConnected || native.isConnected || alvr.isConnected || vd.isConnected else { return }
     // Ventana 2D del Quest: no hay visor que dibujar, solo la lista y el escritorio
     if native.isConnected, let l = renderer.lobby, l.mode2D || l.uiInHeadset {
         l.tick2D(gameActive: shared.gameActive)

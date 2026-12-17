@@ -106,4 +106,23 @@ final class VRControlsTests: XCTestCase {
         XCTAssertEqual(nativeTuned.eyeH, 1920)
         XCTAssertEqual(nativeTuned.fps, 72)
     }
+
+    @MainActor
+    func testVirtualDesktopDefaultsAndPersistence() throws {
+        let suiteName = "com.zagrios.obelisk.tests.vd.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let library = FileManager.default.temporaryDirectory.appendingPathComponent(suiteName)
+        let locations = ObeliskLocations.of(library: library)
+
+        let vr = VRModel(locations: locations, defaults: defaults, isBaseAppleSilicon: true)
+        XCTAssertFalse(vr.vdEnabled)
+        XCTAssertFalse(vr.vdConnected)
+
+        vr.vdEnabled = true
+        XCTAssertEqual(defaults.object(forKey: "obelisk.vr.vd.enabled") as? Bool, true)
+
+        let reloaded = VRModel(locations: locations, defaults: defaults, isBaseAppleSilicon: true)
+        XCTAssertTrue(reloaded.vdEnabled)
+    }
 }

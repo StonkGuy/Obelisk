@@ -1675,6 +1675,79 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
+                ObeliskRow(title: "Virtual Desktop Bridge") {
+                    SymbolTile(
+                        name: "desktopcomputer.and.arrow.down",
+                        colors: vr.vdConnected ? TileColors.green : (vr.vdEnabled ? TileColors.blue : TileColors.graphite)
+                    )
+                } detail: {
+                    Text(vr.vdConnected
+                         ? "Connected: \(vr.vdDisplayName) (\(vr.vdPeerIP))"
+                         : "Native zero-OpenSSL LAN host for Quest, Pico, and Vive XR via the official Virtual Desktop headset app.")
+                } accessory: {
+                    Toggle("Virtual Desktop Bridge",
+                           isOn: Binding(get: { vr.vdEnabled }, set: { vr.vdEnabled = $0 }))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .pointerCursor()
+                        .accessibilityIdentifier("vr-vd-toggle")
+                }
+
+                if vr.vdEnabled {
+                    ObeliskCardDivider()
+
+                    ObeliskRow(title: "Virtual Desktop Status") {
+                        SymbolTile(
+                            name: vr.vdConnected ? "checkmark.circle.fill" : (vr.vdError != nil ? "exclamationmark.triangle.fill" : "waveform.path.ecg"),
+                            colors: vr.vdConnected ? TileColors.green : (vr.vdError != nil ? TileColors.gold : TileColors.blue)
+                        )
+                    } detail: {
+                        if vr.vdConnected {
+                            let encLabel = vr.vdEncrypted ? "AES-256" : "LAN"
+                            let codecLabel = vr.vdCodec.isEmpty ? "HEVC" : vr.vdCodec.uppercased()
+                            Text("Streaming SBS \(vr.eye * 2)x\(vr.eyeH) @ \(vr.fps) Hz (\(codecLabel), \(encLabel), VD Foveation) to \(vr.vdPeerIP). Launch VRChat above whenever you're ready.")
+                        } else if let err = vr.vdError, !err.isEmpty {
+                            Text(err)
+                                .foregroundStyle(.orange)
+                        } else if !vr.vdStreamerInstalled {
+                            Text("Install Virtual Desktop Streamer.app in Applications once so Obelisk can advertise on UDP 38810.")
+                        } else if vr.vdPairing {
+                            Text("Pairing armed — select this Mac from the Virtual Desktop Computers tab on your headset.")
+                        } else {
+                            Text("Listening on UDP 38810 / TCP 38810-38813 for Virtual Desktop headsets on your LAN…")
+                        }
+                    } accessory: {
+                        HStack(spacing: 8) {
+                            if vr.vdConnected {
+                                GlassCapsuleButton(
+                                    title: "Disconnect",
+                                    systemImage: "xmark.circle",
+                                    identifier: "vr-vd-disconnect"
+                                ) {
+                                    vr.vdDisconnect()
+                                }
+                            } else if !vr.isRunning {
+                                AccentCapsuleButton(
+                                    title: "Start Server",
+                                    identifier: "vr-vd-start-server"
+                                ) {
+                                    vr.startServer()
+                                }
+                            } else if !vr.vdPairing {
+                                GlassCapsuleButton(
+                                    title: "Pair New Headset",
+                                    systemImage: "link.badge.plus",
+                                    identifier: "vr-vd-pair"
+                                ) {
+                                    vr.vdStartPairing()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                ObeliskCardDivider()
+
                 ObeliskRow(title: L10n.string("ui.vr.runtime.bundled")) {
                     SymbolTile(
                         name: bundledReady ? "checkmark.seal.fill" : "exclamationmark.triangle.fill",
