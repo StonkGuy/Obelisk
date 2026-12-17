@@ -1651,7 +1651,9 @@ final class VRModel {
         let initialNative = Self.nativeResolution(forModel: savedModel)?.resolution ?? VREyeResolution(width: 1832, height: 1920)
         let userChoseEye = defaults.bool(forKey: Keys.userChoseEyeResolution)
         let rawPreset = VRQualityPreset(rawValue: defaults.string(forKey: Keys.preset) ?? "")
-        let useBaseDefaults = baseSilicon && !userChoseEye && (rawPreset == nil || rawPreset == .custom)
+        let storedEye = defaults.integer(forKey: Keys.eye)
+        let storedEyeH = defaults.integer(forKey: Keys.eyeH)
+        let useBaseDefaults = baseSilicon && !userChoseEye && storedEye == 0 && (rawPreset == nil || rawPreset == .custom)
         let savedPreset: VRQualityPreset
         if useBaseDefaults {
             savedPreset = .custom
@@ -1665,8 +1667,6 @@ final class VRModel {
         } else {
             defaultParams = savedPreset.parameters(native: initialNative) ?? (initialNative.width, initialNative.height, 90, 150, .off)
         }
-        let storedEye = defaults.integer(forKey: Keys.eye)
-        let storedEyeH = defaults.integer(forKey: Keys.eyeH)
         if userChoseEye && storedEye > 0 {
             eye = storedEye
             eyeH = storedEyeH > 0 ? storedEyeH : storedEye

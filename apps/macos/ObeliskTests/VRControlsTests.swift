@@ -99,5 +99,11 @@ final class VRControlsTests: XCTestCase {
         let nativeRelaunched = VRModel(locations: locations, defaults: defaults, isBaseAppleSilicon: true)
         XCTAssertEqual(nativeRelaunched.eye, 1832)
         XCTAssertEqual(nativeRelaunched.eyeH, 1920)
+
+        nativeRelaunched.fps = 72
+        let nativeTuned = VRModel(locations: locations, defaults: defaults, isBaseAppleSilicon: true)
+        XCTAssertEqual(nativeTuned.eye, 1832)
+        XCTAssertEqual(nativeTuned.eyeH, 1920)
+        XCTAssertEqual(nativeTuned.fps, 72)
     }
 }
