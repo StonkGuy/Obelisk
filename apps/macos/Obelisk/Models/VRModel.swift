@@ -82,6 +82,9 @@ enum VRAudioRouting: String, CaseIterable, Identifiable, Sendable {
 enum VRFoveation: String, CaseIterable, Identifiable, Sendable {
     case off, light, medium, strong
 
+    /// Balanced foveation profile (level 2, activates fp16 sbs_bin_fov_nv12).
+    static let balanced: VRFoveation = .medium
+
     var id: String { rawValue }
 
     var title: String {
@@ -908,6 +911,7 @@ final class VRModel {
         VREyeResolution(width: 1024, height: 1024),
         VREyeResolution(width: 1280, height: 1280),
         VREyeResolution(width: 1440, height: 1440),
+        VREyeResolution(width: 1440, height: 1584),
         VREyeResolution(width: 1440, height: 1600),
         VREyeResolution(width: 1536, height: 1536),
         VREyeResolution(width: 1800, height: 1920),
@@ -1631,18 +1635,36 @@ final class VRModel {
     }
 
     var dataDirectory: URL { URL(fileURLWithPath: locations.vrData) }
+    private let isBaseAppleSilicon: Bool
 
-    init(locations: ObeliskLocations = .live, defaults: UserDefaults = .standard) {
+    init(
+        locations: ObeliskLocations = .live,
+        defaults: UserDefaults = .standard,
+        isBaseAppleSilicon: Bool? = nil
+    ) {
         self.locations = locations
         self.defaults = defaults
+        let baseSilicon = isBaseAppleSilicon ?? MacHardware.current.isBaseAppleSilicon
+        self.isBaseAppleSilicon = baseSilicon
         let savedModel = defaults.string(forKey: Keys.lastDetectedHeadsetModel) ?? ""
         detectedHeadsetModel = savedModel
         let initialNative = Self.nativeResolution(forModel: savedModel)?.resolution ?? VREyeResolution(width: 1832, height: 1920)
         let userChoseEye = defaults.bool(forKey: Keys.userChoseEyeResolution)
         let rawPreset = VRQualityPreset(rawValue: defaults.string(forKey: Keys.preset) ?? "")
-        let savedPreset: VRQualityPreset = userChoseEye ? (rawPreset ?? .native) : .native
+        let useBaseDefaults = baseSilicon && !userChoseEye && rawPreset == nil
+        let savedPreset: VRQualityPreset
+        if useBaseDefaults {
+            savedPreset = .custom
+        } else {
+            savedPreset = userChoseEye ? (rawPreset ?? .native) : .native
+        }
         preset = savedPreset
-        let defaultParams = savedPreset.parameters(native: initialNative) ?? (initialNative.width, initialNative.height, 90, 150, .off)
+        let defaultParams: (eye: Int, eyeH: Int, fps: Int, mbps: Int, foveation: VRFoveation)
+        if useBaseDefaults {
+            defaultParams = (1440, 1584, 72, 80, .balanced)
+        } else {
+            defaultParams = savedPreset.parameters(native: initialNative) ?? (initialNative.width, initialNative.height, 90, 150, .off)
+        }
         let storedEye = defaults.integer(forKey: Keys.eye)
         let storedEyeH = defaults.integer(forKey: Keys.eyeH)
         if userChoseEye && storedEye > 0 {
@@ -1666,7 +1688,7 @@ final class VRModel {
         audioRouting = VRAudioRouting(rawValue: defaults.string(forKey: Keys.audioRouting) ?? "") ?? .quest
         cableOnly = defaults.bool(forKey: Keys.cableOnly)
         showHeadsetHud = defaults.bool(forKey: Keys.showHeadsetHud)
-        hideDesktopWindowInVR = defaults.bool(forKey: Keys.hideDesktopWindowInVR)
+        hideDesktopWindowInVR = defaults.object(forKey: Keys.hideDesktopWindowInVR) as? Bool ?? baseSilicon
         faceTrackingOSC = defaults.object(forKey: Keys.faceTrackingOSC) as? Bool ?? true
         slimeVRFeeder = defaults.object(forKey: Keys.slimeVRFeeder) as? Bool
             ?? FileManager.default.fileExists(atPath: "/Applications/SlimeVR.app")
@@ -3318,7 +3340,7 @@ final class VRModel {
             defaults.set(pretty, forKey: Keys.lastDetectedHeadsetModel)
         }
         let userChose = defaults.bool(forKey: Keys.userChoseEyeResolution)
-        guard !userChose || preset == .native else { return }
+        guard preset == .native || (!userChose && !isBaseAppleSilicon) else { return }
         if eye != native.resolution.width || eyeH != native.resolution.height {
             applyingPreset = true
             eye = native.resolution.width

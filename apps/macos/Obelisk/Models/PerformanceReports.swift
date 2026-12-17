@@ -86,6 +86,26 @@ struct MacHardware: Equatable {
     /// As `27.0`, or `27.0.1` once patched.
     let macOSVersion: String
 
+    /// True on base Apple Silicon M1/M2/M3 chips (non-Pro/Max/Ultra, <= 12 GPU cores).
+    var isBaseAppleSilicon: Bool {
+        Self.isBaseAppleSilicon(chip: chip, gpuCores: gpuCores)
+    }
+
+    static func isBaseAppleSilicon(chip: String, gpuCores: Int?) -> Bool {
+        let lower = chip.lowercased()
+        if lower.contains("pro") || lower.contains("max") || lower.contains("ultra") {
+            return false
+        }
+        if lower.contains("apple m1") || lower.contains("apple m2") || lower.contains("apple m3") {
+            if let cores = gpuCores, cores > 12 { return false }
+            return true
+        }
+        if lower.contains("apple"), let cores = gpuCores, cores > 0 {
+            return cores <= 10
+        }
+        return false
+    }
+
     static let current: MacHardware = {
         let version = ProcessInfo.processInfo.operatingSystemVersion
         return MacHardware(

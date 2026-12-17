@@ -2678,14 +2678,15 @@ final class Encoder {
             set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel, quiet: true)
         }
         set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
-        // Solo priorizar velocidad sobre calidad a tasas bajas; a tasas altas (>=80 Mbps) Apple Silicon codifica en ~2-3 ms con mucha más nitidez
-        set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, BITRATE < 80_000_000 ? kCFBooleanTrue : kCFBooleanFalse, quiet: true)
+        set(kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: 0), quiet: true)
+        let qualityEncode = env["VR_QUALITY_ENCODE"] == "1"
+        set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, qualityEncode ? kCFBooleanFalse : kCFBooleanTrue, quiet: true)
         set(kVTCompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse, quiet: true)
         set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: BITRATE))
         let burstBytesPerSec = max(2_000_000, Int(Double(BITRATE) / 8.0 * 1.25))
         set(kVTCompressionPropertyKey_DataRateLimits, [NSNumber(value: burstBytesPerSec), NSNumber(value: 1)] as CFArray, quiet: true)
         set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: FPS))
-        set(kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: FPS * 2))
+        set(kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: FPS * 5))
         // Enable VideoToolbox Long-Term Reference (LTR) when low-latency rate control is active
         // so UDP packet loss past FEC recovers with a small P-frame instead of a huge IDR spike.
         ltrEnabled = ll && set(kVTCompressionPropertyKey_EnableLTR, kCFBooleanTrue, quiet: true)

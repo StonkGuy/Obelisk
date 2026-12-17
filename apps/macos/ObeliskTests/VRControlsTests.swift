@@ -29,4 +29,45 @@ final class VRControlsTests: XCTestCase {
             XCTAssertEqual(VRModel(locations: locations, defaults: defaults).spaceDragMode, binding)
         }
     }
+
+    func testBaseAppleSiliconDetection() {
+        XCTAssertTrue(MacHardware.isBaseAppleSilicon(chip: "Apple M1", gpuCores: 8))
+        XCTAssertTrue(MacHardware.isBaseAppleSilicon(chip: "Apple M2", gpuCores: 10))
+        XCTAssertTrue(MacHardware.isBaseAppleSilicon(chip: "Apple M3", gpuCores: 10))
+        XCTAssertFalse(MacHardware.isBaseAppleSilicon(chip: "Apple M2 Pro", gpuCores: 19))
+        XCTAssertFalse(MacHardware.isBaseAppleSilicon(chip: "Apple M2 Max", gpuCores: 38))
+        XCTAssertFalse(MacHardware.isBaseAppleSilicon(chip: "Apple M3 Ultra", gpuCores: 80))
+        XCTAssertFalse(MacHardware.isBaseAppleSilicon(chip: "Intel Core i9", gpuCores: nil))
+    }
+
+    @MainActor
+    func testBaseAppleSiliconAndProVRDefaults() throws {
+        let baseName = "com.zagrios.obelisk.tests.vr-base.\(UUID().uuidString)"
+        let baseDefaults = try XCTUnwrap(UserDefaults(suiteName: baseName))
+        defer { baseDefaults.removePersistentDomain(forName: baseName) }
+        let baseLib = FileManager.default.temporaryDirectory.appendingPathComponent(baseName)
+        let baseVR = VRModel(locations: ObeliskLocations.of(library: baseLib), defaults: baseDefaults, isBaseAppleSilicon: true)
+        XCTAssertEqual(baseVR.eye, 1440)
+        XCTAssertEqual(baseVR.eyeH, 1584)
+        XCTAssertEqual(baseVR.fps, 72)
+        XCTAssertEqual(baseVR.mbps, 80)
+        XCTAssertEqual(baseVR.foveation, .balanced)
+        XCTAssertTrue(baseVR.hideDesktopWindowInVR)
+
+        baseVR.hideDesktopWindowInVR = false
+        let reloadedBase = VRModel(locations: ObeliskLocations.of(library: baseLib), defaults: baseDefaults, isBaseAppleSilicon: true)
+        XCTAssertFalse(reloadedBase.hideDesktopWindowInVR)
+
+        let proName = "com.zagrios.obelisk.tests.vr-pro.\(UUID().uuidString)"
+        let proDefaults = try XCTUnwrap(UserDefaults(suiteName: proName))
+        defer { proDefaults.removePersistentDomain(forName: proName) }
+        let proLib = FileManager.default.temporaryDirectory.appendingPathComponent(proName)
+        let proVR = VRModel(locations: ObeliskLocations.of(library: proLib), defaults: proDefaults, isBaseAppleSilicon: false)
+        XCTAssertEqual(proVR.eye, 1832)
+        XCTAssertEqual(proVR.eyeH, 1920)
+        XCTAssertEqual(proVR.fps, 90)
+        XCTAssertEqual(proVR.mbps, 150)
+        XCTAssertEqual(proVR.foveation, .off)
+        XCTAssertFalse(proVR.hideDesktopWindowInVR)
+    }
 }
