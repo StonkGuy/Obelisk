@@ -1134,8 +1134,8 @@ final class AdaptiveRelease: @unchecked Sendable {
     static let minSamples = 3
     static let baseMarginNs: UInt64 = 2_000_000
     static let minThrottleNs: UInt64 = 4_000_000
-    static let maxThrottleNs: UInt64 = 90_000_000
-    static let maxHoldNs: UInt64 = 100_000_000
+    static let maxThrottleNs: UInt64 = 16_000_000
+    static let maxHoldNs: UInt64 = 16_000_000
     static let idleResetNs: UInt64 = 500_000_000
     static let baseProbeAfter: UInt32 = 8
     static let maxProbeAfter: UInt32 = 64
@@ -1171,6 +1171,7 @@ final class AdaptiveRelease: @unchecked Sendable {
     private var rel = [Rel](repeating: Rel(), count: 16)
     private var cpu = RingWindow()
     private var gpu = RingWindow()
+    private var hostWarp = RingWindow()
     private var inPeriod = RingWindow()
     private var encPeriod = RingWindow()
     private var encDur = RingWindow()
@@ -1194,6 +1195,7 @@ final class AdaptiveRelease: @unchecked Sendable {
         rel = [Rel](repeating: Rel(), count: rel.count)
         cpu = RingWindow()
         gpu = RingWindow()
+        hostWarp = RingWindow()
         inPeriod = RingWindow()
         encPeriod = RingWindow()
         encDur = RingWindow()
@@ -1218,7 +1220,7 @@ final class AdaptiveRelease: @unchecked Sendable {
         }
     }
 
-    func frame(id: UInt64, submit: UInt64, copied: UInt64) {
+    func frame(id: UInt64, submit: UInt64, copied: UInt64, hostGpuNs: UInt64 = 0) {
         lock.lock(); defer { lock.unlock() }
         guard copied >= submit else { return }
         if hasFrameT && copied > lastFrameT && (copied - lastFrameT) >= Self.idleResetNs {
@@ -1235,6 +1237,7 @@ final class AdaptiveRelease: @unchecked Sendable {
             }
             let g = lastCopied != 0 ? (copied >= max(submit, lastCopied) ? copied - max(submit, lastCopied) : 0) : (copied - submit)
             gpu.push(g)
+            hostWarp.push(hostGpuNs > 0 ? hostGpuNs : (copied - submit))
             lastId = id
             lastCopied = copied
         }
@@ -1273,16 +1276,13 @@ final class AdaptiveRelease: @unchecked Sendable {
 
         if throttle == 0 {
             if supPressure < Self.supTrigger { return }
-            let inP = inPeriod.n >= Self.minSamples ? inPeriod.median() : 0
-            var base: UInt64 = 16_000_000
+            var base: UInt64 = Self.minThrottleNs
             if encDur.n > 0 {
                 base = max(encDur.n >= Self.minSamples ? encDur.median() : 0, lastEncDur)
             } else if encPeriod.n >= Self.minSamples {
-                base = max(encPeriod.median(), lastEncPeriod)
-            } else if inP > 0 {
-                base = inP
-            } else if cpu.n >= Self.minSamples && gpu.n >= Self.minSamples {
-                base = cpu.median() + gpu.median()
+                base = min(Self.maxThrottleNs, max(encPeriod.median(), lastEncPeriod))
+            } else if hostWarp.n >= Self.minSamples {
+                base = hostWarp.median()
             }
             let step = max(Self.baseMarginNs, base / 6)
             throttle = min(Self.maxThrottleNs, max(Self.minThrottleNs, base + step))
@@ -1309,8 +1309,10 @@ final class AdaptiveRelease: @unchecked Sendable {
                 let e = max(encDur.n >= Self.minSamples ? encDur.median() : 0, lastEncDur)
                 target = max(target, e + Self.baseMarginNs)
             } else if encPeriod.n >= Self.minSamples {
-                let e = max(encPeriod.median(), lastEncPeriod)
+                let e = min(Self.maxThrottleNs, max(encPeriod.median(), lastEncPeriod))
                 target = max(target, e + Self.baseMarginNs)
+            } else if hostWarp.n >= Self.minSamples {
+                target = max(target, hostWarp.median() + Self.baseMarginNs)
             }
             throttle = min(Self.maxThrottleNs, target)
             lastBackoffT = t; hasBackoffT = true; supPressure = 0.5
@@ -1360,7 +1362,7 @@ final class AdaptiveRelease: @unchecked Sendable {
     private func releaseTimeLocked(issued: UInt64) -> UInt64 {
         var target: UInt64 = 0
         if gpuBoundLocked() {
-            let c = cpu.median(), g = gpu.median()
+            let c = cpu.median(), g = hostWarp.median()
             var done = lastCopied
             if issued > lastId {
                 let span = UInt64(rel.count)
@@ -1386,10 +1388,10 @@ final class AdaptiveRelease: @unchecked Sendable {
     }
 
     private func gpuBoundLocked() -> Bool {
-        cpu.n >= Self.minSamples && gpu.n >= Self.minSamples && lastCopied != 0 &&
-            gpu.median() > cpu.median() + marginLocked()
+        cpu.n >= Self.minSamples && hostWarp.n >= Self.minSamples && lastCopied != 0 &&
+            hostWarp.median() > cpu.median() + marginLocked()
     }
-    private func marginLocked() -> UInt64 { Self.baseMarginNs + (cpu.spread() + gpu.spread()) / 2 }
+    private func marginLocked() -> UInt64 { Self.baseMarginNs + (cpu.spread() + hostWarp.spread()) / 2 }
 
     var gpuBound: Bool { lock.lock(); defer { lock.unlock() }; return gpuBoundLocked() }
     var cpuNs: UInt64 { lock.lock(); defer { lock.unlock() }; return cpu.n >= Self.minSamples ? cpu.median() : 0 }
@@ -3347,6 +3349,10 @@ final class GameLink {
     private let encodeQueue = DispatchQueue(label: "game-encode", qos: .userInteractive)
     private let releaseQueue = DispatchQueue(label: "game-slot-release", qos: .userInteractive)
     private func scheduleSlotRelease(_ free: SlotRelease) {
+        if shared.inFlightCount == 0 {
+            free.fire()
+            return
+        }
         let holdNs = AdaptiveRelease.shared.recommendedHoldNs(now: DispatchTime.now().uptimeNanoseconds)
         if holdNs > 200_000 {
             releaseQueue.asyncAfter(deadline: .now() + .nanoseconds(Int(holdNs))) {
@@ -3704,6 +3710,8 @@ final class GameLink {
                 gpuTex = list.count == 3 ? list : []
                 gpuTexSync = list.count == 3 ? syncList : []
                 lastWaitVal = [0, 0, 0]
+                let allSynced = gpuTex.count == 3 && gpuTexSync.allSatisfy { $0 != nil }
+                h[11] = allSynced ? 1 : 0   // gpuFlags: GPU_FLAG_SHARED_EVENT
                 h[6] = gen   // reserved[1]
                 OSMemoryBarrier()
                 h[5] = gpuTex.isEmpty ? 0x4c494146 : 0x31555047   // reserved[0]: «FAIL» o «GPU1»
@@ -3902,7 +3910,8 @@ final class GameLink {
         let complete: (Bool, Double) -> Void = { [weak self] gpuOk, gpuMs in
             guard gpuOk else { sh.endFrame(); return }
             let copiedNs = DispatchTime.now().uptimeNanoseconds
-            AdaptiveRelease.shared.frame(id: UInt64(poseId), submit: start, copied: copiedNs)
+            let hostNs = gpuMs > 0 ? UInt64(gpuMs * 1_000_000) : (copiedNs >= start ? copiedNs - start : 0)
+            AdaptiveRelease.shared.frame(id: UInt64(poseId), submit: start, copied: copiedNs, hostGpuNs: hostNs)
             Perf.shared.addMac(Double(copiedNs - start) / 1e6)
             if gpuMs > 0 { Perf.shared.addMacGpu(gpuMs) }
             self?.hold(pb, poseId, sgsr: useHeadsetUpscale)
