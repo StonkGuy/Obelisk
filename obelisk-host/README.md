@@ -1,6 +1,6 @@
-# ObeliskHost (Stage B2 Unified arm64 Metal Host)
+# ObeliskHost (Unified arm64 Metal Host)
 
-`ObeliskHost` is the native Apple Silicon (`arm64`) host foundation for Obelisk's Stage B2 architecture.
+`ObeliskHost` is the native Apple Silicon (`arm64`) host foundation for Obelisk's unified native host architecture.
 
 ## Architectural Boundary
 

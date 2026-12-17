@@ -27,6 +27,8 @@
 </div>
 
 > **Fork notice:** **Obelisk FX** is an independent community fork of [Zagrios/Obelisk](https://github.com/Zagrios/Obelisk) (all credit for Obelisk and Voile goes to Zagrios and the project's contributors). Please report any bugs, crashes, or questions about Obelisk FX on **[SpecialOperations/Obelisk/issues](https://github.com/SpecialOperations/Obelisk/issues)** rather than to the upstream maintainer or upstream Discord.
+>
+> **Performance fork (`StonkGuy/Obelisk`):** This repository adds unified native arm64 Metal host (`ObeliskHost`), VR renderer zero-copy IOSurface / `MTLSharedEvent` streaming, and OpenXR bridge improvements paired with companion forks ([StonkGuy/voile-lkd](https://github.com/StonkGuy/voile-lkd), [StonkGuy/neptune](https://github.com/StonkGuy/neptune), and [`StonkGuy/dxmt` (`dxmt-native`)](https://github.com/StonkGuy/dxmt/tree/dxmt-native)), licensed under GPL-3.0. Please report issues specific to this fork at **[StonkGuy/Obelisk/issues](https://github.com/StonkGuy/Obelisk/issues)**.
 
 <p align="center">
   <a href="https://github.com/SpecialOperations/Obelisk"><img src="assets/readme/macbook.png" alt="Obelisk FX's Home on a MacBook Pro: Rocket League, the recently played games and the games installed on this Mac" width="800"></a>
