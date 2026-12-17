@@ -852,7 +852,7 @@ fn guest_environment(config: &Config) -> Vec<(String, String)> {
     // WINE_GL_FRAME_LOCK, which reads a value under 20 as a divisor.
     // In low-latency mode without FrameGen, avoid forcing NPT_WSD_PACING=latch
     // so pacing ack stays decoupled from buffer release.
-    let force_latch = !(config.settings.low_latency && !config.settings.metalfx_framegen);
+    let force_latch = !config.settings.low_latency || config.settings.metalfx_framegen;
     let frame_cap = resolved_frame_cap(config)
         .into_iter()
         .flat_map(move |cap| {

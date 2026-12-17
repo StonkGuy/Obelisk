@@ -3956,8 +3956,9 @@ final class GameLink {
                 gpuTex = list.count == 3 ? list : []
                 gpuTexSync = list.count == 3 ? syncList : []
                 lastWaitVal = [0, 0, 0]
-                let allSynced = gpuTex.count == 3 && gpuTexSync.allSatisfy { $0 != nil }
-                h[11] = allSynced ? 1 : 0   // gpuFlags: GPU_FLAG_SHARED_EVENT
+                // Keep GPU_FLAG_SHARED_EVENT disabled until questvrbridge_openxr.c exports
+                // g_gpuFence's own MTLSharedEvent Mach port to NeptuneShare.
+                h[11] = 0   // gpuFlags: GPU_FLAG_SHARED_EVENT
                 h[6] = gen   // reserved[1]
                 OSMemoryBarrier()
                 h[5] = gpuTex.isEmpty ? 0x4c494146 : 0x31555047   // reserved[0]: «FAIL» o «GPU1»
@@ -4796,13 +4797,13 @@ final class AudioTap {
     private func cachedWineProcesses() -> [AudioObjectID] {
         procCacheLock.lock()
         let needRefresh = wineProcsDirty || !procListenerInstalled
+        if needRefresh { wineProcsDirty = false }
         let existing = cachedWineProcs
         procCacheLock.unlock()
         guard needRefresh else { return existing }
         let updated = wineProcesses()
         procCacheLock.lock()
         cachedWineProcs = updated
-        wineProcsDirty = false
         procCacheLock.unlock()
         return updated
     }
@@ -4810,13 +4811,13 @@ final class AudioTap {
     private func cachedSelfAudioProcesses() -> [AudioObjectID] {
         procCacheLock.lock()
         let needRefresh = selfProcsDirty || !procListenerInstalled
+        if needRefresh { selfProcsDirty = false }
         let existing = cachedSelfProcs
         procCacheLock.unlock()
         guard needRefresh else { return existing }
         let updated = selfAudioProcesses()
         procCacheLock.lock()
         cachedSelfProcs = updated
-        selfProcsDirty = false
         procCacheLock.unlock()
         return updated
     }

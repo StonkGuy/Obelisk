@@ -801,7 +801,6 @@ static ID3D11DeviceContext4 *g_gpuCtx4;
 static HANDLE g_gpuFenceEvt[SHM_SLOTS];
 static uint64_t g_gpuFenceVal;
 static uint64_t g_gpuWaitVal[SHM_SLOTS];
-static int g_gpuSyncEvent;
 static int g_gpuPending[SHM_SLOTS];
 static uint32_t g_gpuPose[SHM_SLOTS], g_gpuNq[SHM_SLOTS];   /* (paneles flotantes en el lugar, tipo 13) */
 static uint32_t g_gpuW, g_gpuH, g_gpuGen; static DXGI_FORMAT g_gpuFmt;   /* (g_gpuW/H: lo que entra en las texturas por ojo) */
@@ -830,13 +829,13 @@ static void gpu_release(void) {
         if (g_gpuPending[i] && g_shm) { MemoryBarrier(); ((ShmHdr *)g_shm)->state[i] = 0; }
         if (g_gpuTex[i]) ID3D11Texture2D_Release(g_gpuTex[i]);
         if (g_gpuQ[i]) ID3D11Query_Release(g_gpuQ[i]);
-        if (g_gpuFenceEvt[i]) CloseHandle(g_gpuFenceEvt[i]);
-        g_gpuTex[i] = NULL; g_gpuQ[i] = NULL; g_gpuFenceEvt[i] = NULL;
+        if (g_gpuFenceEvt[i]) ResetEvent(g_gpuFenceEvt[i]);
+        g_gpuTex[i] = NULL; g_gpuQ[i] = NULL;
         g_gpuPending[i] = 0; g_gpuSubmitAt[i] = 0; g_gpuWaitVal[i] = 0;
     }
     if (g_gpuFence) ID3D11Fence_Release(g_gpuFence);
     if (g_gpuCtx4) ID3D11DeviceContext4_Release(g_gpuCtx4);
-    g_gpuFence = NULL; g_gpuCtx4 = NULL; g_gpuFenceVal = 0; g_gpuSyncEvent = 0;
+    g_gpuFence = NULL; g_gpuCtx4 = NULL; g_gpuFenceVal = 0;
     g_gpuW = g_gpuH = 0;
 }
 
@@ -915,10 +914,11 @@ static int gpu_setup(ID3D11Device *dev, uint32_t ew, uint32_t eh, DXGI_FORMAT fm
     {
         ID3D11Device5 *dev5 = NULL;
         ID3D11DeviceContext *ic = NULL;
-        if (SUCCEEDED(ID3D11Device_QueryInterface(dev, &IID_ID3D11Device5_, (void **)&dev5)) && dev5) {
-            if (FAILED(ID3D11Device5_CreateFence(dev5, 0, D3D11_FENCE_FLAG_SHARED, &IID_ID3D11Fence_, (void **)&g_gpuFence))) {
-                (void)ID3D11Device5_CreateFence(dev5, 0, D3D11_FENCE_FLAG_NONE, &IID_ID3D11Fence_, (void **)&g_gpuFence);
-            }
+        int allFenceEvts = 1;
+        for (int i = 0; i < SHM_SLOTS; i++) if (!g_gpuFenceEvt[i]) allFenceEvts = 0;
+        if (allFenceEvts && SUCCEEDED(ID3D11Device_QueryInterface(dev, &IID_ID3D11Device5_, (void **)&dev5)) && dev5) {
+            /* Pass (D3D11_FENCE_FLAG)0 rather than D3D11_FENCE_FLAG_NONE (mingw-w64 defines NONE as 0x1). */
+            (void)ID3D11Device5_CreateFence(dev5, 0, (D3D11_FENCE_FLAG)0, &IID_ID3D11Fence_, (void **)&g_gpuFence);
             ID3D11Device5_Release(dev5);
         }
         ID3D11Device_GetImmediateContext(dev, &ic);
@@ -936,7 +936,7 @@ static int gpu_setup(ID3D11Device *dev, uint32_t ew, uint32_t eh, DXGI_FORMAT fm
         HRESULT hr = ID3D11Device_CreateTexture2D(dev, &d, NULL, &g_gpuTex[i]);
         if (FAILED(hr) || !g_gpuTex[i]) { logmsg("Copia directa: no se pudo crear una textura compartida (%lx)", (unsigned long)hr); g_gpuTex[i] = NULL; gpu_release(); return 0; }
         if (g_gpuFence) {
-            g_gpuFenceEvt[i] = CreateEventW(NULL, FALSE, FALSE, NULL);
+            if (g_gpuFenceEvt[i]) ResetEvent(g_gpuFenceEvt[i]);
         } else {
             D3D11_QUERY_DESC qd; qd.Query = D3D11_QUERY_EVENT; qd.MiscFlags = 0;
             if (FAILED(ID3D11Device_CreateQuery(dev, &qd, &g_gpuQ[i]))) { logmsg("Copia directa: no se pudo crear la consulta"); gpu_release(); return 0; }
@@ -1022,8 +1022,8 @@ static int gpu_done(ID3D11DeviceContext *ctx, int i, int src) {   /* (con g_gpuL
     return 1;
 }
 
-/* Hilo liviano que vigila copias directas pendientes: usa WaitForMultipleObjects con eventos de fence
- * cuando están disponibles y evita sondeos Sleep(1) cuando NeptuneShare MTLSharedEvent está activo. */
+/* Hilo liviano que vigila copias directas pendientes: usa WaitForMultipleObjects con
+ * ID3D11Fence::SetEventOnCompletion cuando está disponible, evitando sondeos Sleep(1). */
 static DWORD WINAPI gpu_poll_thread(LPVOID arg) {
     (void)arg;
     for (;;) {
@@ -3392,8 +3392,7 @@ static void readback(Session *s, const XrCompositionLayerProjection *pl, const X
             ShmHdr *h = (ShmHdr *)g_shm;
             if (h->reserved[0] == GPU_MAGIC && h->reserved[1] == g_gpuGen) {
                 g_gpuState = 2;
-                g_gpuSyncEvent = (h->gpuFlags & GPU_FLAG_SHARED_EVENT) ? 1 : 0;
-                logmsg("Copia directa activa: el cuadro ya no sale de la GPU%s", g_gpuSyncEvent ? " (MTLSharedEvent)" : "");
+                logmsg("Copia directa activa: el cuadro ya no sale de la GPU%s", g_gpuFence ? " (ID3D11Fence)" : "");
             } else if (h->reserved[0] == GPU_FAIL || now_ns() - g_gpuAsked > 3000000000LL) {
                 g_gpuState = -1; gpu_release();
                 logmsg(h->reserved[0] == GPU_FAIL ? "La Mac no pudo abrir las texturas compartidas: sigo con la memoria compartida"
@@ -3401,9 +3400,7 @@ static void readback(Session *s, const XrCompositionLayerProjection *pl, const X
             }
         }
         if (g_gpuState == 2) {
-            if (!g_gpuSyncEvent) {
-                for (int i = 0; i < SHM_SLOTS; i++) gpu_done(s->ctx, i, 2);   /* (los que terminaron desde el cuadro anterior) */
-            }
+            for (int i = 0; i < SHM_SLOTS; i++) gpu_done(s->ctx, i, 2);   /* (los que terminaron desde el cuadro anterior) */
             ShmHdr *sh = (ShmHdr *)g_shm;
             int ss = -1;
             for (int i = 0; i < SHM_SLOTS; i++) if (!g_gpuPending[i] && InterlockedCompareExchange(&sh->state[i], 2, 0) == 0) { ss = i; break; }
@@ -3438,18 +3435,6 @@ static void readback(Session *s, const XrCompositionLayerProjection *pl, const X
             }
             g_gpuPose[ss] = pid; g_gpuEW[ss] = ew; g_gpuEH[ss] = eh;
             g_gpuCtx = s->ctx;
-            if (g_gpuSyncEvent && g_gpuFence && g_gpuCtx4) {
-                uint64_t waitVal = ++g_gpuFenceVal;
-                if (SUCCEEDED(ID3D11DeviceContext4_Signal(g_gpuCtx4, g_gpuFence, waitVal))) {
-                    ID3D11DeviceContext_Flush(s->ctx);
-                    MemoryBarrier();
-                    sh->state[ss] = 1;
-                    if (g_gpuNq[ss]) shm_notify_quads_sync(13, ss, pid, fmt_code(g_gpuFmt), ew, eh, g_gpuNq[ss], 1, waitVal);
-                    else shm_notify_sync(11, ss, pid, fmt_code(g_gpuFmt), ew, eh, 1, waitVal);
-                    g_sumMap += (now_ns() - c0) / 1e6; g_sumCopy += (now_ns() - c0) / 1e6; g_nCopy++;
-                    return;
-                }
-            }
             g_gpuPending[ss] = 1;
             g_gpuSubmitAt[ss] = now_ns();
             if (g_gpuFence && g_gpuCtx4) {
@@ -3457,7 +3442,10 @@ static void readback(Session *s, const XrCompositionLayerProjection *pl, const X
                 g_gpuWaitVal[ss] = waitVal;
                 ID3D11DeviceContext4_Signal(g_gpuCtx4, g_gpuFence, waitVal);
                 ID3D11DeviceContext_Flush(s->ctx);
-                if (g_gpuFenceEvt[ss]) ID3D11Fence_SetEventOnCompletion(g_gpuFence, waitVal, g_gpuFenceEvt[ss]);
+                if (g_gpuFenceEvt[ss]) {
+                    ResetEvent(g_gpuFenceEvt[ss]);
+                    ID3D11Fence_SetEventOnCompletion(g_gpuFence, waitVal, g_gpuFenceEvt[ss]);
+                }
             } else {
                 ID3D11DeviceContext_End(s->ctx, (ID3D11Asynchronous *)g_gpuQ[ss]);
                 ID3D11DeviceContext_Flush(s->ctx);
@@ -5805,6 +5793,7 @@ static void init_once(void) {
     }
     g_frameEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
     g_gpuEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
+    for (int i = 0; i < SHM_SLOTS; i++) g_gpuFenceEvt[i] = CreateEventW(NULL, FALSE, FALSE, NULL);
     CreateThread(NULL, 0, net_thread, NULL, 0, NULL);
     CreateThread(NULL, 0, send_thread, NULL, 0, NULL);
     CreateThread(NULL, 0, gpu_poll_thread, NULL, 0, NULL);

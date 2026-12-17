@@ -716,7 +716,7 @@ pub(crate) async fn install(
         && overlay.virgl_render_server.is_some()
         && overlay.libvirglrenderer.is_some();
     let want_dxmt_native =
-        base_dir.join("linux/graphics").is_dir() && overlay.dxmt_native.is_some();
+        want_neptune && base_dir.join("linux/graphics").is_dir() && overlay.dxmt_native.is_some();
     let want_neptune_windows =
         neptune_ok && base_dir.join("linux/windows").is_dir() && overlay.neptune_windows.is_some();
     let wine_compat = has_compatible_wine_ffmpeg(&base_dir);

@@ -164,6 +164,9 @@ xml_name=$(printf '%s' "$app_name" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e '
 # macOS turns Game Mode on for a full-screen app of the games category, unless the app says it does not support it.
 game_mode_key=
 [ "$game_mode" = off ] && game_mode_key=$'\n  <key>LSSupportsGameMode</key><false/>'
+if [ "$headless" != on ] && [ "${WSD_HEADLESS:-}" = 1 ]; then
+    headless=on
+fi
 headless_key=
 [ "$headless" = on ] && headless_key=$'\n  <key>LSUIElement</key><true/>'
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -232,9 +235,6 @@ wsd_args=(--dir "$sockets")
 [ "$metalfx_spatial" = on ] && wsd_args+=(--metalfx-spatial)
 [ "$metalfx_framegen" = on ] && wsd_args+=(--metalfx-framegen)
 [ "$voice_processing" = on ] && wsd_args+=(--voice-processing)
-if [ "$headless" != on ] && [ "${WSD_HEADLESS:-}" = 1 ]; then
-    headless=on
-fi
 if [ -z "$max_drawables" ] && [ "$low_latency" = on ]; then
     max_drawables=2
 fi

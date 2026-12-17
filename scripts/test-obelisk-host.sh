@@ -143,6 +143,15 @@ env -i PATH=/usr/bin:/bin HOME="$TMP_ROOT/userhome" TMPDIR="$TMP_ROOT" OBELISK_T
 [ "$(cat "$TMP_ROOT/wsd-env.txt")" = "1:2" ]
 grep -qx -- "--headless" "$TMP_ROOT/wsd-args.txt"
 [ "$(cat "$TMP_ROOT/vtest-env.txt")" = "1:$TMP_ROOT/userhome/Library/Caches/com.zagrios.obelisk/dxmt-cache/VRChat" ]
+
+# Verify WSD_HEADLESS=1 sets LSUIElement in Info.plist as well as --headless
+env -i PATH=/usr/bin:/bin HOME="$TMP_ROOT/userhome" TMPDIR="$TMP_ROOT" OBELISK_TEST_ROOT="$TMP_ROOT" \
+    OBELISK_APP_NAME="VRChatEnv" WSD_HEADLESS=1 \
+    /bin/bash "$LAUNCH_SH" "$MOCK_RT" "$TMP_ROOT/home" "$TMP_ROOT/install" /opt/game \
+    -- /opt/game/VRChat.exe
+[ "$(cat "$TMP_ROOT/wsd-env.txt")" = "1:unset" ]
+grep -qx -- "--headless" "$TMP_ROOT/wsd-args.txt"
+grep -q "<key>LSUIElement</key><true/>" "$TMP_ROOT/obelisk-apps/VRChatEnv/VRChatEnv.app/Contents/Info.plist"
 echo "[PASS] launch.sh HUD isolation & frame-rate forwarding"
 
 if command -v cargo >/dev/null 2>&1 && cargo --version >/dev/null 2>&1; then

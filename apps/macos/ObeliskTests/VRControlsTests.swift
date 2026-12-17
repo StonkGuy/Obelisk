@@ -70,4 +70,34 @@ final class VRControlsTests: XCTestCase {
         XCTAssertEqual(proVR.foveation, .off)
         XCTAssertFalse(proVR.hideDesktopWindowInVR)
     }
+
+    @MainActor
+    func testBaseAppleSiliconKeepsDefaultResolutionAcrossRelaunchAfterTuningControls() throws {
+        let suiteName = "com.zagrios.obelisk.tests.vr-base-relaunch.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let library = FileManager.default.temporaryDirectory.appendingPathComponent(suiteName)
+        let locations = ObeliskLocations.of(library: library)
+
+        let first = VRModel(locations: locations, defaults: defaults, isBaseAppleSilicon: true)
+        XCTAssertEqual(first.eye, 1440)
+        XCTAssertEqual(first.eyeH, 1584)
+
+        first.fps = 90
+        first.mbps = 120
+        first.foveation = .strong
+        XCTAssertEqual(first.preset, .custom)
+
+        let relaunched = VRModel(locations: locations, defaults: defaults, isBaseAppleSilicon: true)
+        XCTAssertEqual(relaunched.eye, 1440)
+        XCTAssertEqual(relaunched.eyeH, 1584)
+        XCTAssertEqual(relaunched.fps, 90)
+        XCTAssertEqual(relaunched.mbps, 120)
+        XCTAssertEqual(relaunched.foveation, .strong)
+
+        relaunched.preset = .native
+        let nativeRelaunched = VRModel(locations: locations, defaults: defaults, isBaseAppleSilicon: true)
+        XCTAssertEqual(nativeRelaunched.eye, 1832)
+        XCTAssertEqual(nativeRelaunched.eyeH, 1920)
+    }
 }
