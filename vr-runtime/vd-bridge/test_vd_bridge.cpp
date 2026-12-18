@@ -721,6 +721,39 @@ void test_e2e_bridge(const char * bridge_path)
 	}
 	check(got_idr_req, "force_key_frame -> request_idr status");
 
+	// UseSpacewarp=1 (Always) -> halfRate=true; UseSpacewarp=2 (Auto) -> halfRate=false
+	{
+		Settings sw_always;
+		sw_always.set(key_spacewarp, 1);
+		check(c_ch.send(control_message(Msg::mobile_setting_changed, sw_always.to_json())), "send UseSpacewarp=1");
+		bool got_on = false;
+		for (int i = 0; i < 8 and not got_on; ++i)
+		{
+			uint8_t tag = 0;
+			std::vector<uint8_t> body;
+			check(recv_ipc(ipc_fd, tag, body), "recv framegen on");
+			std::string s(body.begin(), body.end());
+			if (tag == 0x10 and s == "{\"type\":\"framegen\",\"on\":true}")
+				got_on = true;
+		}
+		check(got_on, "UseSpacewarp=1 emitted framegen on=true");
+
+		Settings sw_auto;
+		sw_auto.set(key_spacewarp, 2);
+		check(c_ch.send(control_message(Msg::mobile_setting_changed, sw_auto.to_json())), "send UseSpacewarp=2");
+		bool got_off = false;
+		for (int i = 0; i < 8 and not got_off; ++i)
+		{
+			uint8_t tag = 0;
+			std::vector<uint8_t> body;
+			check(recv_ipc(ipc_fd, tag, body), "recv framegen off");
+			std::string s(body.begin(), body.end());
+			if (tag == 0x10 and s == "{\"type\":\"framegen\",\"on\":false}")
+				got_off = true;
+		}
+		check(got_off, "UseSpacewarp=2 (Auto) left halfRate=false");
+	}
+
 	// Audio 44.1 kHz -> 48 kHz resampler + exact 1,152B packetizer + silence gating
 	{
 		// 2206 frames @ 44100 Hz -> 2400 frames @ 48 kHz (9600 B = 8 * 1152 + 384 B)

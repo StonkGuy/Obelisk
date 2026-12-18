@@ -84,6 +84,13 @@ void set_rt_qos()
 	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 }
 
+enum class SswMode
+{
+	headset,
+	on,
+	off,
+};
+
 struct BridgeConfig
 {
 	uint16_t ipc_port = 9112;
@@ -95,6 +102,7 @@ struct BridgeConfig
 	bool sbs = false;
 	bool pairing = false;
 	bool encrypt_local = true;
+	SswMode ssw_mode = SswMode::headset;
 	uint16_t control_port = default_control_port;
 	uint16_t data_port = default_data_port;
 	uint16_t video_port = default_video_port;
@@ -130,6 +138,16 @@ BridgeConfig parse_args(int argc, char ** argv)
 			c.bitrate_bps = uint32_t(std::clamp(atoi(next("--mbps")), 5, 400)) * 1'000'000u;
 		else if (a == "--codec")
 			c.prefer_hevc = std::string(next("--codec")) != "h264";
+		else if (a == "--ssw")
+		{
+			std::string v = next("--ssw");
+			if (v == "on")
+				c.ssw_mode = SswMode::on;
+			else if (v == "off")
+				c.ssw_mode = SswMode::off;
+			else
+				c.ssw_mode = SswMode::headset;
+		}
 		else if (a == "--sbs")
 			c.sbs = true;
 		else if (a == "--pair")
@@ -1001,6 +1019,26 @@ public:
 				}
 			}
 		}
+		else if (type == "ssw")
+		{
+			auto mode = s.string("mode").value_or("headset");
+			bool emit_fg = false, half = false;
+			int sw = 0;
+			bool conn = false;
+			{
+				std::lock_guard lk(m);
+				if (mode == "on")
+					cfg.ssw_mode = SswMode::on;
+				else if (mode == "off")
+					cfg.ssw_mode = SswMode::off;
+				else
+					cfg.ssw_mode = SswMode::headset;
+				conn = is_connected.load(std::memory_order_acquire);
+				update_spacewarp_locked(conn, emit_fg, half, sw);
+			}
+			if (emit_fg)
+				emit_spacewarp_state(conn, half, sw);
+		}
 		else if (type == "reconfigure")
 		{
 			bool changed = false;
@@ -1083,6 +1121,8 @@ private:
 	std::string hmd_title = "Virtual Desktop Headset";
 	bool headset_hevc = true;
 	std::atomic<bool> use_annexb{true};
+	int current_spacewarp = 0;
+	bool last_ssw_half_rate = false;
 	float ipd = default_ipd_m;
 	std::array<FovRad, 2> fov = kDefaultFov;
 	std::array<FovPort, 2> fov_ports{to_fov_port(kDefaultFov[0]), to_fov_port(kDefaultFov[1])};
@@ -1629,6 +1669,8 @@ private:
 		std::string name, ip, codec_str;
 		VideoFormat vf;
 		uint32_t ew = 0, eh = 0;
+		bool emit_fg = false, half = false;
+		int sw = 0;
 		{
 			std::lock_guard lk(m);
 			now = have_mobile and ch[control] and ch[data] and ch[video];
@@ -1639,6 +1681,7 @@ private:
 			eh = cfg.eye_h;
 			vf = current_video_format();
 			codec_str = vf.codec == VideoCodec::hevc ? "hevc" : "h264";
+			update_spacewarp_locked(now, emit_fg, half, sw);
 		}
 		bool was = is_connected.exchange(now);
 		if (now and not was)
@@ -1656,15 +1699,23 @@ private:
 			char status[512];
 			snprintf(status, sizeof status,
 			         "{\"event\":\"connected\",\"displayName\":\"%s\",\"ip\":\"%s\","
-			         "\"eyeW\":%u,\"eyeH\":%u,\"fps\":%u,\"codec\":\"%s\",\"encrypted\":%s}",
+			         "\"eyeW\":%u,\"eyeH\":%u,\"fps\":%u,\"codec\":\"%s\",\"encrypted\":%s,"
+			         "\"spacewarp\":%d,\"halfRate\":%s}",
 			         json_escape(name).c_str(), json_escape(ip).c_str(),
 			         ew, eh, cfg.fps, codec_str.c_str(),
-			         (cfg.encrypt_local and discovery_key) ? "true" : "false");
+			         (cfg.encrypt_local and discovery_key) ? "true" : "false",
+			         sw, half ? "true" : "false");
 			ipc.send_status(status);
+			if (emit_fg)
+				emit_spacewarp_state(false, half, sw);
 			idr_requested_count.fetch_add(1, std::memory_order_relaxed);
 			ipc.send_status("{\"event\":\"idr\"}");
 		}
-		else if (was and not now)
+		else if (emit_fg)
+		{
+			emit_spacewarp_state(false, half, sw);
+		}
+		if (was and not now)
 		{
 			audio_epoch.fetch_add(1, std::memory_order_relaxed);
 			{
@@ -1782,9 +1833,42 @@ private:
 			apply_mobile();
 	}
 
+	void update_spacewarp_locked(bool connected_now, bool & emit_fg, bool & out_half, int & out_sw)
+	{
+		int sw = int(mobile.number(key_spacewarp).value_or(user.number(key_spacewarp).value_or(0.0)));
+		bool half = false;
+		if (cfg.ssw_mode == SswMode::on)
+			half = true;
+		else if (cfg.ssw_mode == SswMode::off)
+			half = false;
+		else
+			half = (sw == 1);
+		if (not connected_now)
+			half = false;
+		current_spacewarp = sw;
+		out_sw = sw;
+		out_half = half;
+		emit_fg = (half != last_ssw_half_rate);
+		last_ssw_half_rate = half;
+	}
+
+	void emit_spacewarp_state(bool emit_status, bool half, int sw)
+	{
+		std::string fg = std::string("{\"type\":\"framegen\",\"on\":") + (half ? "true}" : "false}");
+		ipc.send_frame(TAG_QUEST_MSG_OUT, {reinterpret_cast<const uint8_t *>(fg.data()), fg.size()});
+		if (emit_status)
+		{
+			char msg[128];
+			snprintf(msg, sizeof msg, "{\"event\":\"spacewarp\",\"spacewarp\":%d,\"halfRate\":%s}", sw, half ? "true" : "false");
+			ipc.send_status(msg);
+		}
+	}
+
 	void apply_mobile()
 	{
 		bool became_ready = false;
+		bool emit_fg = false, half = false;
+		int sw = 0;
 		std::shared_ptr<Channel> ctrl_ch;
 		std::string active_codec_payload;
 		{
@@ -1802,6 +1886,9 @@ private:
 			auto features = mobile.number(key_features);
 			headset_hevc = not features or (uint32_t(*features) & feature_hevc);
 			use_annexb.store(mobile.boolean(key_annexb).value_or(true), std::memory_order_release);
+			bool conn_now = have_mobile and ch[control] and ch[data] and ch[video] and is_connected.load(std::memory_order_acquire);
+			if (conn_now)
+				update_spacewarp_locked(conn_now, emit_fg, half, sw);
 			std::string active = std::to_string(int((cfg.prefer_hevc and headset_hevc) ? VideoCodec::hevc : VideoCodec::h264));
 			if (streamer.raw(key_active_codec) != active)
 			{
@@ -1815,6 +1902,8 @@ private:
 		}
 		if (ctrl_ch)
 			ctrl_ch->send(control_message(Msg::streamer_setting_changed, active_codec_payload));
+		if (emit_fg)
+			emit_spacewarp_state(true, half, sw);
 		if (became_ready)
 			update_connection();
 	}

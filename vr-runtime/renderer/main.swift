@@ -1624,6 +1624,334 @@ final class Foveator {
         if let countToPrint { print("[juego] ERROR armando la imagen del juego: \(why) (\(countToPrint) veces)") }
     }
 }
+
+/// Opt-in per-eye Mac-side MTLFXFrameInterpolator VR FrameGen (`VR_METALFX_FRAMEGEN=0|1`,
+/// `VRFrameGenMode.macOpticalFlow = 3`, default OFF). Uses two isolated per-eye `ew x eh`
+/// `.private` interpolators with 2-frame history and auto-bypasses when GPU budget or native
+/// game FPS is already near refresh rate (overridable with `OBELISK_VR_HOST_FG_FORCE=1`).
+final class HostFrameGen: @unchecked Sendable {
+    static let shared: HostFrameGen? = Foveator.shared.flatMap { HostFrameGen(device: $0.dev, queue: $0.queue) }
+
+    private let dev: MTLDevice
+    private let queue: MTLCommandQueue
+    private let lock = NSLock()
+    private var enabled: Bool
+    private var curW = 0
+    private var curH = 0
+    private var curFmt: MTLPixelFormat = .invalid
+    private var interps: [MTLFXFrameInterpolator?] = [nil, nil]
+    private var hist0: [MTLTexture?] = [nil, nil]
+    private var hist1: [MTLTexture?] = [nil, nil]
+    private var outEye: [MTLTexture?] = [nil, nil]
+    private var sbsOut: MTLTexture? = nil
+    private var curIdx = 0
+    private static let disengageStreakRequired = 12
+    private static let engageStreakRequired = 8
+    private static let bypassCooldownNs: UInt64 = 2_000_000_000
+    private static let bypassGpuRatio = 0.72
+    private static let resumeGpuRatio = 0.58
+    private static let bypassFpsRatio = 0.92
+    private static let resumeFpsRatio = 0.84
+
+    var onModeChange: ((Int) -> Void)?
+    private var hasHistory = false
+    private var needResetHistory = true
+    private var prevPoseId: UInt32 = 0
+    private var lastFrameNs: UInt64 = 0
+    private var lastInterpGpuMs: Double = 0
+    private var lastToggleRev = 0
+    private var inBypass = false
+    private var overBudgetStreak = 0
+    private var underBudgetStreak = 0
+    private var bypassUntilNs: UInt64 = 0
+    private var loggedBypass = false
+    private var loggedActive = false
+
+    private let toggleCache = WatchedFileCache<(mode: Int, rev: Int)>(
+        path: "framegen-toggle.txt", initial: (-1, 0)
+    ) { txt, _ in
+        guard let txt else { return (-1, 0) }
+        let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+        if parts.count >= 2, let mode = Int(parts[0]), let rev = Int(parts[1]), rev > 0 {
+            return (max(0, min(3, mode)), rev)
+        }
+        return (-1, 0)
+    }
+
+    init?(device: MTLDevice, queue: MTLCommandQueue) {
+        guard MTLFXFrameInterpolatorDescriptor.supportsDevice(device) else { return nil }
+        self.dev = device
+        self.queue = queue
+        self.enabled = env["VR_METALFX_FRAMEGEN"] == "1"
+        self.lastToggleRev = toggleCache.get().rev
+    }
+
+    var isEnabled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return enabled
+    }
+
+    func setEnabled(_ on: Bool) {
+        lock.lock()
+        let changed = (enabled != on)
+        enabled = on
+        if !on && changed {
+            releaseResourcesLocked()
+            loggedActive = false
+            loggedBypass = false
+        }
+        lock.unlock()
+        if changed {
+            print("[juego] Mac Optical Flow FrameGen: \(on ? "activado" : "apagado")")
+        }
+    }
+
+    func pollConfig() -> Int? {
+        let entry = toggleCache.get()
+        guard entry.rev > 0 else { return nil }
+        lock.lock()
+        let changed = entry.rev != lastToggleRev
+        let callback = changed ? onModeChange : nil
+        if changed { lastToggleRev = entry.rev }
+        lock.unlock()
+        if changed {
+            setEnabled(entry.mode == 3)
+            callback?(entry.mode)
+            return entry.mode
+        }
+        return nil
+    }
+
+    func resetHistory() {
+        lock.lock()
+        hasHistory = false
+        needResetHistory = true
+        prevPoseId = 0
+        lastFrameNs = 0
+        lock.unlock()
+    }
+
+    private func releaseResourcesLocked() {
+        interps = [nil, nil]
+        hist0 = [nil, nil]
+        hist1 = [nil, nil]
+        outEye = [nil, nil]
+        sbsOut = nil
+        curW = 0; curH = 0; curFmt = .invalid
+        curIdx = 0
+        hasHistory = false
+        needResetHistory = true
+        prevPoseId = 0
+        lastFrameNs = 0
+        lastInterpGpuMs = 0
+        inBypass = false
+        overBudgetStreak = 0
+        underBudgetStreak = 0
+        bypassUntilNs = 0
+    }
+
+    private func ensureResourcesLocked(ew: Int, eh: Int, fmt: MTLPixelFormat) -> Bool {
+        if curW == ew && curH == eh && curFmt == fmt,
+           interps[0] != nil, interps[1] != nil, sbsOut != nil {
+            return true
+        }
+        releaseResourcesLocked()
+        let d = MTLFXFrameInterpolatorDescriptor()
+        d.colorTextureFormat = fmt
+        d.outputTextureFormat = fmt
+        d.depthTextureFormat = .invalid
+        d.motionTextureFormat = .invalid
+        d.uiTextureFormat = .invalid
+        d.inputWidth = ew
+        d.inputHeight = eh
+        d.outputWidth = ew
+        d.outputHeight = eh
+        guard let iL = d.makeFrameInterpolator(device: dev),
+              let iR = d.makeFrameInterpolator(device: dev) else {
+            return false
+        }
+        let colorUsage = iL.colorTextureUsage.union([.shaderRead, .shaderWrite, .renderTarget])
+        let outUsage = iL.outputTextureUsage.union([.shaderRead, .shaderWrite, .renderTarget])
+        func makeEye(_ usage: MTLTextureUsage) -> MTLTexture? {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: fmt, width: ew, height: eh, mipmapped: false)
+            td.storageMode = .private
+            td.usage = usage
+            return dev.makeTexture(descriptor: td)
+        }
+        let sbsDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: fmt, width: ew * 2, height: eh, mipmapped: false)
+        sbsDesc.storageMode = .private
+        sbsDesc.usage = [.shaderRead, .shaderWrite, .renderTarget]
+        guard let h0L = makeEye(colorUsage), let h0R = makeEye(colorUsage),
+              let h1L = makeEye(colorUsage), let h1R = makeEye(colorUsage),
+              let oL = makeEye(outUsage), let oR = makeEye(outUsage),
+              let sbs = dev.makeTexture(descriptor: sbsDesc) else {
+            return false
+        }
+        interps = [iL, iR]
+        hist0 = [h0L, h0R]
+        hist1 = [h1L, h1R]
+        outEye = [oL, oR]
+        sbsOut = sbs
+        curW = ew; curH = eh; curFmt = fmt
+        return true
+    }
+
+    func prepareAndInterpolate(src: MTLTexture, ew: Int, eh: Int, poseId: UInt32,
+                               waitEvent: MTLSharedEvent?, waitValue: UInt64,
+                               onSourceRead: (() -> Void)? = nil) -> (texture: MTLTexture, poseId: UInt32)? {
+        var committed = false
+        defer { if !committed { onSourceRead?() } }
+        lock.lock(); defer { lock.unlock() }
+        guard enabled, ew >= 64, eh >= 64, src.width >= ew * 2, src.height >= eh else { return nil }
+        let viewFmt: MTLPixelFormat
+        switch src.pixelFormat {
+        case .rgba8Unorm, .rgba8Unorm_srgb: viewFmt = .rgba8Unorm
+        case .bgra8Unorm, .bgra8Unorm_srgb: viewFmt = .bgra8Unorm
+        default: return nil
+        }
+
+        let now = DispatchTime.now().uptimeNanoseconds
+        let periodNs = 1_000_000_000.0 / Double(max(FPS, 30))
+        let warpNs = Double(AdaptiveRelease.shared.hostWarpNs)
+        let hostWarpNs = warpNs > 0 ? warpNs : ((Foveator.shared?.lastGpuMs ?? 0) * 1_000_000.0)
+        let hostGpuNs = hostWarpNs + lastInterpGpuMs * 1_000_000.0
+        let gameFps = Perf.shared.currentGameFps
+        if !METALFX_FRAMEGEN_FORCE {
+            let isOverBudget = hostGpuNs > Self.bypassGpuRatio * periodNs || gameFps >= Self.bypassFpsRatio * Double(FPS)
+            let isComfortablyUnder = hostGpuNs <= Self.resumeGpuRatio * periodNs && gameFps < Self.resumeFpsRatio * Double(FPS)
+            if !inBypass {
+                if isOverBudget {
+                    overBudgetStreak += 1
+                    underBudgetStreak = 0
+                } else {
+                    overBudgetStreak = 0
+                }
+                if overBudgetStreak >= Self.disengageStreakRequired {
+                    inBypass = true
+                    bypassUntilNs = now + Self.bypassCooldownNs
+                    overBudgetStreak = 0
+                    underBudgetStreak = 0
+                    hasHistory = false
+                    needResetHistory = true
+                    prevPoseId = 0
+                    lastFrameNs = now
+                    if !loggedBypass {
+                        loggedBypass = true
+                        loggedActive = false
+                        print("[juego] Mac Optical Flow FrameGen en bypass automático (hostGpuMs=\(String(format: "%.2f", hostGpuNs / 1e6)), gameFps=\(Int(gameFps.rounded()))/\(FPS))")
+                    }
+                    return nil
+                }
+            } else {
+                if isComfortablyUnder {
+                    underBudgetStreak += 1
+                    overBudgetStreak = 0
+                } else {
+                    underBudgetStreak = 0
+                }
+                if now >= bypassUntilNs && underBudgetStreak >= Self.engageStreakRequired {
+                    inBypass = false
+                    underBudgetStreak = 0
+                    overBudgetStreak = 0
+                    hasHistory = false
+                    needResetHistory = true
+                    prevPoseId = 0
+                } else {
+                    return nil
+                }
+            }
+        }
+
+        guard ensureResourcesLocked(ew: ew, eh: eh, fmt: viewFmt),
+              let iL = interps[0], let iR = interps[1],
+              let sbs = sbsOut else { return nil }
+        let curr = curIdx == 0 ? hist0 : hist1
+        let prev = curIdx == 0 ? hist1 : hist0
+        guard let cL = curr[0], let cR = curr[1],
+              let pL = prev[0], let pR = prev[1],
+              let oL = outEye[0], let oR = outEye[1],
+              let cb = queue.makeCommandBuffer() else { return nil }
+
+        if let waitEvent, waitValue > 0 {
+            cb.encodeWaitForEvent(waitEvent, value: waitValue)
+        }
+        guard let blitIn = cb.makeBlitCommandEncoder() else { return nil }
+        let eyeSize = MTLSize(width: ew, height: eh, depth: 1)
+        blitIn.copy(from: src, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: eyeSize,
+                    to: cL, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        blitIn.copy(from: src, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: ew, y: 0, z: 0), sourceSize: eyeSize,
+                    to: cR, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        blitIn.endEncoding()
+
+        if !hasHistory {
+            cb.addCompletedHandler { _ in onSourceRead?() }
+            cb.commit()
+            committed = true
+            hasHistory = true
+            needResetHistory = true
+            prevPoseId = poseId
+            curIdx = 1 - curIdx
+            lastFrameNs = now
+            return nil
+        }
+
+        let rawDt = (lastFrameNs > 0 && now > lastFrameNs) ? Double(now - lastFrameNs) / 1e9 : (1.0 / Double(max(FPS, 30)))
+        let dtSec = Float(min(0.1, max(1.0 / 240.0, rawDt)))
+        let aspect = Float(ew) / Float(max(eh, 1))
+        let pairs: [(MTLFXFrameInterpolator, MTLTexture, MTLTexture, MTLTexture)] = [
+            (iL, cL, pL, oL),
+            (iR, cR, pR, oR)
+        ]
+        for (interp, curTex, prevTex, outTex) in pairs {
+            interp.colorTexture = curTex
+            interp.prevColorTexture = prevTex
+            interp.outputTexture = outTex
+            interp.deltaTime = dtSec
+            interp.nearPlane = 0.05
+            interp.farPlane = 1000.0
+            interp.fieldOfView = 90.0
+            interp.aspectRatio = aspect
+            interp.shouldResetHistory = needResetHistory
+            interp.encode(commandBuffer: cb)
+            interp.colorTexture = nil
+            interp.prevColorTexture = nil
+            interp.outputTexture = nil
+        }
+
+        guard let blitOut = cb.makeBlitCommandEncoder() else { return nil }
+        blitOut.copy(from: oL, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: eyeSize,
+                     to: sbs, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        blitOut.copy(from: oR, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: eyeSize,
+                     to: sbs, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: ew, y: 0, z: 0))
+        blitOut.endEncoding()
+        cb.addCompletedHandler { [weak self] doneCb in
+            defer { onSourceRead?() }
+            if doneCb.status != .error && doneCb.gpuEndTime > doneCb.gpuStartTime {
+                let ms = (doneCb.gpuEndTime - doneCb.gpuStartTime) * 1000.0
+                if let self {
+                    self.lock.lock()
+                    self.lastInterpGpuMs = self.lastInterpGpuMs > 0 ? (self.lastInterpGpuMs * 0.75 + ms * 0.25) : ms
+                    self.lock.unlock()
+                }
+            }
+        }
+        cb.commit()
+        committed = true
+
+        let interpPoseId = prevPoseId
+        prevPoseId = poseId
+        curIdx = 1 - curIdx
+        needResetHistory = false
+        lastFrameNs = now
+        if !loggedActive {
+            loggedActive = true
+            loggedBypass = false
+            print("[juego] Mac Optical Flow FrameGen activo (\(ew)x\(eh) por ojo)")
+        }
+        return (sbs, interpPoseId)
+    }
+}
+
 // The socket can close or renegotiate while a Metal completion still
 // owns a slot. Keep its state word mapped through the final release.
 final class FrameMapping {
@@ -1987,6 +2315,7 @@ final class AdaptiveRelease: @unchecked Sendable {
     var gpuBound: Bool { lock.lock(); defer { lock.unlock() }; return gpuBoundLocked() }
     var cpuNs: UInt64 { lock.lock(); defer { lock.unlock() }; return cpu.n >= Self.minSamples ? cpu.median() : 0 }
     var gpuNs: UInt64 { lock.lock(); defer { lock.unlock() }; return gpu.n >= Self.minSamples ? gpu.median() : 0 }
+    var hostWarpNs: UInt64 { lock.lock(); defer { lock.unlock() }; return hostWarp.n >= Self.minSamples ? hostWarp.median() : 0 }
     var marginNs: UInt64 { lock.lock(); defer { lock.unlock() }; return marginLocked() }
     var throttleNs: UInt64 { lock.lock(); defer { lock.unlock() }; return throttle }
     var throttled: Bool { lock.lock(); defer { lock.unlock() }; return throttle > 0 }
@@ -2092,6 +2421,8 @@ enum NeptuneShare {
     }
     private typealias BootstrapRegister2Fn = @convention(c) (mach_port_t, UnsafePointer<CChar>, mach_port_t, UInt64) -> kern_return_t
     private typealias NewSharedEventMachFn = @convention(c) (AnyObject, Selector, mach_port_t) -> UnsafeMutableRawPointer?
+    private typealias SharedTexAllocFn = @convention(c) (AnyClass, Selector) -> UnsafeMutableRawPointer?
+    private typealias SharedTexInitFn = @convention(c) (UnsafeMutableRawPointer, Selector, mach_port_t) -> UnsafeMutableRawPointer?
 
     private static let cond = NSCondition()
     private static var entries: [String: Entry] = [:]
@@ -2116,6 +2447,11 @@ enum NeptuneShare {
         guard port != mach_port_t(MACH_PORT_NULL), port != ~mach_port_t(0) else { return }
         var refs: mach_port_urefs_t = 0
         if mach_port_get_refs(mach_task_self_, port, MACH_PORT_RIGHT_SEND, &refs) == KERN_SUCCESS, refs > 0 {
+            mach_port_deallocate(mach_task_self_, port)
+            return
+        }
+        var deadRefs: mach_port_urefs_t = 0
+        if mach_port_get_refs(mach_task_self_, port, MACH_PORT_RIGHT_DEAD_NAME, &deadRefs) == KERN_SUCCESS, deadRefs > 0 {
             mach_port_deallocate(mach_task_self_, port)
         }
     }
@@ -2173,7 +2509,8 @@ enum NeptuneShare {
                 let flags = (base + 64).loadUnaligned(as: UInt32.self)
                 let iosurfPort = p0.name
                 let eventPort = p1.name
-                guard machToken != 0, iosurfPort != mach_port_t(MACH_PORT_NULL) else {
+                guard machToken != 0,
+                      iosurfPort != mach_port_t(MACH_PORT_NULL) || eventPort != mach_port_t(MACH_PORT_NULL) else {
                     mach_msg_destroy(hdrPtr)
                     return
                 }
@@ -2313,6 +2650,16 @@ enum NeptuneShare {
 
     private static func storeV2(_ m: MsgV2, shmFd: Int32) {
         defer { if shmFd >= 0 { close(shmFd) } }
+        if m.magic == 0x4452564E, m.version == 2, m.width == 0, m.height == 0, m.machToken != 0 {
+            let key = String(format: "NEPTUNE_FENCE_%016llx", m.token)
+            let entry = Entry(base: nil, mappedSize: 0, delta: 0,
+                              width: 0, height: 0,
+                              dxgiFormat: m.dxgiFormat, stride: 0,
+                              iosurfaceId: 0, machToken: m.machToken,
+                              initialVal: m.initialVal, flags: m.flags)
+            insertEntry(key: key, entry: entry)
+            return
+        }
         guard m.magic == 0x4452564E, m.version == 2,
               m.width > 0, m.height > 0, m.width <= 8192, m.height <= 4096 else {
             dropMachToken(m.machToken)
@@ -2422,6 +2769,20 @@ enum NeptuneShare {
             }
             var surf: IOSurfaceRef? = nil
             if stash.iosurfPort != mach_port_t(MACH_PORT_NULL) {
+                if (e.flags & 4) != 0,
+                   let cls = NSClassFromString("MTLSharedTextureHandle"),
+                   let am = class_getClassMethod(cls, NSSelectorFromString("alloc")),
+                   let im = class_getInstanceMethod(cls, NSSelectorFromString("initWithMachPort:")),
+                   let raw = unsafeBitCast(method_getImplementation(am), to: SharedTexAllocFn.self)(cls, NSSelectorFromString("alloc")),
+                   let h = unsafeBitCast(method_getImplementation(im), to: SharedTexInitFn.self)(raw, NSSelectorFromString("initWithMachPort:"), stash.iosurfPort) {
+                    let handle = Unmanaged<MTLSharedTextureHandle>.fromOpaque(h).takeRetainedValue()
+                    if let tex = device.makeSharedTexture(handle: handle) {
+                        // initWithMachPort: copies/retains the port without consuming our send right.
+                        deallocSendPort(stash.iosurfPort)
+                        if let base = e.base { munmap(base, e.mappedSize) }
+                        return OpenResult(texture: tex, waitEvent: waitEv, waitValue: e.initialVal)
+                    }
+                }
                 surf = IOSurfaceLookupFromMachPort(stash.iosurfPort)
                 deallocSendPort(stash.iosurfPort)
             }
@@ -2469,7 +2830,54 @@ enum NeptuneShare {
         }
         return OpenResult(texture: tex, waitEvent: waitEv, waitValue: e.initialVal)
     }
+
+    static func openFence(_ name: String, device: MTLDevice) -> MTLSharedEvent? {
+        guard name.hasPrefix("NEPTUNE_FENCE_") else { return nil }
+        let hexTok = UInt64(name.dropFirst("NEPTUNE_FENCE_".count), radix: 16) ?? 0
+        let deadline = Date(timeIntervalSinceNow: 0.35)
+        cond.lock()
+        while true {
+            if let e = entries[name], e.machToken != 0, machPorts[e.machToken] != nil { break }
+            if hexTok != 0, machPorts[hexTok] != nil { break }
+            if !cond.wait(until: deadline) { break }
+        }
+        var stash: MachStash? = nil
+        if let e = entries.removeValue(forKey: name) {
+            order.removeAll { $0 == name }
+            if let base = e.base { munmap(base, e.mappedSize) }
+            if e.machToken != 0 {
+                stash = machPorts.removeValue(forKey: e.machToken)
+                machPortOrder.removeAll { $0 == e.machToken }
+            }
+        } else if hexTok != 0 {
+            stash = machPorts.removeValue(forKey: hexTok)
+            machPortOrder.removeAll { $0 == hexTok }
+        }
+        cond.unlock()
+
+        guard let stash else {
+            print("[juego] Copia directa (Neptune): no encontré fence «\(name)»")
+            return nil
+        }
+        var ev: MTLSharedEvent? = nil
+        if stash.eventPort != mach_port_t(MACH_PORT_NULL) {
+            let sel = NSSelectorFromString("newSharedEventWithMachPort:")
+            if device.responds(to: sel),
+               let cls = object_getClass(device),
+               let m = class_getInstanceMethod(cls, sel) {
+                let fn = unsafeBitCast(method_getImplementation(m), to: NewSharedEventMachFn.self)
+                if let raw = fn(device, sel, stash.eventPort) {
+                    ev = Unmanaged<AnyObject>.fromOpaque(raw).takeRetainedValue() as? MTLSharedEvent
+                }
+            }
+            deallocSendPort(stash.eventPort)
+        }
+        deallocSendPort(stash.iosurfPort)
+        return ev
+    }
 }
+/// Force Mac-side per-eye MTLFXFrameInterpolator VR FrameGen even when over GPU budget
+let METALFX_FRAMEGEN_FORCE = env["OBELISK_VR_HOST_FG_FORCE"] == "1"
 let FPS = Int(env["VR_FPS"] ?? "") ?? 72
 let BITRATE = (Int(env["VR_MBPS"] ?? "") ?? 25) * 1_000_000
 /// Video transport mode: "auto" (UDP+FEC+LTR when Quest supports it, TCP fallback), "udp", or "tcp"
@@ -2513,7 +2921,7 @@ final class Shared {
     func takeKey() -> Bool { lock.lock(); defer { lock.unlock() }; let k = _forceKey; _forceKey = false; return k }
     func beginFrame() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        if _inFlight >= 2 { return false }
+        if _inFlight >= 3 { return false }
         _inFlight += 1
         return true
     }
@@ -3581,6 +3989,8 @@ final class VDEyePairEncoder {
     private var poolEyeW = 0
     private var poolEyeH = 0
     private var poolFmt: OSType = 0
+    private var nv12TexCache: [IOSurfaceID: (w: Int, h: Int, y: MTLTexture, uv: MTLTexture)] = [:]
+    private var bgraTexCache: [IOSurfaceID: (w: Int, h: Int, tex: MTLTexture)] = [:]
 
     private let sessionLock = NSLock()
     private var leftSession: VTCompressionSession?
@@ -3833,6 +4243,8 @@ final class VDEyePairEncoder {
                 poolEyeW = eyeW
                 poolEyeH = eyeH
                 poolFmt = format
+                nv12TexCache.removeAll(keepingCapacity: true)
+                bgraTexCache.removeAll(keepingCapacity: true)
                 CVMetalTextureCacheFlush(texCache, 0)
             } else {
                 return nil
@@ -3845,6 +4257,72 @@ final class VDEyePairEncoder {
             return nil
         }
         return (lPb, rPb)
+    }
+
+    func clearTextureCaches() {
+        poolLock.lock()
+        nv12TexCache.removeAll(keepingCapacity: true)
+        bgraTexCache.removeAll(keepingCapacity: true)
+        CVMetalTextureCacheFlush(texCache, 0)
+        poolLock.unlock()
+    }
+
+    private func nv12TexturesLocked(for pb: CVPixelBuffer, width: Int, height: Int) -> (y: MTLTexture, uv: MTLTexture, keep: [AnyObject])? {
+        if let surf = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() {
+            let sid = IOSurfaceGetID(surf)
+            if sid != 0, let hit = nv12TexCache[sid], hit.w == width, hit.h == height {
+                return (hit.y, hit.uv, [pb, hit.y, hit.uv])
+            }
+            let dy = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: width, height: height, mipmapped: false)
+            dy.storageMode = .shared
+            dy.usage = [.shaderRead, .shaderWrite]
+            let duv = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg8Unorm, width: width / 2, height: height / 2, mipmapped: false)
+            duv.storageMode = .shared
+            duv.usage = [.shaderRead, .shaderWrite]
+            if let ty = device.makeTexture(descriptor: dy, iosurface: surf, plane: 0),
+               let tuv = device.makeTexture(descriptor: duv, iosurface: surf, plane: 1) {
+                if sid != 0 {
+                    if nv12TexCache.count >= 32 { nv12TexCache.removeAll(keepingCapacity: true) }
+                    nv12TexCache[sid] = (width, height, ty, tuv)
+                }
+                return (ty, tuv, [pb, ty, tuv])
+            }
+        }
+        var cY: CVMetalTexture?, cUV: CVMetalTexture?
+        guard CVMetalTextureCacheCreateTextureFromImage(nil, texCache, pb, nil, .r8Unorm, width, height, 0, &cY) == kCVReturnSuccess,
+              CVMetalTextureCacheCreateTextureFromImage(nil, texCache, pb, nil, .rg8Unorm, width / 2, height / 2, 1, &cUV) == kCVReturnSuccess,
+              let cY, let cUV,
+              let ty = CVMetalTextureGetTexture(cY),
+              let tuv = CVMetalTextureGetTexture(cUV) else {
+            return nil
+        }
+        return (ty, tuv, [cY, cUV])
+    }
+
+    private func bgraTextureLocked(for pb: CVPixelBuffer, width: Int, height: Int) -> (tex: MTLTexture, keep: [AnyObject])? {
+        if let surf = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() {
+            let sid = IOSurfaceGetID(surf)
+            if sid != 0, let hit = bgraTexCache[sid], hit.w == width, hit.h == height {
+                return (hit.tex, [pb, hit.tex])
+            }
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+            td.storageMode = .shared
+            td.usage = [.shaderRead, .shaderWrite]
+            if let tex = device.makeTexture(descriptor: td, iosurface: surf, plane: 0) {
+                if sid != 0 {
+                    if bgraTexCache.count >= 32 { bgraTexCache.removeAll(keepingCapacity: true) }
+                    bgraTexCache[sid] = (width, height, tex)
+                }
+                return (tex, [pb, tex])
+            }
+        }
+        var cB: CVMetalTexture?
+        guard CVMetalTextureCacheCreateTextureFromImage(nil, texCache, pb, nil, .bgra8Unorm, width, height, 0, &cB) == kCVReturnSuccess,
+              let cB,
+              let tex = CVMetalTextureGetTexture(cB) else {
+            return nil
+        }
+        return (tex, [cB])
     }
 
     func encode(_ pb: CVPixelBuffer, frameNo: Int64, poseId: UInt32, forceKey: Bool, start: UInt64,
@@ -3879,7 +4357,7 @@ final class VDEyePairEncoder {
         }
 
         let fmt = CVPixelBufferGetPixelFormatType(pb)
-        var keepTextures: [CVMetalTexture] = []
+        var keepTextures: [AnyObject] = []
         let leftPb: CVPixelBuffer
         let rightPb: CVPixelBuffer
 
@@ -3895,19 +4373,10 @@ final class VDEyePairEncoder {
         rightPb = rPb
 
         if isBiPlanar {
-            var sY: CVMetalTexture?, sUV: CVMetalTexture?
-            var lY: CVMetalTexture?, lUV: CVMetalTexture?, rY: CVMetalTexture?, rUV: CVMetalTexture?
             let uvW = eyeW / 2, uvH = eyeH / 2
-            guard CVMetalTextureCacheCreateTextureFromImage(nil, texCache, pb, nil, .r8Unorm, pbW, pbH, 0, &sY) == kCVReturnSuccess,
-                  CVMetalTextureCacheCreateTextureFromImage(nil, texCache, pb, nil, .rg8Unorm, pbW / 2, pbH / 2, 1, &sUV) == kCVReturnSuccess,
-                  CVMetalTextureCacheCreateTextureFromImage(nil, texCache, leftPb, nil, .r8Unorm, eyeW, eyeH, 0, &lY) == kCVReturnSuccess,
-                  CVMetalTextureCacheCreateTextureFromImage(nil, texCache, leftPb, nil, .rg8Unorm, uvW, uvH, 1, &lUV) == kCVReturnSuccess,
-                  CVMetalTextureCacheCreateTextureFromImage(nil, texCache, rightPb, nil, .r8Unorm, eyeW, eyeH, 0, &rY) == kCVReturnSuccess,
-                  CVMetalTextureCacheCreateTextureFromImage(nil, texCache, rightPb, nil, .rg8Unorm, uvW, uvH, 1, &rUV) == kCVReturnSuccess,
-                  let sY, let sUV, let lY, let lUV, let rY, let rUV,
-                  let tSY = CVMetalTextureGetTexture(sY), let tSUV = CVMetalTextureGetTexture(sUV),
-                  let tLY = CVMetalTextureGetTexture(lY), let tLUV = CVMetalTextureGetTexture(lUV),
-                  let tRY = CVMetalTextureGetTexture(rY), let tRUV = CVMetalTextureGetTexture(rUV) else {
+            guard let srcTex = nv12TexturesLocked(for: pb, width: pbW, height: pbH),
+                  let leftTex = nv12TexturesLocked(for: leftPb, width: eyeW, height: eyeH),
+                  let rightTex = nv12TexturesLocked(for: rightPb, width: eyeW, height: eyeH) else {
                 poolLock.unlock()
                 blit.endEncoding()
                 requestRecovery()
@@ -3915,26 +4384,21 @@ final class VDEyePairEncoder {
                 return
             }
             poolLock.unlock()
-            keepTextures = [sY, sUV, lY, lUV, rY, rUV]
+            keepTextures = srcTex.keep + leftTex.keep + rightTex.keep
             let ySize = MTLSize(width: eyeW, height: eyeH, depth: 1)
             let uvSize = MTLSize(width: uvW, height: uvH, depth: 1)
-            blit.copy(from: tSY, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: ySize,
-                      to: tLY, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
-            blit.copy(from: tSUV, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: uvSize,
-                      to: tLUV, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
-            blit.copy(from: tSY, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: eyeW, y: 0, z: 0), sourceSize: ySize,
-                      to: tRY, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
-            blit.copy(from: tSUV, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: uvW, y: 0, z: 0), sourceSize: uvSize,
-                      to: tRUV, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.copy(from: srcTex.y, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: ySize,
+                      to: leftTex.y, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.copy(from: srcTex.uv, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: uvSize,
+                      to: leftTex.uv, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.copy(from: srcTex.y, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: eyeW, y: 0, z: 0), sourceSize: ySize,
+                      to: rightTex.y, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.copy(from: srcTex.uv, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: uvW, y: 0, z: 0), sourceSize: uvSize,
+                      to: rightTex.uv, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
         } else {
-            var sB: CVMetalTexture?, lB: CVMetalTexture?, rB: CVMetalTexture?
-            guard CVMetalTextureCacheCreateTextureFromImage(nil, texCache, pb, nil, .bgra8Unorm, pbW, pbH, 0, &sB) == kCVReturnSuccess,
-                  CVMetalTextureCacheCreateTextureFromImage(nil, texCache, leftPb, nil, .bgra8Unorm, eyeW, eyeH, 0, &lB) == kCVReturnSuccess,
-                  CVMetalTextureCacheCreateTextureFromImage(nil, texCache, rightPb, nil, .bgra8Unorm, eyeW, eyeH, 0, &rB) == kCVReturnSuccess,
-                  let sB, let lB, let rB,
-                  let tSB = CVMetalTextureGetTexture(sB),
-                  let tLB = CVMetalTextureGetTexture(lB),
-                  let tRB = CVMetalTextureGetTexture(rB) else {
+            guard let srcTex = bgraTextureLocked(for: pb, width: pbW, height: pbH),
+                  let leftTex = bgraTextureLocked(for: leftPb, width: eyeW, height: eyeH),
+                  let rightTex = bgraTextureLocked(for: rightPb, width: eyeW, height: eyeH) else {
                 poolLock.unlock()
                 blit.endEncoding()
                 requestRecovery()
@@ -3942,12 +4406,12 @@ final class VDEyePairEncoder {
                 return
             }
             poolLock.unlock()
-            keepTextures = [sB, lB, rB]
+            keepTextures = srcTex.keep + leftTex.keep + rightTex.keep
             let size = MTLSize(width: eyeW, height: eyeH, depth: 1)
-            blit.copy(from: tSB, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: size,
-                      to: tLB, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
-            blit.copy(from: tSB, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: eyeW, y: 0, z: 0), sourceSize: size,
-                      to: tRB, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.copy(from: srcTex.tex, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: size,
+                      to: leftTex.tex, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.copy(from: srcTex.tex, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: eyeW, y: 0, z: 0), sourceSize: size,
+                      to: rightTex.tex, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
         }
         blit.endEncoding()
 
@@ -4485,7 +4949,7 @@ final class GameLink {
     private let encodeQueue = DispatchQueue(label: "game-encode", qos: .userInteractive)
     private let releaseQueue = DispatchQueue(label: "game-slot-release", qos: .userInteractive)
     private func scheduleSlotRelease(_ free: SlotRelease) {
-        if shared.inFlightCount == 0 {
+        if shared.inFlightCount <= 1 || AdaptiveRelease.shared.throttleNs == 0 {
             free.fire()
             return
         }
@@ -4637,7 +5101,7 @@ final class GameLink {
                     if wasSteamVR { sendSteamVR() }
                     Darwin.close(c)
                     print("[juego] Conexión con un juego cerrada (quedan: \(left))")
-                    if left == 0 { AdaptiveRelease.shared.reset(); GameProfiles.shared.end(); hideSteamSoon() }
+                    if left == 0 { AdaptiveRelease.shared.reset(); HostFrameGen.shared?.resetHistory(); GameProfiles.shared.end(); hideSteamSoon() }
                 }
             }
         }
@@ -4747,8 +5211,9 @@ final class GameLink {
         var shmBuf: MTLBuffer? = nil   // (la misma memoria compartida, vista por la GPU)
         var gpuTex: [MTLTexture] = []   // copia directa: las texturas compartidas del juego (una por lugar)
         var gpuTexSync: [(MTLSharedEvent, UInt64)?] = []
+        var gpuSharedFence: MTLSharedEvent? = nil
         var lastWaitVal: [UInt64] = [0, 0, 0]
-        defer { gpuTexSync.removeAll() }
+        defer { gpuTexSync.removeAll(); gpuSharedFence = nil }
         while true {
             setStage("leyendo cabecera")
             guard hdr.withUnsafeMutableBytes({ rx.readExact(fd, into: $0.baseAddress!.assumingMemoryBound(to: UInt8.self), count: 4) }) else { return }
@@ -4788,6 +5253,7 @@ final class GameLink {
                 mapping = nil
                 gpuTex.removeAll()
                 gpuTexSync.removeAll()
+                gpuSharedFence = nil
                 lastWaitVal = [0, 0, 0]
                 var path = rawPath
                 var f = open(path, O_RDWR)
@@ -4884,9 +5350,17 @@ final class GameLink {
                 gpuTex = list.count == 3 ? list : []
                 gpuTexSync = list.count == 3 ? syncList : []
                 lastWaitVal = [0, 0, 0]
-                // Keep GPU_FLAG_SHARED_EVENT disabled until questvrbridge_openxr.c exports
-                // g_gpuFence's own MTLSharedEvent Mach port to NeptuneShare.
-                h[11] = 0   // gpuFlags: GPU_FLAG_SHARED_EVENT
+                var sharedFence: MTLSharedEvent? = nil
+                if gpuTex.count == 3, n >= 10 + 3 * 56 + 56, let dev = Foveator.shared?.dev {
+                    let fbytes = buf[(10 + 3 * 56)..<(10 + 4 * 56)].prefix { $0 != 0 }
+                    let fenceName = String(decoding: fbytes, as: UTF8.self)
+                    if fenceName.hasPrefix("NEPTUNE_FENCE_") {
+                        sharedFence = NeptuneShare.openFence(fenceName, device: dev)
+                    }
+                }
+                gpuSharedFence = sharedFence
+                let allSynced = gpuTex.count == 3 && (gpuSharedFence != nil || gpuTexSync.allSatisfy { $0 != nil })
+                h[11] = allSynced ? 1 : 0   // gpuFlags: GPU_FLAG_SHARED_EVENT
                 h[6] = gen   // reserved[1]
                 OSMemoryBarrier()
                 h[5] = gpuTex.isEmpty ? 0x4c494146 : 0x31555047   // reserved[0]: «FAIL» o «GPU1»
@@ -4912,11 +5386,14 @@ final class GameLink {
                     // mientras se termina de armar este)
                     let free = SlotRelease(state, mapping: mapping)
                     let syncInfo = slot < gpuTexSync.count ? gpuTexSync[slot] : nil
-                    var waitValue = syncInfo?.1 ?? 0
+                    let effectiveWaitEvent = gpuSharedFence ?? syncInfo?.0
+                    var waitValue = gpuSharedFence != nil ? 0 : (syncInfo?.1 ?? 0)
                     if n >= baseHdr + 8 {
                         var msgWait: UInt64 = 0
                         for k in 0..<8 { msgWait = (msgWait << 8) | UInt64(buf[baseHdr + k]) }
-                        if msgWait > lastWaitVal[slot] {
+                        if gpuSharedFence != nil {
+                            waitValue = msgWait
+                        } else if msgWait > lastWaitVal[slot] {
                             lastWaitVal[slot] = msgWait
                             waitValue = msgWait
                         } else if lastWaitVal[slot] > 0 {
@@ -4924,7 +5401,7 @@ final class GameLink {
                         }
                     }
                     let scheduled = handleGPUFrame(.texture(gpuTex[slot]), poseId: poseId, ew: ew, eh: eh, quads: quads,
-                                                   waitEvent: syncInfo?.0, waitValue: waitValue) { [self] in
+                                                   waitEvent: effectiveWaitEvent, waitValue: waitValue) { [self] in
                         self.scheduleSlotRelease(free)
                     }
                     frameLock.unlock()
@@ -5081,6 +5558,67 @@ final class GameLink {
         var po: CVPixelBuffer? = nv12Buffer(width: outW, height: outH)
         if po == nil { CVPixelBufferPoolCreatePixelBuffer(nil, pool, &po) }
         guard let pb = po else { shared.endFrame(); return false }
+        final class RefCountedRelease: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count: Int
+            private let action: () -> Void
+            init(count: Int = 1, _ action: @escaping () -> Void) {
+                self.count = count
+                self.action = action
+            }
+            func retain() {
+                lock.lock()
+                count += 1
+                lock.unlock()
+            }
+            func releaseOne() {
+                let fire: Bool
+                lock.lock()
+                if count > 0 { count -= 1 }
+                fire = (count == 0)
+                lock.unlock()
+                if fire { action() }
+            }
+        }
+        let rects = eyeRects()
+        let srcRelease = RefCountedRelease(count: 1, release)
+        var fgDispatched = false
+        if let fg = HostFrameGen.shared {
+            _ = fg.pollConfig()
+            if fg.isEnabled, case let .texture(tex) = source {
+                let hasInterpSlot = shared.beginFrame()
+                if hasInterpSlot {
+                    fgDispatched = true
+                    srcRelease.retain()
+                    if let interp = fg.prepareAndInterpolate(src: tex, ew: ew, eh: eh, poseId: poseId,
+                                                             waitEvent: waitEvent, waitValue: waitValue,
+                                                             onSourceRead: { srcRelease.releaseOne() }) {
+                        var poInterp: CVPixelBuffer? = nv12Buffer(width: outW, height: outH)
+                        if poInterp == nil { CVPixelBufferPoolCreatePixelBuffer(nil, pool, &poInterp) }
+                        if let pbInterp = poInterp {
+                            let interpPoseId = interp.poseId
+                            let interpFn = shared.nextFrameNo(), interpKey = shared.takeKey(), interpEnc = encoder, interpSh = shared, interpEq = encodeQueue
+                            let completeInterp: (Bool, Double) -> Void = { gpuOk, gpuMs in
+                                guard gpuOk else { interpSh.endFrame(); return }
+                                let copiedNs = DispatchTime.now().uptimeNanoseconds
+                                Perf.shared.addMac(Double(copiedNs - start) / 1e6)
+                                if gpuMs > 0 { Perf.shared.addMacGpu(gpuMs) }
+                                interpEq.async { interpEnc.encode(pbInterp, frameNo: interpFn, poseId: interpPoseId, forceKey: interpKey, start: start, headsetSgsr: useHeadsetUpscale) }
+                            }
+                            if !fv.warpTexture(interp.texture, ew: ew, eh: eh, rects: rects, into: pbInterp, quads: quads,
+                                               skipMacUpscale: useHeadsetUpscale, waitEvent: nil, waitValue: 0,
+                                               onSourceRead: nil, onComplete: completeInterp) {
+                                interpSh.endFrame()
+                            }
+                        } else {
+                            shared.endFrame()
+                        }
+                    } else {
+                        shared.endFrame()
+                    }
+                }
+            }
+        }
         let fn = shared.nextFrameNo(), key = shared.takeKey(), enc = encoder, sh = shared, eq = encodeQueue
         let complete: (Bool, Double) -> Void = { [weak self] gpuOk, gpuMs in
             guard gpuOk else { sh.endFrame(); return }
@@ -5096,16 +5634,20 @@ final class GameLink {
         let ok: Bool
         switch source {
         case let .texture(tex):
-            ok = fv.warpTexture(tex, ew: ew, eh: eh, rects: eyeRects(), into: pb, quads: quads,
+            ok = fv.warpTexture(tex, ew: ew, eh: eh, rects: rects, into: pb, quads: quads,
                                 skipMacUpscale: useHeadsetUpscale, waitEvent: waitEvent, waitValue: waitValue,
-                                onSourceRead: release, onComplete: complete)
+                                onSourceRead: { srcRelease.releaseOne() }, onComplete: complete)
         case let .pixels(buffer, offset, rgba):
-            ok = fv.warpPixels(buffer.contents() + offset, ew: ew, eh: eh, isRGBA: rgba, rects: eyeRects(), into: pb,
+            ok = fv.warpPixels(buffer.contents() + offset, ew: ew, eh: eh, isRGBA: rgba, rects: rects, into: pb,
                                quads: quads, gpu: (buffer, offset), skipMacUpscale: useHeadsetUpscale,
-                               onSourceRead: release, onComplete: complete)
+                               onSourceRead: { srcRelease.releaseOne() }, onComplete: complete)
         }
-        if !ok { sh.endFrame() }
-        return ok
+        if !ok {
+            sh.endFrame()
+            srcRelease.releaseOne()
+            return fgDispatched
+        }
+        return true
     }
     private var vigiaSkip = 0
     private var vigiaPool: CVPixelBufferPool?, vigiaPoolW = 0, vigiaPoolH = 0
@@ -6706,7 +7248,8 @@ final class Lobby {
         guard let txt else { return (NSNull(), 0) }
         let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
         if parts.count >= 2, let mode = Int(parts[0]), let rev = Int(parts[1]), rev > 0 {
-            return (max(0, min(2, mode)), rev)
+            let clamped = max(0, min(3, mode))
+            return (clamped == 3 ? 0 : clamped, rev)
         }
         return (NSNull(), 0)
     }
@@ -8662,6 +9205,14 @@ final class Perf {
             missed: questMissed,
             sgsr: HEADSET_UPSCALE && !FOVEA.on
         )
+    }
+
+    var currentGameFps: Double {
+        lock.lock(); defer { lock.unlock() }
+        if let f = (runtime["fps"] as? NSNumber)?.doubleValue, f > 0 { return f }
+        if let f = (last["fps"] as? NSNumber)?.doubleValue, f > 0 { return f }
+        if let r = last["recibidos"] as? Int, r > 0 { return Double(r) }
+        return 0
     }
 }
 
@@ -12690,7 +13241,11 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
     } else if m.type == "log", let t = m.msg {
         print("[visor] " + t)
     } else if m.type == "framegen" {
-        game.halfRate = m.on ?? false
+        if HostFrameGen.shared?.isEnabled == true {
+            game.halfRate = false
+        } else {
+            game.halfRate = m.on ?? false
+        }
     } else if m.type == "hello" {
         let is2D = m.mode == "2d", isRoom = m.mode == "vr2" || m.mode == "vr"
         renderQueue.async {
@@ -13122,6 +13677,7 @@ final class VDLink {
     private var inFlightVideo = 0
     private var needKeyAfterDrop = false
     private var idrRequested = false
+    private var spacewarpMode = env["VR_VD_SSW"] ?? "headset"
 
     var isConnected: Bool { lock.lock(); defer { lock.unlock() }; return _connected }
     var negotiatedHevc: Bool { lock.lock(); defer { lock.unlock() }; return _negotiatedHevc }
@@ -13177,7 +13733,8 @@ final class VDLink {
             "--eye-h", "\(H)",
             "--fps", "\(FPS)",
             "--mbps", "\(BITRATE / 1_000_000)",
-            "--codec", (CODEC_HEVC ? "hevc" : "h264")
+            "--codec", (CODEC_HEVC ? "hevc" : "h264"),
+            "--ssw", (env["VR_VD_SSW"] ?? "headset")
         ]
         if env["VR_VD_PAIR"] == "1" { args.append("--pair") }
         p.arguments = args
@@ -13469,6 +14026,22 @@ final class VDLink {
         sendControlJSON(jsonBytes)
     }
 
+    func setSpacewarpMode(_ mode: String) {
+        lock.lock()
+        spacewarpMode = mode
+        lock.unlock()
+        let json = "{\"type\":\"ssw\",\"mode\":\"\(mode)\"}"
+        sendControlJSON(Data(json.utf8))
+    }
+
+    func resendSpacewarpMode() {
+        lock.lock()
+        let mode = spacewarpMode
+        lock.unlock()
+        let json = "{\"type\":\"ssw\",\"mode\":\"\(mode)\"}"
+        sendControlJSON(Data(json.utf8))
+    }
+
     func pollCommandFile() {
         cmdDeliverer.poll {
             self.lock.lock(); defer { self.lock.unlock() }
@@ -13502,9 +14075,18 @@ alvr.onConnect = {
 alvr.onRequestIDR = {
     encoder.requestRecovery(preferLtr: false)
 }
+HostFrameGen.shared?.onModeChange = { fgMode in
+    vd.setSpacewarpMode(fgMode == 2 ? "on" : (fgMode == 3 ? "off" : "headset"))
+    if fgMode == 3 { game.halfRate = false }
+}
 vd.onConnect = {
     Foveator.vdFoveationActive = !native.isConnected
     AdaptiveRelease.shared.reset()
+    if HostFrameGen.shared?.isEnabled == true {
+        vd.setSpacewarpMode("off")
+    } else {
+        vd.resendSpacewarpMode()
+    }
     vdEncoder?.updateNegotiatedCodec(hevc: vd.negotiatedHevc)
     vdEncoder?.requestRecovery()
     if native.isConnected || alvr.isConnected || link.isConnected {
@@ -13513,6 +14095,7 @@ vd.onConnect = {
 }
 vd.onDisconnect = {
     Foveator.vdFoveationActive = false
+    vdEncoder?.clearTextureCaches()
 }
 vd.onRequestIDR = {
     vdEncoder?.requestRecovery()
@@ -13592,6 +14175,10 @@ micTimer.setEventHandler {
     VRRecorder.shared.pollConfigFile()
     VRRecorder.shared.onGameActive(shared.gameActive)
     VRRecorder.shared.tick()
+    _ = HostFrameGen.shared?.pollConfig()
+    if HostFrameGen.shared?.isEnabled == true && game.halfRate {
+        game.halfRate = false
+    }
     alvr.pollCommandFile()
     vd.pollCommandFile()
     Foveator.vdFoveationActive = vd.isConnected && !native.isConnected

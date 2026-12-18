@@ -544,7 +544,7 @@ fn environment(config: &Config) -> HashMap<String, String> {
         }
     }
     // DXMT upscales its swapchain's picture through MetalFX.
-    if config.settings.metalfx_spatial {
+    if config.settings.metalfx_spatial && !config.settings.vr_mode.is_enabled() {
         environment.insert("DXMT_METALFX_SPATIAL_SWAPCHAIN".into(), "1".into());
     }
     // winemac lists 640x480 and the other common modes the screen lacks,
@@ -564,7 +564,9 @@ fn environment(config: &Config) -> HashMap<String, String> {
             .into_owned(),
     );
     // D3DMetal's own frame cap; DXMT's is in its options.
-    if let Some(cap) = config.settings.frame_cap {
+    if let Some(cap) = config.settings.frame_cap
+        && !config.settings.vr_mode.is_enabled()
+    {
         environment.insert("D3DM_MAX_FPS".into(), cap.to_string());
     }
     // The profile's variables come last, so that they may replace Obelisk's
@@ -581,12 +583,14 @@ fn environment(config: &Config) -> HashMap<String, String> {
 /// D3DMetal too, to the 32-bit programs DXMT renders there.
 fn dxmt_options(config: &Config) -> Vec<String> {
     let mut options = Vec::new();
-    // Metal paces each Present to the cap, with or without vsync.
-    if let Some(cap) = config.settings.frame_cap {
-        options.push(format!("d3d11.preferredMaxFrameRate={cap}"));
-    }
-    if config.settings.low_latency {
-        options.push("dxgi.maxFrameLatency=1".to_owned());
+    if !config.settings.vr_mode.is_enabled() {
+        // Metal paces each Present to the cap, with or without vsync.
+        if let Some(cap) = config.settings.frame_cap {
+            options.push(format!("d3d11.preferredMaxFrameRate={cap}"));
+        }
+        if config.settings.low_latency {
+            options.push("dxgi.maxFrameLatency=1".to_owned());
+        }
     }
     options
 }

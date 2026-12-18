@@ -16,6 +16,7 @@
 #                             wsd keeps it from 1 to 100): macOS scales the picture up to the screen
 #   --metalfx-spatial on|off  whether wsd upscales lowered frames with MetalFX Spatial (default off)
 #   --metalfx-framegen on|off whether wsd inserts interpolated frames with MetalFX Frame Generation (default off)
+#   --metalfx-output-cap S    optional MetalFX output scale cap (or OBELISK_METALFX_OUTPUT_SCALE)
 #   --headless on|off         whether wsd runs without creating a visible macOS window (default off, VR only)
 #   --game-mode on|off        whether macOS turns Game Mode on while the game is full screen (default on)
 #   --frame-rate N            the most frames a second wsd shows the game, the screen's refresh rate over a whole
@@ -35,7 +36,7 @@ set -u
 unset DYLD_INSERT_LIBRARIES
 runtime=$1 home=$2 install=$3 cwd=$4
 shift 4
-graphics=dxmt wine_dir= render_percent= metalfx_spatial=off metalfx_framegen=off voice_processing=off headless=off game_mode=on frame_rate= max_drawables= low_latency=off metal_hud= program= dxmt_config=${DXMT_CONFIG:-} binds= guest_env=()
+graphics=dxmt wine_dir= render_percent= metalfx_spatial=off metalfx_framegen=off metalfx_output_cap=${OBELISK_METALFX_OUTPUT_SCALE:-} voice_processing=off headless=off game_mode=on frame_rate= max_drawables= low_latency=off metal_hud= program= dxmt_config=${DXMT_CONFIG:-} binds= guest_env=()
 while [ $# -gt 0 ] && [ "$1" != "--" ]; do
     [ $# -ge 2 ] || exit 2
     case $1 in
@@ -44,6 +45,7 @@ while [ $# -gt 0 ] && [ "$1" != "--" ]; do
     --render-percent) render_percent=$2 ;;
     --metalfx-spatial) metalfx_spatial=$2 ;;
     --metalfx-framegen) metalfx_framegen=$2 ;;
+    --metalfx-output-cap) metalfx_output_cap=$2 ;;
     --voice-processing) voice_processing=$2 ;;
     --headless) headless=$2 ;;
     --game-mode) game_mode=$2 ;;
@@ -234,6 +236,7 @@ wsd_args=(--dir "$sockets")
 [ -n "$frame_rate" ] && wsd_args+=(--frame-rate "$frame_rate")
 [ "$metalfx_spatial" = on ] && wsd_args+=(--metalfx-spatial)
 [ "$metalfx_framegen" = on ] && wsd_args+=(--metalfx-framegen)
+[ -n "$metalfx_output_cap" ] && wsd_args+=(--metalfx-output-cap "$metalfx_output_cap")
 [ "$voice_processing" = on ] && wsd_args+=(--voice-processing)
 if [ -z "$max_drawables" ] && [ "$low_latency" = on ]; then
     max_drawables=2

@@ -182,3 +182,18 @@ fn a_profile_s_dxmt_options_reach_dxmt_whole() {
         "d3d11.metalSpatialUpscaleFactor=1.5"
     );
 }
+
+#[test]
+fn vr_mode_omits_desktop_metalfx_frame_cap_and_low_latency_guards() {
+    let (_directory, root) = crate::wine::tests::installation();
+    let mut config = crate::wine::tests::config(&root);
+    config.settings.metalfx_spatial = true;
+    config.settings.frame_cap = Some(60);
+    config.settings.low_latency = true;
+    config.settings.vr_mode = crate::vr::VrMode::OpenXr;
+
+    let env = environment(&config);
+    assert!(!env.contains_key("DXMT_METALFX_SPATIAL_SWAPCHAIN"));
+    assert!(!env.contains_key("D3DM_MAX_FPS"));
+    assert!(!env.contains_key(DXMT_CONFIG));
+}

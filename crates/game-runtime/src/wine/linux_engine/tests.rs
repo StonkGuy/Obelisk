@@ -330,12 +330,16 @@ fn a_frame_cap_reaches_the_window_server_and_holds_the_guest_s_frames_to_it() {
     };
 
     let uncapped = started(None, &[]);
-    assert!(options(&uncapped, "--frame-rate").is_empty());
+    assert_eq!(options(&uncapped, "--frame-rate"), ["0"]);
+    let uncapped_vars = options(&uncapped, "--env");
     assert!(
-        !options(&uncapped, "--env")
+        uncapped_vars.contains(&"NPT_WSD_PACING=off"),
+        "{uncapped_vars:?}"
+    );
+    assert!(
+        !uncapped_vars
             .iter()
-            .any(|variable| variable.starts_with("NPT_WSD_PACING=")
-                || variable.starts_with("WINE_GL_FRAME_LOCK="))
+            .any(|variable| variable.starts_with("WINE_GL_FRAME_LOCK="))
     );
 
     let capped = started(Some(48), &[]);
@@ -1195,6 +1199,14 @@ fn vr_headless_passes_headless_flag_only_in_vr_mode() {
     let flat_target =
         wine::target::<Plain>(&flat, &game(&install), &launched, HashMap::new(), None).unwrap();
     assert!(options(&flat_target, "--headless").is_empty());
+    let flat_vars = options(&flat_target, "--env");
+    assert!(!flat_vars.contains(&"NPT_VR_HEADLESS_MIRROR=1"));
+    assert!(
+        !flat_vars
+            .iter()
+            .any(|v| v.starts_with("NPT_PRESENT_QUEUE=")),
+        "{flat_vars:?}"
+    );
 
     let mut vr = linux_config(&root);
     vr.settings.vr_mode = crate::vr::VrMode::OpenXr;
@@ -1203,9 +1215,13 @@ fn vr_headless_passes_headless_flag_only_in_vr_mode() {
     let vr_target =
         wine::target::<Plain>(&vr, &game(&install), &launched, HashMap::new(), None).unwrap();
     assert_eq!(options(&vr_target, "--headless"), vec!["on"]);
+    assert_eq!(options(&vr_target, "--frame-rate"), vec!["0"]);
     assert!(options(&vr_target, "--low-latency").is_empty());
     assert!(options(&vr_target, "--max-drawables").is_empty());
-    assert!(options(&vr_target, "--env").contains(&"NPT_VR_HEADLESS_MIRROR=1"));
+    let vr_vars = options(&vr_target, "--env");
+    assert!(vr_vars.contains(&"NPT_VR_HEADLESS_MIRROR=1"), "{vr_vars:?}");
+    assert!(vr_vars.contains(&"NPT_PRESENT_QUEUE=0"), "{vr_vars:?}");
+    assert!(vr_vars.contains(&"NPT_WSD_PACING=off"), "{vr_vars:?}");
 
     let mut vr_visible = linux_config(&root);
     vr_visible.settings.vr_mode = crate::vr::VrMode::OpenXr;
@@ -1214,6 +1230,11 @@ fn vr_headless_passes_headless_flag_only_in_vr_mode() {
         wine::target::<Plain>(&vr_visible, &game(&install), &launched, HashMap::new(), None)
             .unwrap();
     assert!(options(&visible_target, "--headless").is_empty());
+    assert_eq!(options(&visible_target, "--frame-rate"), vec!["0"]);
+    let visible_vars = options(&visible_target, "--env");
+    assert!(!visible_vars.contains(&"NPT_VR_HEADLESS_MIRROR=1"));
+    assert!(visible_vars.contains(&"NPT_WSD_PACING=off"), "{visible_vars:?}");
+    assert!(visible_vars.contains(&"NPT_PRESENT_QUEUE=3"), "{visible_vars:?}");
 }
 
 #[test]
@@ -1500,10 +1521,10 @@ fn smart_frame_pacing_matches_display_refresh_for_metalfx_and_respects_overrides
     assert_eq!(effective_frame_cap(&fg, Some(120), None), Some(120));
     assert_eq!(effective_frame_cap(&fg, None, None), Some(60));
 
-    // MetalFX Spatial on a <= 60 Hz panel paces to panel refresh; > 60 Hz stays uncapped.
+    // MetalFX Spatial without FrameGen stays uncapped regardless of panel refresh.
     let mut spatial = linux_config(&root);
     spatial.settings.metalfx_spatial = true;
-    assert_eq!(effective_frame_cap(&spatial, Some(60), None), Some(60));
+    assert_eq!(effective_frame_cap(&spatial, Some(60), None), None);
     assert_eq!(effective_frame_cap(&spatial, Some(120), None), None);
 
     // Explicit OBELISK_SMART_PACING=0/off disables auto-pacing; =1 or Hz forces it.
@@ -1561,8 +1582,13 @@ fn smart_frame_pacing_matches_display_refresh_for_metalfx_and_respects_overrides
         None,
     )
     .unwrap();
-    assert_eq!(options(&spatial_target, "--frame-rate"), ["60"]);
+    assert_eq!(options(&spatial_target, "--frame-rate"), ["0"]);
     assert_eq!(options(&spatial_target, "--metal-hud"), ["on"]);
+    assert!(
+        options(&spatial_target, "--env").contains(&"NPT_WSD_PACING=off"),
+        "{:?}",
+        options(&spatial_target, "--env")
+    );
 
     let mut host_pacing = base.clone();
     host_pacing.settings.host_smart_pacing = Some("72".to_owned());
@@ -1578,9 +1604,10 @@ fn smart_frame_pacing_matches_display_refresh_for_metalfx_and_respects_overrides
     assert_eq!(options(&host_target, "--frame-rate"), ["72"]);
     assert_eq!(options(&host_target, "--metal-hud"), ["log"]);
 
-    // Low-latency Spatial without FrameGen emits --frame-rate + --max-drawables 2
+    // Low-latency capped Spatial without FrameGen emits --frame-rate + --max-drawables 2
     // without forcing NPT_WSD_PACING=latch.
     let mut low_lat_spatial = spatial_60.clone();
+    low_lat_spatial.settings.frame_cap = Some(60);
     low_lat_spatial.settings.low_latency = true;
     let low_lat_target = wine::target::<Plain>(
         &low_lat_spatial,

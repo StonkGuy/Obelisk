@@ -658,7 +658,9 @@ struct VRView: View {
                 ObeliskRow(title: L10n.string("ui.vr.streaming.framegen")) {
                     SymbolTile(name: "bolt.horizontal.fill", colors: TileColors.gold)
                 } detail: {
-                    Text(L10n.string("ui.vr.streaming.framegen_detail"))
+                    Text(vr.frameGenMode == .macOpticalFlow
+                         ? L10n.string("ui.vr.framegen.mac_optical_flow_detail")
+                         : L10n.string("ui.vr.streaming.framegen_detail"))
                 } accessory: {
                     GlassMenuPicker(
                         title: L10n.string("ui.vr.streaming.framegen"),

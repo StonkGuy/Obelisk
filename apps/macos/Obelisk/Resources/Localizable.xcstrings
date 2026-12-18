@@ -67267,7 +67267,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Auto Fill (Fill Dropped Frames)"
+            "value" : "Auto Fill (Headset)"
           }
         },
         "es" : {
@@ -67304,6 +67304,112 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "自动补帧 (填补丢帧)"
+          }
+        }
+      }
+    },
+    "ui.vr.framegen.mac_optical_flow" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mac Optical Flow (Experimentell)"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mac Optical Flow (Experimental)"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Flujo óptico en Mac (Experimental)"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Flux optique Mac (Expérimental)"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Flusso ottico Mac (Sperimentale)"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mac オプティカルフロー (実験的)"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fluxo Óptico no Mac (Experimental)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mac 光流插帧 (实验性)"
+          }
+        }
+      }
+    },
+    "ui.vr.framegen.mac_optical_flow_detail" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erzeugt Zwischenbilder pro Auge auf Apple Silicon via MetalFX Optical Flow (automatischer Bypass bei hoher GPU-Last)."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Synthesizes intermediate per-eye frames on Apple Silicon via MetalFX Optical Flow (auto-bypasses when GPU-bound or near refresh rate)."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Genera cuadros intermedios por ojo en Apple Silicon con MetalFX Optical Flow (se desactiva automáticamente si la GPU está saturada o cerca de los Hz)."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Synthétise des images intermédiaires par œil sur Apple Silicon via MetalFX Optical Flow (contournement auto si le GPU est saturé)."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sintetizza fotogrammi intermedi per occhio su Apple Silicon tramite MetalFX Optical Flow (bypass automatico se la GPU è satura)."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apple Silicon 上で MetalFX Optical Flow により各目の中間フレームを生成します（GPU負荷が高い場合やリフレッシュレート付近では自動バイパス）。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sintetiza quadros intermediários por olho no Apple Silicon via MetalFX Optical Flow (desativa automaticamente quando a GPU estiver no limite)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 Apple Silicon 上通过 MetalFX 光流为双眼分别生成中间帧（GPU 满载或接近刷新率时自动旁路）。"
           }
         }
       }
@@ -67373,7 +67479,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Half-Rate 2× (SpaceWarp)"
+            "value" : "SpaceWarp / SSW (Headset)"
           }
         },
         "es" : {

@@ -135,6 +135,7 @@ enum VRFrameGenMode: Int, CaseIterable, Identifiable, Sendable {
     case off = 0
     case autoFill = 1
     case spaceWarp = 2
+    case macOpticalFlow = 3
 
     var id: Int { rawValue }
 
@@ -143,6 +144,7 @@ enum VRFrameGenMode: Int, CaseIterable, Identifiable, Sendable {
         case .off: L10n.string("ui.vr.framegen.off")
         case .autoFill: L10n.string("ui.vr.framegen.auto_fill")
         case .spaceWarp: L10n.string("ui.vr.framegen.spacewarp")
+        case .macOpticalFlow: L10n.string("ui.vr.framegen.mac_optical_flow")
         }
     }
 }
@@ -2198,6 +2200,7 @@ final class VRModel {
         env["VR_ABR"] = adaptiveBitrate ? "1" : "0"
         env["VR_DISPLAY_LOCK"] = displayLockPacing ? "1" : "0"
         env["VR_HEADSET_UPSCALE"] = headsetUpscale ? "1" : "0"
+        env["VR_METALFX_FRAMEGEN"] = frameGenMode == .macOpticalFlow ? "1" : "0"
         env["VR_FACE_TRACKING"] = faceTrackingOSC ? "1" : "0"
         env["VR_SLIMEVR_VMC"] = slimeVRFeeder ? "1" : "0"
         env["VR_MIC"] = useQuestMic ? "quest" : ""
@@ -2208,6 +2211,7 @@ final class VRModel {
             env["VR_ALVR_IP"] = trimmedAlvrIp
         }
         env["VR_VD"] = vdEnabled ? "1" : "0"
+        env["VR_VD_SSW"] = frameGenMode == .spaceWarp ? "on" : (frameGenMode == .macOpticalFlow ? "off" : "headset")
         if vdEnabled && vdPendingPair {
             env["VR_VD_PAIR"] = "1"
             vdPendingPair = false

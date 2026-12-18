@@ -95,14 +95,12 @@ pub(crate) const SMART_PACING_ENV: &str = "OBELISK_SMART_PACING";
 ///    - integer `>= 20` pins to that Hz;
 ///    - `1`/`on`/`true` forces `display_rate.unwrap_or(60)`.
 /// 4. Auto-match display refresh (`display_rate.unwrap_or(60)`) when MetalFX
-///    Frame Generation is enabled, or when MetalFX Spatial is active on a
-///    `<= 60 Hz` panel (preventing ~35% dropped uncapped DXMT frames from
-///    contending with `wsd` on M2).
+///    Frame Generation is enabled.
 pub(crate) fn effective_frame_cap_for(
     vr_enabled: bool,
     explicit_frame_cap: Option<u32>,
     metalfx_framegen: bool,
-    metalfx_spatial: bool,
+    _metalfx_spatial: bool,
     var_override: Option<&str>,
     display_rate: Option<u32>,
     env_override: Option<&str>,
@@ -131,9 +129,6 @@ pub(crate) fn effective_frame_cap_for(
     }
     if metalfx_framegen {
         return Some(display_rate.unwrap_or(DEFAULT_SMART_PACE_HZ));
-    }
-    if metalfx_spatial && display_rate.is_some_and(|hz| hz <= DEFAULT_SMART_PACE_HZ) {
-        return display_rate;
     }
     None
 }
@@ -238,6 +233,8 @@ static FACTS: Facts = Facts {
             "NPT_DEBUG",
             "NPT_WSD_PACING",
             "NPT_MAX_FRAME_LATENCY",
+            "NPT_PRESENT_QUEUE",
+            "NPT_VR_HEADLESS_MIRROR",
             super::SCROLL_PERCENT,
             // The launcher sets them for DXMT's render server alone.
             "DXMT_APP_NAME",
@@ -642,6 +639,8 @@ impl Adapter for LinuxEngine {
         }
         if let Some(cap) = resolved_frame_cap(config) {
             arguments.extend(["--frame-rate".to_owned(), cap.to_string()]);
+        } else {
+            arguments.extend(["--frame-rate".to_owned(), "0".to_owned()]);
         }
         match hud_mode {
             crate::metal_hud::Mode::Visible => {
@@ -858,25 +857,39 @@ fn guest_environment(config: &Config) -> Vec<(String, String)> {
     // In low-latency mode without FrameGen, avoid forcing NPT_WSD_PACING=latch
     // so pacing ack stays decoupled from buffer release.
     let force_latch = !config.settings.low_latency || config.settings.metalfx_framegen;
-    let frame_cap = resolved_frame_cap(config)
-        .into_iter()
-        .flat_map(move |cap| {
+    let frame_cap = match resolved_frame_cap(config) {
+        Some(cap) => {
             let wsd_pacing =
                 force_latch.then(|| ("NPT_WSD_PACING".to_owned(), "latch".to_owned()));
             let gl_frame_lock =
                 (cap >= 20).then(|| ("WINE_GL_FRAME_LOCK".to_owned(), cap.to_string()));
-            wsd_pacing.into_iter().chain(gl_frame_lock)
-        });
+            [wsd_pacing, gl_frame_lock]
+        }
+        None => [Some(("NPT_WSD_PACING".to_owned(), "off".to_owned())), None],
+    };
     // Neptune's swapchain lets the game queue one frame ahead, not three (desktop mode only).
     let low_latency = (config.settings.low_latency && !config.settings.vr_mode.is_enabled())
         .then(|| ("NPT_MAX_FRAME_LATENCY".to_owned(), "1".to_owned()));
-    let vr_headless_mirror = (config.settings.vr_mode.is_enabled() && config.settings.vr_headless)
-        .then(|| ("NPT_VR_HEADLESS_MIRROR".to_owned(), "1".to_owned()));
+    let vr_env = if config.settings.vr_mode.is_enabled() {
+        if config.settings.vr_headless {
+            [
+                Some(("NPT_VR_HEADLESS_MIRROR".to_owned(), "1".to_owned())),
+                Some(("NPT_PRESENT_QUEUE".to_owned(), "0".to_owned())),
+            ]
+        } else {
+            [
+                Some(("NPT_PRESENT_QUEUE".to_owned(), "3".to_owned())),
+                None,
+            ]
+        }
+    } else {
+        [None, None]
+    };
     own.into_iter()
         .map(|(name, value)| (name.to_owned(), value))
-        .chain(frame_cap)
+        .chain(frame_cap.into_iter().flatten())
         .chain(low_latency)
-        .chain(vr_headless_mirror)
+        .chain(vr_env.into_iter().flatten())
         .chain(super::scroll_percent(config))
         .chain(locale)
         .chain(config.settings.variables.clone())
