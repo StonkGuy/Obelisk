@@ -3259,8 +3259,8 @@ XRAPI_ATTR XrResult XRAPI_CALL rt_xrWaitFrame(XrSession session, const XrFrameWa
     }
     { int64_t e = now_ns(); g_sumWait += (e - now) / 1e6; g_nWait++; }
     /* Closed-loop Reflex GPU pacing:
-     * 1) Never allow >= 2 raw pending GPU copies ahead of us (or >= 2 signaled frames with MTLSharedEvent
-     *    so at least 1 of the 3 SHM_SLOTS stays free for the next submission).
+     * 1) Never allow >= 2 raw pending GPU copies ahead of us (or >= 3 signaled frames with MTLSharedEvent,
+     *    keeping up to 2 GPU frames pipelined ahead so CPU+GPU overlap smoothly).
      * 2) When GPU queue backlog (espera GPU - framePeriod) exceeds ~8 ms (e.g. heavy 20 FPS
      *    GPU-bound worlds where DXMT/virgl already holds 1 full frame on the GPU when
      *    xrWaitFrame runs), shift g_reflexDelayMs of that queue wait BEFORE xrWaitFrame so
@@ -3281,7 +3281,7 @@ XRAPI_ATTR XrResult XRAPI_CALL rt_xrWaitFrame(XrSession session, const XrFrameWa
         uint64_t done = (syncEv && f && fval > 0) ? ID3D11Fence_GetCompletedValue(f) : fval;
         LeaveCriticalSection(&g_gpuLock);
         if (!syncEv) break;
-        if (!f || fval <= done || fval - done < 2) break;
+        if (!f || fval <= done || fval - done < 3) break;
         if (now_ns() - q0 > 120000000LL) break;
         Sleep(1);
     }
@@ -3460,6 +3460,13 @@ static void readback(Session *s, const XrCompositionLayerProjection *pl, const X
             ShmHdr *sh = (ShmHdr *)g_shm;
             int ss = -1;
             for (int i = 0; i < SHM_SLOTS; i++) if (!g_gpuPending[i] && InterlockedCompareExchange(&sh->state[i], 2, 0) == 0) { ss = i; break; }
+            if (ss < 0 && g_gpuSyncEvent) {
+                int64_t sw0 = now_ns();
+                while (ss < 0 && now_ns() - sw0 < 5000000LL) {
+                    Sleep(1);
+                    for (int i = 0; i < SHM_SLOTS; i++) if (!g_gpuPending[i] && InterlockedCompareExchange(&sh->state[i], 2, 0) == 0) { ss = i; break; }
+                }
+            }
             if (ss < 0) {
                 if (!g_shmFullSince) g_shmFullSince = now_ns();
                 else if (now_ns() - g_shmFullSince > 1500000000LL) {
