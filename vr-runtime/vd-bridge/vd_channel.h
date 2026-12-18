@@ -62,6 +62,6 @@ size_t send_video_frame(Channel &, const FrameMetadata & md, std::span<const uin
 
 int listen_tcp(uint16_t port, uint16_t & bound_port);
 int bind_udp(uint16_t port, uint16_t & bound_port);
-void tune_socket(int fd, bool keepalive);
+void tune_socket(int fd, bool keepalive, int service_type = -1);
 int connect_tcp(const std::string & host, uint16_t port);
 } // namespace obelisk::vd

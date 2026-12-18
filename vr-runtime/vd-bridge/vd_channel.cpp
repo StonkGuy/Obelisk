@@ -378,7 +378,7 @@ size_t send_video_frame(Channel & c, const FrameMetadata & md, std::span<const u
 	return 1 + sizeof md + eye0.size() + 1 + sizeof sh + eye1.size();
 }
 
-void tune_socket(int fd, bool keepalive)
+void tune_socket(int fd, bool keepalive, int service_type)
 {
 	int one = 1;
 	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -389,6 +389,10 @@ void tune_socket(int fd, bool keepalive)
 	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 	if (keepalive)
 		setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+#ifdef SO_NET_SERVICE_TYPE
+	if (service_type >= 0)
+		setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &service_type, sizeof service_type);
+#endif
 }
 
 static int bind_any(int type, uint16_t port, uint16_t & bound)

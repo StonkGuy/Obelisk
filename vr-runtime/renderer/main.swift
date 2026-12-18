@@ -495,11 +495,10 @@ final class Foveator {
     struct QuadVertex { var pos: SIMD4<Float>; var uv: SIMD2<Float>; var pad: SIMD2<Float> }
     /// (siempre: también agranda con MetalFX la imagen del juego dibujada más chica y la ubica si se recortó el campo de visión)
     static let shared: Foveator? = Foveator()
-    private static let vdFovLock = NSLock()
-    private static var _vdFoveationActive = false
+    private static let _vdFoveationActive = Atomic<Bool>(false)
     static var vdFoveationActive: Bool {
-        get { vdFovLock.lock(); defer { vdFovLock.unlock() }; return _vdFoveationActive }
-        set { vdFovLock.lock(); _vdFoveationActive = newValue; vdFovLock.unlock() }
+        get { _vdFoveationActive.load(ordering: .relaxed) }
+        set { _vdFoveationActive.store(newValue, ordering: .relaxed) }
     }
     static func vdForward(_ u: Double) -> Double {
         let x = min(1.0, max(0.0, u))
@@ -2614,10 +2613,22 @@ func configureRec709(_ s: VTCompressionSession) {
     VTSessionSetProperty(s, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
 }
 
+private let rec709Attachments: CFDictionary = [
+    kCVImageBufferColorPrimariesKey: kCVImageBufferColorPrimaries_ITU_R_709_2,
+    kCVImageBufferTransferFunctionKey: kCVImageBufferTransferFunction_ITU_R_709_2,
+    kCVImageBufferYCbCrMatrixKey: kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+] as CFDictionary
+
 func tagRec709(_ pb: CVPixelBuffer) {
-    CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
-    CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
-    CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+    if let cp = CVBufferCopyAttachment(pb, kCVImageBufferColorPrimariesKey, nil),
+       CFEqual(cp, kCVImageBufferColorPrimaries_ITU_R_709_2),
+       let tf = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nil),
+       CFEqual(tf, kCVImageBufferTransferFunction_ITU_R_709_2),
+       let ym = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil),
+       CFEqual(ym, kCVImageBufferYCbCrMatrix_ITU_R_709_2) {
+        return
+    }
+    CVBufferSetAttachments(pb, rec709Attachments, .shouldPropagate)
 }
 
 /// Hardware-accelerated VTPixelTransferSession scaler using area-averaging downsampling
@@ -3300,6 +3311,10 @@ final class Encoder {
         return nil
     }
 
+    private static let forceKeyFrameProps: CFDictionary = [
+        kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue!
+    ] as CFDictionary
+
     func encode(_ pb: CVPixelBuffer, frameNo: Int64, poseId: UInt32, forceKey: Bool, start: UInt64, headsetSgsr: Bool = false) {
         // Never sleep in encodeQueue after a game has already rendered its frame — that only adds
         // dead latency and throttles game submission rate. Encode & transmit immediately.
@@ -3318,27 +3333,32 @@ final class Encoder {
             onVideoSizeChange?(encW, encH, headsetSgsr)
         }
         tagRec709(pb)
-        var propsDict: [String: Any] = [:]
+        var props: CFDictionary? = nil
         var usedLtrRefresh = false
-        if effectiveKey {
-            propsDict[kVTEncodeFrameOptionKey_ForceKeyFrame as String] = true
-        } else if ltrEnabled {
-            ltrLock.lock()
-            let wantRefresh = pendingLtrRefresh
-            pendingLtrRefresh = false
-            ltrLock.unlock()
-            if wantRefresh {
-                propsDict[kVTEncodeFrameOptionKey_ForceLTRRefresh as String] = true
-                usedLtrRefresh = true
+        if effectiveKey && !ltrEnabled {
+            props = Self.forceKeyFrameProps
+        } else if effectiveKey || ltrEnabled {
+            var propsDict: [String: Any] = [:]
+            if effectiveKey {
+                propsDict[kVTEncodeFrameOptionKey_ForceKeyFrame as String] = true
+            } else {
+                ltrLock.lock()
+                let wantRefresh = pendingLtrRefresh
+                pendingLtrRefresh = false
+                ltrLock.unlock()
+                if wantRefresh {
+                    propsDict[kVTEncodeFrameOptionKey_ForceLTRRefresh as String] = true
+                    usedLtrRefresh = true
+                }
             }
-        }
-        if ltrEnabled {
-            let acks = ltr.drainPendingAcks()
-            if !acks.isEmpty {
-                propsDict[kVTEncodeFrameOptionKey_AcknowledgedLTRTokens as String] = acks as CFArray
+            if ltrEnabled {
+                let acks = ltr.drainPendingAcks()
+                if !acks.isEmpty {
+                    propsDict[kVTEncodeFrameOptionKey_AcknowledgedLTRTokens as String] = acks as CFArray
+                }
             }
+            if !propsDict.isEmpty { props = propsDict as CFDictionary }
         }
-        let props: CFDictionary? = propsDict.isEmpty ? nil : (propsDict as CFDictionary)
         let pts = CMTime(value: frameNo, timescale: CMTimeScale(FPS))
         let link = self.link, shared = self.shared
         let encT = DispatchTime.now().uptimeNanoseconds
@@ -7559,10 +7579,12 @@ final class NativeLink {
         let s = socket(AF_INET6, SOCK_DGRAM, 0)
         guard s >= 0 else { print("[quest] UDP media socket failed"); return }
         var one: Int32 = 1, zero: Int32 = 0, big: Int32 = 4 << 20
+        var svcVideo: Int32 = NET_SERVICE_TYPE_VI
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(s, Int32(IPPROTO_IPV6), IPV6_V6ONLY, &zero, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(s, SOL_SOCKET, SO_SNDBUF, &big, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(s, SOL_SOCKET, SO_RCVBUF, &big, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(s, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcVideo, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in6()
         addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
         addr.sin6_family = sa_family_t(AF_INET6)
@@ -7633,6 +7655,23 @@ final class NativeLink {
         send(cfg)
     }
 
+    @inline(__always)
+    private func sendDatagramWithRetry(_ sock: Int32, _ mh: UnsafeMutablePointer<msghdr>, retryBudget: inout Int) -> Int {
+        var retries = 0
+        while true {
+            if Darwin.sendmsg(sock, mh, 0) >= 0 { return 1 }
+            let err = errno
+            if err == EINTR { continue }
+            if (err == ENOBUFS || err == EAGAIN) && retries < 2 && retryBudget > 0 {
+                retries += 1
+                retryBudget -= 1
+                usleep(useconds_t(50 * retries))
+                continue
+            }
+            return (err == ENOBUFS || err == EAGAIN) ? 0 : -1
+        }
+    }
+
     /// Fast zero-HOL UDP + GF(256) Reed-Solomon FEC video frame sender.
     /// Supports up to 1024 shards (~1.4 MB/frame over USB-C 1400B payloads, ~1.2 MB/frame over Wi-Fi 1180B payloads).
     /// Uses scatter-gather `sendmsg` (iovec[2]: 32B QVF1 header + direct payload pointer) for zero per-shard memcpy.
@@ -7694,6 +7733,8 @@ final class NativeLink {
                                     mh.msg_name = UnsafeMutableRawPointer(dp)
                                     mh.msg_namelen = peerLenCopy
                                     mh.msg_iov = iovBase
+                                    var retryBudget = 8
+                                    var droppedShards = 0
                                     for idx in 0..<totalShards {
                                         hdrBytes[20] = UInt8((idx >> 8) & 0xFF)
                                         hdrBytes[21] = UInt8(idx & 0xFF)
@@ -7704,7 +7745,6 @@ final class NativeLink {
                                             if avail == shardLen {
                                                 iovBase[1] = iovec(iov_base: UnsafeMutableRawPointer(mutating: srcBase.advanced(by: off)), iov_len: shardLen)
                                                 mh.msg_iovlen = 2
-                                                _ = sendmsg(sock, &mh, 0)
                                             } else {
                                                 let padRem = shardLen - avail
                                                 let zPtr: UnsafeMutableRawPointer
@@ -7722,7 +7762,6 @@ final class NativeLink {
                                                     iovBase[1] = iovec(iov_base: zPtr, iov_len: padRem)
                                                     mh.msg_iovlen = 2
                                                 }
-                                                _ = sendmsg(sock, &mh, 0)
                                             }
                                         } else {
                                             // VRmin can decode as soon as k packets arrive. Send all
@@ -7732,7 +7771,15 @@ final class NativeLink {
                                                 into: padPtr.assumingMemoryBound(to: UInt8.self))
                                             iovBase[1] = iovec(iov_base: padPtr, iov_len: shardLen)
                                             mh.msg_iovlen = 2
-                                            _ = sendmsg(sock, &mh, 0)
+                                        }
+                                        let rc = sendDatagramWithRetry(sock, &mh, retryBudget: &retryBudget)
+                                        if rc < 0 { break }
+                                        if rc == 0 {
+                                            droppedShards += 1
+                                            if droppedShards > m { break }
+                                        }
+                                        if !isCable && (idx & 7) == 7 && idx + 1 < totalShards {
+                                            usleep(40)
                                         }
                                     }
                                 }
@@ -7898,6 +7945,8 @@ final class NativeLink {
                 if c < 0 { continue }
                 setsockopt(c, Int32(IPPROTO_TCP), TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
                 setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+                var svcTcp: Int32 = (TRANSPORT_MODE == "tcp") ? NET_SERVICE_TYPE_VI : NET_SERVICE_TYPE_VO
+                setsockopt(c, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcTcp, socklen_t(MemoryLayout<Int32>.size))
                 var big: Int32 = 4 << 20
                 setsockopt(c, SOL_SOCKET, SO_SNDBUF, &big, socklen_t(MemoryLayout<Int32>.size))
                 // Quest apagado o fuera de alcance: sin respuesta, macOS seguía reintentando más de medio minuto antes de
@@ -8832,9 +8881,7 @@ final class VRRecorder {
     }
 
     private func attachRec709(_ pb: CVPixelBuffer) {
-        CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
-        CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
-        CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+        tagRec709(pb)
     }
 
     private func drawCTLine(_ text: String, font: CTFont, color: CGColor, in ctx: CGContext, x: CGFloat, y: CGFloat) {
@@ -12262,10 +12309,13 @@ final class ALVRLink {
     private var _peerIP = ""
     private var lastCmdMtime: Date?
     private let cmdWatcher = VnodeWatcher(path: "alvr-connect.json")
-    private var pendingVideo = false
+    private var inFlightVideo = 0
+    private var needKeyAfterDrop = false
+    private var idrRequested = false
 
     var isConnected: Bool { lock.lock(); defer { lock.unlock() }; return _connected }
     var onConnect: (() -> Void)?
+    var onRequestIDR: (() -> Void)?
 
     func start(handler: @escaping (Data) -> Void) {
         guard env["VR_ALVR"] == "1" else { return }
@@ -12350,6 +12400,9 @@ final class ALVRLink {
             let was = self._connected
             self._connected = false
             self.clientFD = -1
+            self.inFlightVideo = 0
+            self.needKeyAfterDrop = false
+            self.idrRequested = false
             self.lock.unlock()
             Darwin.close(cfd)
             if was {
@@ -12364,6 +12417,9 @@ final class ALVRLink {
         let cfd = clientFD; clientFD = -1
         let lfd = listenFD; listenFD = -1
         _connected = false
+        inFlightVideo = 0
+        needKeyAfterDrop = false
+        idrRequested = false
         lock.unlock()
         if cfd >= 0 { Darwin.close(cfd) }
         if lfd >= 0 { Darwin.close(lfd) }
@@ -12373,14 +12429,18 @@ final class ALVRLink {
     private func handleStatus(_ body: Data) {
         guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let ev = obj["event"] as? String else { return }
+        if ev == "request_idr" {
+            onRequestIDR?()
+            return
+        }
         if ev == "connected" {
             let name = (obj["displayName"] as? String) ?? "ALVR Headset"
             let ip = (obj["ip"] as? String) ?? ""
-            lock.lock(); _connected = true; _displayName = name; _peerIP = ip; lock.unlock()
+            lock.lock(); _connected = true; _displayName = name; _peerIP = ip; inFlightVideo = 0; needKeyAfterDrop = false; idrRequested = false; lock.unlock()
             print("[alvr] Connected: \(name) (\(ip))")
             onConnect?()
         } else if ev == "disconnected" {
-            lock.lock(); _connected = false; lock.unlock()
+            lock.lock(); _connected = false; inFlightVideo = 0; needKeyAfterDrop = false; idrRequested = false; lock.unlock()
             print("[alvr] Disconnected")
         }
         var msg = obj
@@ -12395,14 +12455,42 @@ final class ALVRLink {
     }
 
     func sendVideo(_ annexB: Data, poseId: UInt32, isKey: Bool) {
-        guard isConnected else { return }
+        var triggerIDR = false
         lock.lock()
-        if pendingVideo && !isKey { lock.unlock(); return }
-        pendingVideo = true
+        guard _connected else { lock.unlock(); return }
+        if inFlightVideo > 0 {
+            needKeyAfterDrop = true
+            lock.unlock()
+            return
+        }
+        if !isKey && needKeyAfterDrop {
+            if !idrRequested {
+                idrRequested = true
+                triggerIDR = true
+            }
+            lock.unlock()
+            if triggerIDR { onRequestIDR?() }
+            return
+        }
+        if isKey {
+            needKeyAfterDrop = false
+            idrRequested = false
+        }
+        inFlightVideo += 1
         lock.unlock()
         sendQ.async { [weak self] in
             guard let self else { return }
-            defer { self.lock.lock(); self.pendingVideo = false; self.lock.unlock() }
+            defer {
+                var askIDR = false
+                self.lock.lock()
+                self.inFlightVideo = max(0, self.inFlightVideo - 1)
+                if self._connected && self.inFlightVideo == 0 && self.needKeyAfterDrop && !self.idrRequested {
+                    self.idrRequested = true
+                    askIDR = true
+                }
+                self.lock.unlock()
+                if askIDR { self.onRequestIDR?() }
+            }
             let totalLen = UInt32(6 + annexB.count)
             var hdr = (
                 UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
@@ -12472,7 +12560,9 @@ final class VDLink {
     private var _peerIP = ""
     private var lastCmdMtime: Date?
     private let cmdWatcher = VnodeWatcher(path: "vd-command.json")
-    private var pendingVideo = false
+    private var inFlightVideo = 0
+    private var needKeyAfterDrop = false
+    private var idrRequested = false
 
     var isConnected: Bool { lock.lock(); defer { lock.unlock() }; return _connected }
     var onConnect: (() -> Void)?
@@ -12559,6 +12649,9 @@ final class VDLink {
             let was = self._connected
             self._connected = false
             self.clientFD = -1
+            self.inFlightVideo = 0
+            self.needKeyAfterDrop = false
+            self.idrRequested = false
             self.lock.unlock()
             Darwin.close(cfd)
             if was {
@@ -12574,6 +12667,9 @@ final class VDLink {
         let cfd = clientFD; clientFD = -1
         let lfd = listenFD; listenFD = -1
         _connected = false
+        inFlightVideo = 0
+        needKeyAfterDrop = false
+        idrRequested = false
         lock.unlock()
         if cfd >= 0 { Darwin.close(cfd) }
         if lfd >= 0 { Darwin.close(lfd) }
@@ -12590,11 +12686,11 @@ final class VDLink {
         if ev == "connected" {
             let name = (obj["displayName"] as? String) ?? "Virtual Desktop Headset"
             let ip = (obj["ip"] as? String) ?? ""
-            lock.lock(); _connected = true; _displayName = name; _peerIP = ip; lock.unlock()
+            lock.lock(); _connected = true; _displayName = name; _peerIP = ip; inFlightVideo = 0; needKeyAfterDrop = false; idrRequested = false; lock.unlock()
             print("[vd] Connected: \(name) (\(ip))")
             onConnect?()
         } else if ev == "disconnected" {
-            lock.lock(); _connected = false; lock.unlock()
+            lock.lock(); _connected = false; inFlightVideo = 0; needKeyAfterDrop = false; idrRequested = false; lock.unlock()
             print("[vd] Disconnected")
             onDisconnect?()
         }
@@ -12610,14 +12706,42 @@ final class VDLink {
     }
 
     func sendVideo(_ annexB: Data, poseId: UInt32, isKey: Bool, elapsedTenths: UInt16) {
-        guard isConnected else { return }
+        var triggerIDR = false
         lock.lock()
-        if pendingVideo && !isKey { lock.unlock(); return }
-        pendingVideo = true
+        guard _connected else { lock.unlock(); return }
+        if inFlightVideo > 0 {
+            needKeyAfterDrop = true
+            lock.unlock()
+            return
+        }
+        if !isKey && needKeyAfterDrop {
+            if !idrRequested {
+                idrRequested = true
+                triggerIDR = true
+            }
+            lock.unlock()
+            if triggerIDR { onRequestIDR?() }
+            return
+        }
+        if isKey {
+            needKeyAfterDrop = false
+            idrRequested = false
+        }
+        inFlightVideo += 1
         lock.unlock()
         sendQ.async { [weak self] in
             guard let self else { return }
-            defer { self.lock.lock(); self.pendingVideo = false; self.lock.unlock() }
+            defer {
+                var askIDR = false
+                self.lock.lock()
+                self.inFlightVideo = max(0, self.inFlightVideo - 1)
+                if self._connected && self.inFlightVideo == 0 && self.needKeyAfterDrop && !self.idrRequested {
+                    self.idrRequested = true
+                    askIDR = true
+                }
+                self.lock.unlock()
+                if askIDR { self.onRequestIDR?() }
+            }
             let totalLen = UInt32(8 + annexB.count)
             var hdr = (
                 UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
@@ -12694,6 +12818,9 @@ Link.videoSink = { annexB, poseId, isKey, isLtrRefresh, ltrToken, elapsed in
 }
 alvr.onConnect = {
     AdaptiveRelease.shared.reset()
+    encoder.requestRecovery(preferLtr: false)
+}
+alvr.onRequestIDR = {
     encoder.requestRecovery(preferLtr: false)
 }
 vd.onConnect = {

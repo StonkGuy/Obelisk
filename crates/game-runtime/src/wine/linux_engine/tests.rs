@@ -440,6 +440,8 @@ fn low_input_delay_reaches_neptune_s_swapchain_in_the_guest() {
     let (on, off) = (started(true), started(false));
 
     assert!(options(&on, "--env").contains(&"NPT_MAX_FRAME_LATENCY=1"));
+    assert_eq!(options(&on, "--low-latency"), ["on"]);
+    assert!(options(&off, "--low-latency").is_empty());
     assert_eq!(options(&on, "--max-drawables"), ["2"]);
     assert!(options(&off, "--max-drawables").is_empty());
     config.settings.scroll_percent = 50;
@@ -1201,6 +1203,7 @@ fn vr_headless_passes_headless_flag_only_in_vr_mode() {
     let vr_target =
         wine::target::<Plain>(&vr, &game(&install), &launched, HashMap::new(), None).unwrap();
     assert_eq!(options(&vr_target, "--headless"), vec!["on"]);
+    assert!(options(&vr_target, "--low-latency").is_empty());
     assert!(options(&vr_target, "--max-drawables").is_empty());
     assert!(options(&vr_target, "--env").contains(&"NPT_VR_HEADLESS_MIRROR=1"));
 
@@ -1588,6 +1591,7 @@ fn smart_frame_pacing_matches_display_refresh_for_metalfx_and_respects_overrides
     )
     .unwrap();
     assert_eq!(options(&low_lat_target, "--frame-rate"), ["60"]);
+    assert_eq!(options(&low_lat_target, "--low-latency"), ["on"]);
     assert_eq!(options(&low_lat_target, "--max-drawables"), ["2"]);
     let low_lat_vars = options(&low_lat_target, "--env");
     assert!(

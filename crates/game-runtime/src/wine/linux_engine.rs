@@ -623,7 +623,12 @@ impl Adapter for LinuxEngine {
                 arguments.extend(["--metalfx-framegen".to_owned(), "on".to_owned()]);
             }
             if config.settings.low_latency {
-                arguments.extend(["--max-drawables".to_owned(), "2".to_owned()]);
+                arguments.extend([
+                    "--low-latency".to_owned(),
+                    "on".to_owned(),
+                    "--max-drawables".to_owned(),
+                    "2".to_owned(),
+                ]);
             }
         } else if config.settings.vr_headless {
             arguments.extend(["--headless".to_owned(), "on".to_owned()]);

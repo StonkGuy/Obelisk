@@ -470,6 +470,8 @@ public:
 			std::lock_guard lk(send_mutex);
 			send_queue.clear();
 			free_bits.clear();
+			awaiting_idr = false;
+			idr_requested = false;
 			send_cv.notify_all();
 		}
 		{
@@ -504,48 +506,99 @@ public:
 		if (not is_connected.load(std::memory_order_acquire) or annexb.empty())
 			return;
 		std::vector<uint8_t> bits;
+		bool drop_frame = false;
 		bool send_req_idr = false;
 		{
 			std::lock_guard lk(send_mutex);
-			if (not send_queue.empty())
+			if (sender_busy and awaiting_idr)
+			{
+				++frames_dropped;
+				drop_frame = true;
+			}
+			else
 			{
 				size_t dropped = 0;
-				for (auto it = send_queue.begin(); it != send_queue.end();)
+				bool queued_video = false;
+				if (not send_queue.empty())
 				{
-					if (not it->fmt)
+					for (auto it = send_queue.begin(); it != send_queue.end();)
 					{
-						++dropped;
-						if (free_bits.size() < 2)
+						if (not it->fmt)
 						{
-							it->bits.clear();
-							free_bits.push_back(std::move(it->bits));
+							queued_video = true;
+							// Do not let an incoming P-frame evict a queued IDR.
+							if (not is_idr and it->md.is_sync_frame)
+							{
+								++it;
+								continue;
+							}
+							++dropped;
+							if (free_bits.size() < 2)
+							{
+								it->bits.clear();
+								free_bits.push_back(std::move(it->bits));
+							}
+							it = send_queue.erase(it);
 						}
-						it = send_queue.erase(it);
+						else
+						{
+							++it;
+						}
+					}
+				}
+				if (queued_video)
+				{
+					frames_dropped += dropped;
+					if (not is_idr)
+					{
+						++frames_dropped;
+						awaiting_idr = true;
+						if (not sender_busy and not idr_requested)
+						{
+							idr_requested = true;
+							send_req_idr = true;
+						}
+						drop_frame = true;
 					}
 					else
 					{
-						++it;
+						awaiting_idr = false;
+						idr_requested = false;
 					}
 				}
-				if (not is_idr)
+				else if (awaiting_idr)
 				{
-					frames_dropped += dropped + 1;
-					send_req_idr = true;
+					if (not is_idr)
+					{
+						++frames_dropped;
+						if (not sender_busy and not idr_requested)
+						{
+							idr_requested = true;
+							send_req_idr = true;
+						}
+						drop_frame = true;
+					}
+					else
+					{
+						awaiting_idr = false;
+						idr_requested = false;
+					}
 				}
-				else
+				else if (is_idr)
 				{
-					frames_dropped += dropped;
+					idr_requested = false;
 				}
 			}
-			if (not send_req_idr and not free_bits.empty())
+			if (not drop_frame and not free_bits.empty())
 			{
 				bits = std::move(free_bits.back());
 				free_bits.pop_back();
 			}
 		}
-		if (send_req_idr)
+		if (drop_frame)
 		{
-			ipc.send_status("{\"event\":\"request_idr\"}");
+			if (send_req_idr)
+				ipc.send_status("{\"event\":\"request_idr\"}");
 			return;
 		}
 
@@ -559,6 +612,8 @@ public:
 		if (not v)
 		{
 			std::lock_guard lk(send_mutex);
+			if (is_idr)
+				awaiting_idr = true;
 			if (free_bits.size() < 2)
 			{
 				bits.clear();
@@ -768,6 +823,9 @@ private:
 	std::condition_variable send_cv;
 	std::deque<Outgoing> send_queue;
 	std::vector<std::vector<uint8_t>> free_bits;
+	bool awaiting_idr = false;
+	bool sender_busy = false;
+	bool idr_requested = false;
 
 	static constexpr size_t kAudioRingSlots = 8;
 	struct AudioSlot
@@ -839,16 +897,26 @@ private:
 				return;
 			Outgoing o = std::move(send_queue.front());
 			send_queue.pop_front();
+			sender_busy = true;
 			lk.unlock();
 			if (o.fmt)
 				o.chan->send(video_format_message(*o.fmt));
 			else
 				send_video_frame(*o.chan, o.md, o.bits, {});
 			lk.lock();
+			sender_busy = false;
 			if (not o.fmt and free_bits.size() < 2)
 			{
 				o.bits.clear();
 				free_bits.push_back(std::move(o.bits));
+			}
+			bool emit_idr = awaiting_idr and not idr_requested and not quit and is_connected.load(std::memory_order_acquire);
+			if (emit_idr)
+			{
+				idr_requested = true;
+				lk.unlock();
+				ipc.send_status("{\"event\":\"request_idr\"}");
+				lk.lock();
 			}
 		}
 	}
@@ -971,7 +1039,12 @@ private:
 		int fd = ::accept(listen_fd[c], nullptr, nullptr);
 		if (fd < 0)
 			return;
-		tune_socket(fd, c == video);
+#ifdef NET_SERVICE_TYPE_VI
+		int svc = (c == video) ? NET_SERVICE_TYPE_VI : NET_SERVICE_TYPE_VO;
+#else
+		int svc = -1;
+#endif
+		tune_socket(fd, c == video, svc);
 		if (c == video)
 		{
 			int buf = int(std::clamp<uint64_t>(uint64_t(cfg.bitrate_bps) / 8 * 30 / 1000, 128 << 10, 1 << 20));
@@ -1092,6 +1165,8 @@ private:
 			{
 				std::lock_guard sk(send_mutex);
 				std::erase_if(send_queue, [](const Outgoing & o) { return not o.fmt.has_value(); });
+				awaiting_idr = false;
+				idr_requested = false;
 				send_queue.push_back(Outgoing{.chan = std::move(v), .fmt = vf});
 				send_cv.notify_one();
 			}
@@ -1106,6 +1181,12 @@ private:
 		}
 		else if (was and not now)
 		{
+			{
+				std::lock_guard sk(send_mutex);
+				std::erase_if(send_queue, [](const Outgoing & o) { return not o.fmt.has_value(); });
+				awaiting_idr = false;
+				idr_requested = false;
+			}
 			ipc.send_status("{\"event\":\"disconnected\"}");
 		}
 	}
