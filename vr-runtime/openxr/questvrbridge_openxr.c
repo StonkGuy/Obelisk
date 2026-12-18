@@ -3259,7 +3259,8 @@ XRAPI_ATTR XrResult XRAPI_CALL rt_xrWaitFrame(XrSession session, const XrFrameWa
     }
     { int64_t e = now_ns(); g_sumWait += (e - now) / 1e6; g_nWait++; }
     /* Closed-loop Reflex GPU pacing:
-     * 1) Never allow >= 2 raw pending GPU copies ahead of us (or >= 3 signaled frames with MTLSharedEvent).
+     * 1) Never allow >= 2 raw pending GPU copies ahead of us (or >= 2 signaled frames with MTLSharedEvent
+     *    so at least 1 of the 3 SHM_SLOTS stays free for the next submission).
      * 2) When GPU queue backlog (espera GPU - framePeriod) exceeds ~8 ms (e.g. heavy 20 FPS
      *    GPU-bound worlds where DXMT/virgl already holds 1 full frame on the GPU when
      *    xrWaitFrame runs), shift g_reflexDelayMs of that queue wait BEFORE xrWaitFrame so
@@ -3280,7 +3281,7 @@ XRAPI_ATTR XrResult XRAPI_CALL rt_xrWaitFrame(XrSession session, const XrFrameWa
         uint64_t done = (syncEv && f && fval > 0) ? ID3D11Fence_GetCompletedValue(f) : fval;
         LeaveCriticalSection(&g_gpuLock);
         if (!syncEv) break;
-        if (!f || fval <= done || fval - done < 3) break;
+        if (!f || fval <= done || fval - done < 2) break;
         if (now_ns() - q0 > 120000000LL) break;
         Sleep(1);
     }

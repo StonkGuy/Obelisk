@@ -1816,9 +1816,10 @@ final class HostFrameGen: @unchecked Sendable {
         let hostWarpNs = warpNs > 0 ? warpNs : ((Foveator.shared?.lastGpuMs ?? 0) * 1_000_000.0)
         let hostGpuNs = hostWarpNs + lastInterpGpuMs * 1_000_000.0
         let gameFps = Perf.shared.currentGameFps
+        let realPeriodNs = gameFps > 5.0 ? max(periodNs, 1_000_000_000.0 / gameFps) : periodNs
         if !METALFX_FRAMEGEN_FORCE {
-            let isOverBudget = hostGpuNs > Self.bypassGpuRatio * periodNs || gameFps >= Self.bypassFpsRatio * Double(FPS)
-            let isComfortablyUnder = hostGpuNs <= Self.resumeGpuRatio * periodNs && gameFps < Self.resumeFpsRatio * Double(FPS)
+            let isOverBudget = hostGpuNs > Self.bypassGpuRatio * realPeriodNs || gameFps >= Self.bypassFpsRatio * Double(FPS)
+            let isComfortablyUnder = hostGpuNs <= Self.resumeGpuRatio * realPeriodNs && gameFps < Self.resumeFpsRatio * Double(FPS)
             if !inBypass {
                 if isOverBudget {
                     overBudgetStreak += 1
@@ -4991,7 +4992,7 @@ final class GameLink {
                 kCVPixelBufferHeightKey as String: height,
                 kCVPixelBufferMetalCompatibilityKey as String: true,
                 kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
-            let poolAttrs: [String: Any] = [kCVPixelBufferPoolMinimumBufferCountKey as String: 4]
+            let poolAttrs: [String: Any] = [kCVPixelBufferPoolMinimumBufferCountKey as String: 6]
             var np: CVPixelBufferPool?
             if CVPixelBufferPoolCreate(nil, poolAttrs as CFDictionary, nv12Attrs as CFDictionary, &np) == kCVReturnSuccess {
                 nv12Pool = np; nv12PoolW = width; nv12PoolH = height
@@ -5546,18 +5547,24 @@ final class GameLink {
         frames += 1
         if frames == 1 { print("[juego] Primer cuadro recibido: \(ew)x\(eh) por ojo, copia directa en la GPU · se manda \(W)x\(H)") }
         shared.markGameFrame()
-        guard shared.beginFrame() else {
-            AdaptiveRelease.shared.superseded(t: DispatchTime.now().uptimeNanoseconds, count: 1)
-            Perf.shared.addDrop()
-            return false
-        }   // el codificador está atrasado: descartar
+        let deferEncodeSlot = (waitEvent != nil && waitValue > 0)
+        if !deferEncodeSlot {
+            guard shared.beginFrame() else {
+                AdaptiveRelease.shared.superseded(t: DispatchTime.now().uptimeNanoseconds, count: 1)
+                Perf.shared.addDrop()
+                return false
+            }   // el codificador está atrasado: descartar
+        }
         let start = DispatchTime.now().uptimeNanoseconds
         let useHeadsetUpscale = HEADSET_UPSCALE && !FOVEA.on && !Foveator.vdFoveationActive && W == SW && H == SH && quads.isEmpty && GameProfiles.shared.activeK >= 0.999 && (ew < EYE - 8 || eh < SH - 8)
         let outW = useHeadsetUpscale ? max(256, (ew * 2) & ~3) : W
         let outH = useHeadsetUpscale ? max(256, eh & ~1) : H
         var po: CVPixelBuffer? = nv12Buffer(width: outW, height: outH)
         if po == nil { CVPixelBufferPoolCreatePixelBuffer(nil, pool, &po) }
-        guard let pb = po else { shared.endFrame(); return false }
+        guard let pb = po else {
+            if !deferEncodeSlot { shared.endFrame() }
+            return false
+        }
         final class RefCountedRelease: @unchecked Sendable {
             private let lock = NSLock()
             private var count: Int
@@ -5586,7 +5593,7 @@ final class GameLink {
         if let fg = HostFrameGen.shared {
             _ = fg.pollConfig()
             if fg.isEnabled, case let .texture(tex) = source {
-                let hasInterpSlot = shared.beginFrame()
+                let hasInterpSlot = deferEncodeSlot ? true : shared.beginFrame()
                 if hasInterpSlot {
                     fgDispatched = true
                     srcRelease.retain()
@@ -5597,39 +5604,60 @@ final class GameLink {
                         if poInterp == nil { CVPixelBufferPoolCreatePixelBuffer(nil, pool, &poInterp) }
                         if let pbInterp = poInterp {
                             let interpPoseId = interp.poseId
-                            let interpFn = shared.nextFrameNo(), interpKey = shared.takeKey(), interpEnc = encoder, interpSh = shared, interpEq = encodeQueue
+                            let interpEnc = encoder, interpSh = shared, interpEq = encodeQueue
                             let completeInterp: (Bool, Double) -> Void = { gpuOk, gpuMs in
-                                guard gpuOk else { interpSh.endFrame(); return }
+                                guard gpuOk else {
+                                    if !deferEncodeSlot { interpSh.endFrame() }
+                                    return
+                                }
                                 let copiedNs = DispatchTime.now().uptimeNanoseconds
-                                Perf.shared.addMac(Double(copiedNs - start) / 1e6)
+                                if deferEncodeSlot && !interpSh.beginFrame() {
+                                    Perf.shared.addDrop()
+                                    return
+                                }
+                                let hostStart = (deferEncodeSlot && gpuMs > 0 && copiedNs > UInt64(gpuMs * 1_000_000))
+                                    ? (copiedNs - UInt64(gpuMs * 1_000_000)) : start
+                                Perf.shared.addMac(Double(copiedNs >= hostStart ? copiedNs - hostStart : 0) / 1e6)
                                 if gpuMs > 0 { Perf.shared.addMacGpu(gpuMs) }
-                                interpEq.async { interpEnc.encode(pbInterp, frameNo: interpFn, poseId: interpPoseId, forceKey: interpKey, start: start, headsetSgsr: useHeadsetUpscale) }
+                                let fn = interpSh.nextFrameNo(), key = interpSh.takeKey()
+                                interpEq.async { interpEnc.encode(pbInterp, frameNo: fn, poseId: interpPoseId, forceKey: key, start: hostStart, headsetSgsr: useHeadsetUpscale) }
                             }
                             if !fv.warpTexture(interp.texture, ew: ew, eh: eh, rects: rects, into: pbInterp, quads: quads,
                                                skipMacUpscale: useHeadsetUpscale, waitEvent: nil, waitValue: 0,
                                                onSourceRead: nil, onComplete: completeInterp) {
-                                interpSh.endFrame()
+                                if !deferEncodeSlot { interpSh.endFrame() }
                             }
                         } else {
-                            shared.endFrame()
+                            if !deferEncodeSlot { shared.endFrame() }
                         }
                     } else {
-                        shared.endFrame()
+                        if !deferEncodeSlot { shared.endFrame() }
                     }
                 }
             }
         }
-        let fn = shared.nextFrameNo(), key = shared.takeKey(), enc = encoder, sh = shared, eq = encodeQueue
+        let enc = encoder, sh = shared, eq = encodeQueue
         let complete: (Bool, Double) -> Void = { [weak self] gpuOk, gpuMs in
-            guard gpuOk else { sh.endFrame(); return }
+            guard gpuOk else {
+                if !deferEncodeSlot { sh.endFrame() }
+                return
+            }
             let copiedNs = DispatchTime.now().uptimeNanoseconds
             let hostNs = gpuMs > 0 ? UInt64(gpuMs * 1_000_000) : (copiedNs >= start ? copiedNs - start : 0)
             AdaptiveRelease.shared.frame(id: UInt64(poseId), submit: start, copied: copiedNs, hostGpuNs: hostNs)
-            Perf.shared.addMac(Double(copiedNs - start) / 1e6)
+            if deferEncodeSlot && !sh.beginFrame() {
+                AdaptiveRelease.shared.superseded(t: copiedNs, count: 1)
+                Perf.shared.addDrop()
+                return
+            }
+            let hostStart = (deferEncodeSlot && gpuMs > 0 && copiedNs > UInt64(gpuMs * 1_000_000))
+                ? (copiedNs - UInt64(gpuMs * 1_000_000)) : start
+            Perf.shared.addMac(Double(copiedNs >= hostStart ? copiedNs - hostStart : 0) / 1e6)
             if gpuMs > 0 { Perf.shared.addMacGpu(gpuMs) }
             self?.hold(pb, poseId, sgsr: useHeadsetUpscale)
             if !FOVEA.on && !Foveator.vdFoveationActive && VRRecorder.shared.isRecording { VRRecorder.shared.submitPixelBuffer(pb) }
-            eq.async { enc.encode(pb, frameNo: fn, poseId: poseId, forceKey: key, start: start, headsetSgsr: useHeadsetUpscale) }
+            let fn = sh.nextFrameNo(), key = sh.takeKey()
+            eq.async { enc.encode(pb, frameNo: fn, poseId: poseId, forceKey: key, start: hostStart, headsetSgsr: useHeadsetUpscale) }
         }
         let ok: Bool
         switch source {
@@ -5643,7 +5671,7 @@ final class GameLink {
                                onSourceRead: { srcRelease.releaseOne() }, onComplete: complete)
         }
         if !ok {
-            sh.endFrame()
+            if !deferEncodeSlot { sh.endFrame() }
             srcRelease.releaseOne()
             return fgDispatched
         }
