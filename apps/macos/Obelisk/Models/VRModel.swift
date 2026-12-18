@@ -372,6 +372,14 @@ struct VRVDStatusEvent: Sendable {
     let encrypted: Bool?
     let pairing: Bool?
     let message: String?
+    let sent: Int?
+    let dropped: Int?
+    let mbps: Double?
+    let sendMsAvg: Double?
+    let trackingHz: Double?
+    let audioPkts: Int?
+    let audioDrops: Int?
+    let streams: Int?
 }
 
 /// Discovers Apple Vision Pro (and other ALVR clients) advertising `_alvr._tcp.` via macOS Bonjour.
@@ -902,7 +910,15 @@ private final class VRNetworkBridge: @unchecked Sendable {
                             codec: obj["codec"] as? String,
                             encrypted: obj["encrypted"] as? Bool,
                             pairing: obj["pairing"] as? Bool,
-                            message: obj["message"] as? String
+                            message: obj["message"] as? String,
+                            sent: (obj["sent"] as? NSNumber)?.intValue,
+                            dropped: (obj["dropped"] as? NSNumber)?.intValue,
+                            mbps: (obj["mbps"] as? NSNumber)?.doubleValue,
+                            sendMsAvg: (obj["sendMsAvg"] as? NSNumber)?.doubleValue,
+                            trackingHz: (obj["trackingHz"] as? NSNumber)?.doubleValue,
+                            audioPkts: (obj["audioPkts"] as? NSNumber)?.intValue,
+                            audioDrops: (obj["audioDrops"] as? NSNumber)?.intValue,
+                            streams: (obj["streams"] as? NSNumber)?.intValue
                         )
                         self.handlers.onVDUpdate(ev)
                     default:
@@ -1530,13 +1546,54 @@ final class VRModel {
     var vdEncrypted = true
     var vdPairing = false
     var vdError: String?
+    private(set) var officialVDStreamerRunning = false
     @ObservationIgnored private var vdPendingPair = false
+    @ObservationIgnored private var vdCommandRev = 0
+    @ObservationIgnored private var alvrCommandRev = 0
+
+    nonisolated static let officialVDStreamerBundleID = "com.virtualdesktop.streamer"
 
     var vdStreamerInstalled: Bool {
         let fm = FileManager.default
         let sys = "/Applications/Virtual Desktop Streamer.app"
         let usr = (NSHomeDirectory() as NSString).appendingPathComponent("Applications/Virtual Desktop Streamer.app")
         return fm.fileExists(atPath: sys) || fm.fileExists(atPath: usr)
+    }
+
+    func isOfficialVDStreamerRunning() -> Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: Self.officialVDStreamerBundleID).isEmpty
+    }
+
+    func refreshOfficialVDStreamerStatus() {
+        officialVDStreamerRunning = isOfficialVDStreamerRunning()
+    }
+
+    func quitOfficialVDStreamer() {
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: Self.officialVDStreamerBundleID)
+        for app in apps {
+            app.terminate()
+        }
+        refreshOfficialVDStreamerStatus()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard let self else { return }
+            let remaining = NSRunningApplication.runningApplications(withBundleIdentifier: Self.officialVDStreamerBundleID)
+            for app in remaining where !app.isTerminated {
+                app.forceTerminate()
+            }
+            if !remaining.isEmpty {
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+            self.refreshOfficialVDStreamerStatus()
+            if !self.officialVDStreamerRunning {
+                if self.vdError?.contains("Virtual Desktop Streamer") == true || self.vdError?.contains("Port ") == true {
+                    self.vdError = nil
+                }
+                if self.isRunning && self.vdEnabled {
+                    self.restartServer()
+                }
+            }
+        }
     }
 
     var resolvedRecordingSaveDir: String {
@@ -1690,7 +1747,7 @@ final class VRModel {
     }
 
     private var currentSignature: String {
-        "\(eye)x\(eyeH)-\(fps)-\(mbps)-\(codec.rawValue)-\(foveation.envValue(centerSuffix: foveationCenterSuffix))-\(audioRouting.rawValue)-\(cableOnly)-\(alvrEnabled)"
+        "\(eye)x\(eyeH)-\(fps)-\(mbps)-\(codec.rawValue)-\(foveation.envValue(centerSuffix: foveationCenterSuffix))-\(audioRouting.rawValue)-\(cableOnly)-\(alvrEnabled)-\(vdEnabled)"
     }
 
     var dataDirectory: URL { URL(fileURLWithPath: locations.vrData) }
@@ -1827,6 +1884,7 @@ final class VRModel {
             persistRecordingConfig(bumpRev: false)
             persistOverlayConfig(bumpRev: false)
             refreshMicDriverStatus()
+            refreshOfficialVDStreamerStatus()
             refreshExpandedTongueInstallState()
             reloadTongueCalibration()
             startNetworkBridge()
@@ -2035,6 +2093,7 @@ final class VRModel {
 
     func refreshRuntimeInfo() {
         guard !AppIdentity.isTestHost else { return }
+        refreshOfficialVDStreamerStatus()
         let loc = locations
         let custom = customSteamVRPath.isEmpty ? nil : customSteamVRPath
         Task {
@@ -2100,6 +2159,13 @@ final class VRModel {
         }
 
         lastError = nil
+        refreshOfficialVDStreamerStatus()
+        if vdEnabled && officialVDStreamerRunning {
+            vdError = "Official Virtual Desktop Streamer is running and holds ports 38810–38850. Quit it so Obelisk's bridge can bind."
+            appendLog("[vd] Official Virtual Desktop Streamer is running; quit it before starting Obelisk's Virtual Desktop bridge.")
+        } else {
+            vdError = nil
+        }
         if autoFixUsbNcm {
             ensureUsbNcmAsync(force: true)
             startUsbNcmWatchdog()
@@ -2291,6 +2357,7 @@ final class VRModel {
     /// `com.vrmin.app` version, combines with live Wi-Fi VRmin version reports, and checks
     /// GitHub for the latest `SpecialOperations/VRmin` release.
     func refreshVRminStatus(forceReleaseFetch: Bool = false) {
+        if !AppIdentity.isTestHost { refreshOfficialVDStreamerStatus() }
         guard !AppIdentity.isTestHost, !isUpdatingVRmin, !isCheckingVRminStatus else { return }
         isCheckingVRminStatus = true
         if forceReleaseFetch {
@@ -3234,8 +3301,11 @@ final class VRModel {
     private func writeALVRCommand(_ obj: [String: Any]) {
         guard !AppIdentity.isTestHost else { return }
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        var payload = obj
+        alvrCommandRev += 1
+        payload["rev"] = alvrCommandRev
         let file = dataDirectory.appendingPathComponent("alvr-connect.json")
-        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) {
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
             try? data.write(to: file, options: .atomic)
         }
     }
@@ -3260,8 +3330,11 @@ final class VRModel {
     private func writeVDCommand(_ obj: [String: Any]) {
         guard !AppIdentity.isTestHost else { return }
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        var payload = obj
+        vdCommandRev += 1
+        payload["rev"] = vdCommandRev
         let file = dataDirectory.appendingPathComponent("vd-command.json")
-        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) {
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
             try? data.write(to: file, options: .atomic)
         }
     }
@@ -3777,12 +3850,34 @@ final class VRModel {
                         if let enc = ev.encrypted { self.vdEncrypted = enc }
                         self.vdPairing = false
                         self.vdError = nil
+                        let codecLabel = self.vdCodec.isEmpty ? self.codec.rawValue.uppercased() : self.vdCodec.uppercased()
+                        self.appendLog("[vd] Connected: \(self.vdDisplayName) (\(self.vdPeerIP)) · \(codecLabel)")
                     case "disconnected":
                         self.vdConnected = false
+                        if !self.questConnected {
+                            self.statsLine = ""
+                        }
                     case "offer_refused":
                         self.vdError = "Unpaired headset tried to connect. Click Pair New Headset and reconnect from Virtual Desktop."
                     case "error":
                         self.vdError = ev.message
+                        if let msg = ev.message, !msg.isEmpty {
+                            self.appendLog("[vd] Error: \(msg)")
+                        }
+                    case "stats":
+                        if self.vdConnected && !self.questConnected {
+                            let codecLabel = (ev.codec ?? (self.vdCodec.isEmpty ? self.codec.rawValue : self.vdCodec)).uppercased()
+                            let streams = ev.streams ?? 2
+                            let mbps = ev.mbps ?? 0
+                            let trkHz = Int((ev.trackingHz ?? 0).rounded())
+                            let avgMs = ev.sendMsAvg ?? 0
+                            let dropped = ev.dropped ?? 0
+                            self.statsLine = String(
+                                format: "VD %@ %dx · %d poses/s · %.1f Mbps · send %.1f ms · %d drop",
+                                codecLabel, streams, trkHz, mbps, avgMs, dropped
+                            )
+                            self.audioOK = (ev.audioPkts ?? 0) > 0 && (ev.audioDrops ?? 0) == 0
+                        }
                     default:
                         break
                     }

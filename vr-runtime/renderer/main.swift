@@ -386,34 +386,71 @@ private final class BufferedIpcReader {
     }
 }
 
-private func ipcWritevHeader(_ fd: Int32, header: UnsafePointer<UInt8>, headerCount: Int, payload: Data) {
-    payload.withUnsafeBytes { raw in
+private func ipcWritev(_ fd: Int32, iovPtr: UnsafeMutablePointer<iovec>, count: Int) -> Bool {
+    guard fd >= 0, count > 0 else { return false }
+    var idx = 0
+    while idx < count {
+        let n = Darwin.writev(fd, iovPtr.advanced(by: idx), Int32(count - idx))
+        if n > 0 {
+            var rem = n
+            while idx < count && rem >= iovPtr[idx].iov_len {
+                rem -= iovPtr[idx].iov_len
+                idx += 1
+            }
+            if idx < count && rem > 0 {
+                iovPtr[idx].iov_base = iovPtr[idx].iov_base!.advanced(by: rem)
+                iovPtr[idx].iov_len -= rem
+            }
+        } else if n < 0 && errno == EINTR {
+            continue
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+@discardableResult
+private func ipcWritevHeader(_ fd: Int32, header: UnsafePointer<UInt8>, headerCount: Int, payload: Data) -> Bool {
+    guard fd >= 0 else { return false }
+    return payload.withUnsafeBytes { raw in
         let hasPayload = raw.count > 0 && raw.baseAddress != nil
         var iovs = (
             iovec(iov_base: UnsafeMutableRawPointer(mutating: header), iov_len: headerCount),
             hasPayload ? iovec(iov_base: UnsafeMutableRawPointer(mutating: raw.baseAddress), iov_len: raw.count) : iovec()
         )
         let count = hasPayload ? 2 : 1
-        withUnsafeMutableBytes(of: &iovs) { iovRaw in
-            let iovPtr = iovRaw.baseAddress!.assumingMemoryBound(to: iovec.self)
-            var idx = 0
-            while idx < count {
-                let n = Darwin.writev(fd, iovPtr.advanced(by: idx), Int32(count - idx))
-                if n > 0 {
-                    var rem = n
-                    while idx < count && rem >= iovPtr[idx].iov_len {
-                        rem -= iovPtr[idx].iov_len
-                        idx += 1
-                    }
-                    if idx < count && rem > 0 {
-                        iovPtr[idx].iov_base = iovPtr[idx].iov_base!.advanced(by: rem)
-                        iovPtr[idx].iov_len -= rem
-                    }
-                } else if n < 0 && errno == EINTR {
-                    continue
+        return withUnsafeMutableBytes(of: &iovs) { iovRaw in
+            ipcWritev(fd, iovPtr: iovRaw.baseAddress!.assumingMemoryBound(to: iovec.self), count: count)
+        }
+    }
+}
+
+@discardableResult
+private func ipcWritevHeader2(_ fd: Int32, header: UnsafePointer<UInt8>, headerCount: Int, payload1: Data, payload2: Data) -> Bool {
+    guard fd >= 0 else { return false }
+    return payload1.withUnsafeBytes { r1 in
+        payload2.withUnsafeBytes { r2 in
+            var iovs = (
+                iovec(iov_base: UnsafeMutableRawPointer(mutating: header), iov_len: headerCount),
+                iovec(),
+                iovec()
+            )
+            var count = 1
+            if r1.count > 0, let b1 = r1.baseAddress {
+                iovs.1 = iovec(iov_base: UnsafeMutableRawPointer(mutating: b1), iov_len: r1.count)
+                count += 1
+            }
+            if r2.count > 0, let b2 = r2.baseAddress {
+                if count == 1 {
+                    iovs.1 = iovec(iov_base: UnsafeMutableRawPointer(mutating: b2), iov_len: r2.count)
                 } else {
-                    break
+                    iovs.2 = iovec(iov_base: UnsafeMutableRawPointer(mutating: b2), iov_len: r2.count)
                 }
+                count += 1
+            }
+            return withUnsafeMutableBytes(of: &iovs) { iovRaw in
+                ipcWritev(fd, iovPtr: iovRaw.baseAddress!.assumingMemoryBound(to: iovec.self), count: count)
             }
         }
     }
@@ -3169,6 +3206,7 @@ final class Encoder {
     private(set) var encH: Int = H
     private(set) var lastHeadsetSgsr = false
     var onVideoSizeChange: ((Int, Int, Bool) -> Void)?
+    var vdEncoder: VDEyePairEncoder?
     let ltr = LtrTracker()
 
     init?(link: Link, shared: Shared) {
@@ -3318,6 +3356,18 @@ final class Encoder {
     func encode(_ pb: CVPixelBuffer, frameNo: Int64, poseId: UInt32, forceKey: Bool, start: UInt64, headsetSgsr: Bool = false) {
         // Never sleep in encodeQueue after a game has already rendered its frame — that only adds
         // dead latency and throttles game submission rate. Encode & transmit immediately.
+        let vdActive = vd.isConnected
+        let otherActive = native.isConnected || alvr.isConnected || link.isConnected
+        if vdActive && !otherActive, let vdEnc = vdEncoder {
+            let shared = self.shared
+            vdEnc.encode(pb, frameNo: frameNo, poseId: poseId, forceKey: forceKey, start: start, onlyVD: true) {
+                shared.endFrame()
+            }
+            return
+        }
+        if vdActive {
+            vdEncoder?.encode(pb, frameNo: frameNo, poseId: poseId, forceKey: forceKey, start: start, onlyVD: false, onDone: nil)
+        }
         let pbW = CVPixelBufferGetWidth(pb), pbH = CVPixelBufferGetHeight(pb)
         var effectiveKey = forceKey
         if pbW != encW || pbH != encH || headsetSgsr != lastHeadsetSgsr {
@@ -3517,6 +3567,465 @@ final class Encoder {
             return fillAnnexB(avccPtr: u, totalAvcc: total, avccOutBytes: avccOutBytes)
         }
         return (out, isKey)
+    }
+}
+
+// MARK: - Virtual Desktop Per-Eye Parallel Encoder
+final class VDEyePairEncoder {
+    private unowned let vd: VDLink
+    private let device: MTLDevice
+    private let queue: MTLCommandQueue
+    private let texCache: CVMetalTextureCache
+    private let poolLock = NSLock()
+    private var eyePool: CVPixelBufferPool?
+    private var poolEyeW = 0
+    private var poolEyeH = 0
+    private var poolFmt: OSType = 0
+
+    private let sessionLock = NSLock()
+    private var leftSession: VTCompressionSession?
+    private var rightSession: VTCompressionSession?
+    private var encW = 0
+    private var encH = 0
+    private var preferredHevc = CODEC_HEVC
+    private var sessionPreferredHevc = CODEC_HEVC
+    private var actualHevc = CODEC_HEVC
+    private var currentBitrate = BITRATE
+    private var notifiedW = W / 2
+    private var notifiedH = H
+    private var notifiedHevc = CODEC_HEVC
+
+    private let recoveryLock = NSLock()
+    private var pendingRecovery = true
+
+    private let leftEncQ = DispatchQueue(label: "vd.enc.left", qos: .userInteractive)
+    private let rightEncQ = DispatchQueue(label: "vd.enc.right", qos: .userInteractive)
+
+    private static let forceKeyProps: CFDictionary = [
+        kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue!
+    ] as CFDictionary
+
+    private final class DualJoinState: @unchecked Sendable {
+        let lock = NSLock()
+        var leftDone = false
+        var rightDone = false
+        var leftRes: (Data, Bool)?
+        var rightRes: (Data, Bool)?
+        var doneFired = false
+    }
+
+    init?(vd: VDLink) {
+        guard let dev = MTLCreateSystemDefaultDevice(),
+              let q = dev.makeCommandQueue() else { return nil }
+        var tc: CVMetalTextureCache?
+        guard CVMetalTextureCacheCreate(nil, nil, dev, nil, &tc) == kCVReturnSuccess,
+              let tc else { return nil }
+        self.vd = vd
+        self.device = dev
+        self.queue = q
+        self.texCache = tc
+    }
+
+    deinit {
+        sessionLock.lock()
+        let oldL = leftSession
+        let oldR = rightSession
+        leftSession = nil
+        rightSession = nil
+        sessionLock.unlock()
+        if let oldL { leftEncQ.async { VTCompressionSessionInvalidate(oldL) } }
+        if let oldR { rightEncQ.async { VTCompressionSessionInvalidate(oldR) } }
+    }
+
+    func requestRecovery() {
+        recoveryLock.lock()
+        pendingRecovery = true
+        recoveryLock.unlock()
+    }
+
+    private func takePendingRecovery() -> Bool {
+        recoveryLock.lock()
+        let r = pendingRecovery
+        pendingRecovery = false
+        recoveryLock.unlock()
+        return r
+    }
+
+    func updateNegotiatedCodec(hevc: Bool) {
+        var oldL: VTCompressionSession?
+        var oldR: VTCompressionSession?
+        var reconfigArgs: (Int, Int, Bool)?
+        sessionLock.lock()
+        preferredHevc = hevc
+        notifiedW = W / 2
+        notifiedH = H
+        notifiedHevc = hevc
+        if leftSession != nil && (actualHevc != hevc || sessionPreferredHevc != hevc) {
+            oldL = leftSession
+            oldR = rightSession
+            leftSession = nil
+            rightSession = nil
+        } else if leftSession != nil && (encW != W / 2 || encH != H) {
+            notifiedW = encW
+            notifiedH = encH
+            notifiedHevc = actualHevc
+            reconfigArgs = (encW, encH, actualHevc)
+        }
+        sessionLock.unlock()
+        if let oldL { leftEncQ.async { VTCompressionSessionInvalidate(oldL) } }
+        if let oldR { rightEncQ.async { VTCompressionSessionInvalidate(oldR) } }
+        if oldL != nil || oldR != nil { requestRecovery() }
+        if let (rw, rh, rHevc) = reconfigArgs {
+            vd.sendReconfigure(eyeW: rw, eyeH: rh, hevc: rHevc)
+        }
+    }
+
+    func setLiveBitrate(_ perEyeBps: Int) {
+        let clamped = max(5_000_000, perEyeBps)
+        sessionLock.lock()
+        currentBitrate = clamped * 2
+        let ls = leftSession
+        let rs = rightSession
+        sessionLock.unlock()
+        let apply: (VTCompressionSession) -> Void = { s in
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: clamped))
+            let burstBytes = max(1_000_000, Int(Double(clamped) / 8.0 * 1.25))
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: burstBytes), NSNumber(value: 1)] as CFArray)
+        }
+        if let ls { leftEncQ.async { apply(ls) } }
+        if let rs { rightEncQ.async { apply(rs) } }
+    }
+
+    private func configureSession(_ s: VTCompressionSession, hevc: Bool, perEyeBps: Int) {
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        configureRec709(s)
+        if hevc {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+        } else if VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_ConstrainedHigh_AutoLevel) != noErr {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        }
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
+        let qualityEncode = env["VR_QUALITY_ENCODE"] == "1"
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                             value: qualityEncode ? kCFBooleanFalse : kCFBooleanTrue)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: perEyeBps))
+        let burstBytes = max(1_000_000, Int(Double(perEyeBps) / 8.0 * 1.25))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: burstBytes), NSNumber(value: 1)] as CFArray)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: FPS))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: FPS * 5))
+        VTCompressionSessionPrepareToEncodeFrames(s)
+    }
+
+    private func createEyeSession(width: Int, height: Int, hevc: Bool, spec: CFDictionary?) -> (VTCompressionSession, Bool)? {
+        var s: VTCompressionSession?
+        let st = VTCompressionSessionCreate(
+            allocator: nil, width: Int32(width), height: Int32(height),
+            codecType: hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
+            encoderSpecification: spec, imageBufferAttributes: nil,
+            compressedDataAllocator: nil, outputCallback: nil, refcon: nil,
+            compressionSessionOut: &s)
+        guard st == noErr, let s else { return nil }
+        var v: Unmanaged<CFTypeRef>?
+        let hw = VTSessionCopyProperty(s, key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                                       allocator: nil, valueOut: &v) == noErr ? (v?.takeRetainedValue() as? Bool) : nil
+        return (s, hw != false)
+    }
+
+    private func ensureSessions(eyeW: Int, eyeH: Int) -> (VTCompressionSession, VTCompressionSession)? {
+        var notifyArgs: (Int, Int, Bool)?
+        var oldL: VTCompressionSession?
+        var oldR: VTCompressionSession?
+        sessionLock.lock()
+        if let ls = leftSession, let rs = rightSession,
+           encW == eyeW, encH == eyeH, sessionPreferredHevc == preferredHevc {
+            sessionLock.unlock()
+            return (ls, rs)
+        }
+        oldL = leftSession
+        oldR = rightSession
+        leftSession = nil
+        rightSession = nil
+        encW = eyeW
+        encH = eyeH
+        let targetPreferredHevc = preferredHevc
+
+        let lowLatency = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: true] as CFDictionary
+        let codecs = targetPreferredHevc ? [true, false] : [false, true]
+        let specs: [CFDictionary?] = [lowLatency, nil]
+        var cpuFallback: (VTCompressionSession, VTCompressionSession, Bool)?
+        var chosen: (VTCompressionSession, VTCompressionSession, Bool)?
+
+        search: for hevc in codecs {
+            for spec in specs {
+                guard let (ls, lHw) = createEyeSession(width: eyeW, height: eyeH, hevc: hevc, spec: spec) else { continue }
+                guard let (rs, rHw) = createEyeSession(width: eyeW, height: eyeH, hevc: hevc, spec: spec) else {
+                    VTCompressionSessionInvalidate(ls)
+                    continue
+                }
+                if lHw && rHw {
+                    chosen = (ls, rs, hevc)
+                    break search
+                }
+                if cpuFallback == nil {
+                    cpuFallback = (ls, rs, hevc)
+                } else {
+                    VTCompressionSessionInvalidate(ls)
+                    VTCompressionSessionInvalidate(rs)
+                }
+            }
+        }
+        if chosen != nil {
+            if let fb = cpuFallback {
+                VTCompressionSessionInvalidate(fb.0)
+                VTCompressionSessionInvalidate(fb.1)
+            }
+        } else {
+            chosen = cpuFallback
+        }
+        guard let (ls, rs, chosenHevc) = chosen else {
+            sessionLock.unlock()
+            if let oldL { leftEncQ.async { VTCompressionSessionInvalidate(oldL) } }
+            if let oldR { rightEncQ.async { VTCompressionSessionInvalidate(oldR) } }
+            return nil
+        }
+
+        let perEyeBps = max(5_000_000, currentBitrate / 2)
+        configureSession(ls, hevc: chosenHevc, perEyeBps: perEyeBps)
+        configureSession(rs, hevc: chosenHevc, perEyeBps: perEyeBps)
+        leftSession = ls
+        rightSession = rs
+        sessionPreferredHevc = targetPreferredHevc
+        actualHevc = chosenHevc
+        print("[vd] Per-eye encoder ready: 2x \(eyeW)x\(eyeH) \(chosenHevc ? "HEVC" : "H.264") @ \(perEyeBps / 1_000_000) Mbps/eye")
+
+        if eyeW != notifiedW || eyeH != notifiedH || chosenHevc != notifiedHevc {
+            notifiedW = eyeW
+            notifiedH = eyeH
+            notifiedHevc = chosenHevc
+            notifyArgs = (eyeW, eyeH, chosenHevc)
+        }
+        sessionLock.unlock()
+
+        if let oldL { leftEncQ.async { VTCompressionSessionInvalidate(oldL) } }
+        if let oldR { rightEncQ.async { VTCompressionSessionInvalidate(oldR) } }
+        requestRecovery()
+        if let (nw, nh, nHevc) = notifyArgs {
+            vd.sendReconfigure(eyeW: nw, eyeH: nh, hevc: nHevc)
+        }
+        return (ls, rs)
+    }
+
+    private func dequeueEyeBuffersLocked(eyeW: Int, eyeH: Int, format: OSType) -> (CVPixelBuffer, CVPixelBuffer)? {
+        if eyePool == nil || poolEyeW != eyeW || poolEyeH != eyeH || poolFmt != format {
+            let pbAttrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: format,
+                kCVPixelBufferWidthKey as String: eyeW,
+                kCVPixelBufferHeightKey as String: eyeH,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+            ]
+            let poolAttrs: [String: Any] = [kCVPixelBufferPoolMinimumBufferCountKey as String: 6]
+            var np: CVPixelBufferPool?
+            if CVPixelBufferPoolCreate(nil, poolAttrs as CFDictionary, pbAttrs as CFDictionary, &np) == kCVReturnSuccess {
+                eyePool = np
+                poolEyeW = eyeW
+                poolEyeH = eyeH
+                poolFmt = format
+                CVMetalTextureCacheFlush(texCache, 0)
+            } else {
+                return nil
+            }
+        }
+        guard let pool = eyePool else { return nil }
+        var lOut: CVPixelBuffer?, rOut: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &lOut) == kCVReturnSuccess, let lPb = lOut,
+              CVPixelBufferPoolCreatePixelBuffer(nil, pool, &rOut) == kCVReturnSuccess, let rPb = rOut else {
+            return nil
+        }
+        return (lPb, rPb)
+    }
+
+    func encode(_ pb: CVPixelBuffer, frameNo: Int64, poseId: UInt32, forceKey: Bool, start: UInt64,
+                onlyVD: Bool, onDone: (() -> Void)?) {
+        let state = DualJoinState()
+        func fireDoneOnce() {
+            state.lock.lock()
+            let shouldFire = !state.doneFired
+            state.doneFired = true
+            state.lock.unlock()
+            if shouldFire { onDone?() }
+        }
+
+        let pbW = CVPixelBufferGetWidth(pb), pbH = CVPixelBufferGetHeight(pb)
+        let planeCount = CVPixelBufferGetPlaneCount(pb)
+        let isBiPlanar = planeCount == 2
+        let eyeW = isBiPlanar ? ((pbW / 2) & ~1) : (pbW / 2)
+        let eyeH = isBiPlanar ? (pbH & ~1) : pbH
+        guard eyeW >= 64, eyeH >= 64 else { fireDoneOnce(); return }
+
+        guard let (ls, rs) = ensureSessions(eyeW: eyeW, eyeH: eyeH) else {
+            requestRecovery()
+            fireDoneOnce()
+            return
+        }
+
+        guard let cb = queue.makeCommandBuffer(),
+              let blit = cb.makeBlitCommandEncoder() else {
+            requestRecovery()
+            fireDoneOnce()
+            return
+        }
+
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        var keepTextures: [CVMetalTexture] = []
+        let leftPb: CVPixelBuffer
+        let rightPb: CVPixelBuffer
+
+        poolLock.lock()
+        guard let (lPb, rPb) = dequeueEyeBuffersLocked(eyeW: eyeW, eyeH: eyeH, format: fmt) else {
+            poolLock.unlock()
+            blit.endEncoding()
+            requestRecovery()
+            fireDoneOnce()
+            return
+        }
+        leftPb = lPb
+        rightPb = rPb
+
+        if isBiPlanar {
+            var sY: CVMetalTexture?, sUV: CVMetalTexture?
+            var lY: CVMetalTexture?, lUV: CVMetalTexture?, rY: CVMetalTexture?, rUV: CVMetalTexture?
+            let uvW = eyeW / 2, uvH = eyeH / 2
+            guard CVMetalTextureCacheCreateTextureFromImage(nil, texCache, pb, nil, .r8Unorm, pbW, pbH, 0, &sY) == kCVReturnSuccess,
+                  CVMetalTextureCacheCreateTextureFromImage(nil, texCache, pb, nil, .rg8Unorm, pbW / 2, pbH / 2, 1, &sUV) == kCVReturnSuccess,
+                  CVMetalTextureCacheCreateTextureFromImage(nil, texCache, leftPb, nil, .r8Unorm, eyeW, eyeH, 0, &lY) == kCVReturnSuccess,
+                  CVMetalTextureCacheCreateTextureFromImage(nil, texCache, leftPb, nil, .rg8Unorm, uvW, uvH, 1, &lUV) == kCVReturnSuccess,
+                  CVMetalTextureCacheCreateTextureFromImage(nil, texCache, rightPb, nil, .r8Unorm, eyeW, eyeH, 0, &rY) == kCVReturnSuccess,
+                  CVMetalTextureCacheCreateTextureFromImage(nil, texCache, rightPb, nil, .rg8Unorm, uvW, uvH, 1, &rUV) == kCVReturnSuccess,
+                  let sY, let sUV, let lY, let lUV, let rY, let rUV,
+                  let tSY = CVMetalTextureGetTexture(sY), let tSUV = CVMetalTextureGetTexture(sUV),
+                  let tLY = CVMetalTextureGetTexture(lY), let tLUV = CVMetalTextureGetTexture(lUV),
+                  let tRY = CVMetalTextureGetTexture(rY), let tRUV = CVMetalTextureGetTexture(rUV) else {
+                poolLock.unlock()
+                blit.endEncoding()
+                requestRecovery()
+                fireDoneOnce()
+                return
+            }
+            poolLock.unlock()
+            keepTextures = [sY, sUV, lY, lUV, rY, rUV]
+            let ySize = MTLSize(width: eyeW, height: eyeH, depth: 1)
+            let uvSize = MTLSize(width: uvW, height: uvH, depth: 1)
+            blit.copy(from: tSY, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: ySize,
+                      to: tLY, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.copy(from: tSUV, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: uvSize,
+                      to: tLUV, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.copy(from: tSY, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: eyeW, y: 0, z: 0), sourceSize: ySize,
+                      to: tRY, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.copy(from: tSUV, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: uvW, y: 0, z: 0), sourceSize: uvSize,
+                      to: tRUV, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        } else {
+            var sB: CVMetalTexture?, lB: CVMetalTexture?, rB: CVMetalTexture?
+            guard CVMetalTextureCacheCreateTextureFromImage(nil, texCache, pb, nil, .bgra8Unorm, pbW, pbH, 0, &sB) == kCVReturnSuccess,
+                  CVMetalTextureCacheCreateTextureFromImage(nil, texCache, leftPb, nil, .bgra8Unorm, eyeW, eyeH, 0, &lB) == kCVReturnSuccess,
+                  CVMetalTextureCacheCreateTextureFromImage(nil, texCache, rightPb, nil, .bgra8Unorm, eyeW, eyeH, 0, &rB) == kCVReturnSuccess,
+                  let sB, let lB, let rB,
+                  let tSB = CVMetalTextureGetTexture(sB),
+                  let tLB = CVMetalTextureGetTexture(lB),
+                  let tRB = CVMetalTextureGetTexture(rB) else {
+                poolLock.unlock()
+                blit.endEncoding()
+                requestRecovery()
+                fireDoneOnce()
+                return
+            }
+            poolLock.unlock()
+            keepTextures = [sB, lB, rB]
+            let size = MTLSize(width: eyeW, height: eyeH, depth: 1)
+            blit.copy(from: tSB, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: size,
+                      to: tLB, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.copy(from: tSB, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: eyeW, y: 0, z: 0), sourceSize: size,
+                      to: tRB, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        }
+        blit.endEncoding()
+
+        tagRec709(leftPb)
+        tagRec709(rightPb)
+
+        let effectiveKey = forceKey || takePendingRecovery()
+        let props: CFDictionary? = effectiveKey ? Self.forceKeyProps : nil
+        let pts = CMTime(value: frameNo, timescale: CMTimeScale(FPS))
+
+        cb.addCompletedHandler { [weak self] cmdBuf in
+            withExtendedLifetime((pb, keepTextures)) {
+                guard let self else { fireDoneOnce(); return }
+                guard cmdBuf.status == .completed else {
+                    self.requestRecovery()
+                    fireDoneOnce()
+                    return
+                }
+                let encT = DispatchTime.now().uptimeNanoseconds
+
+                func finishEye(isLeft: Bool, res: (Data, Bool)?) {
+                    state.lock.lock()
+                    if isLeft {
+                        if state.leftDone { state.lock.unlock(); return }
+                        state.leftRes = res
+                        state.leftDone = true
+                    } else {
+                        if state.rightDone { state.lock.unlock(); return }
+                        state.rightRes = res
+                        state.rightDone = true
+                    }
+                    let ready = state.leftDone && state.rightDone
+                    let l = state.leftRes
+                    let r = state.rightRes
+                    state.lock.unlock()
+                    guard ready else { return }
+
+                    fireDoneOnce()
+
+                    guard let (lData, lKey) = l, let (rData, rKey) = r, lKey == rKey else {
+                        self.requestRecovery()
+                        return
+                    }
+                    let encDoneNs = DispatchTime.now().uptimeNanoseconds
+                    let encNs = encDoneNs >= encT ? (encDoneNs - encT) : 0
+                    let encMs = Double(encNs) / 1e6
+                    if onlyVD {
+                        Perf.shared.addEnc(encMs)
+                        DisplayLock.shared.noteMacEncode(encMs)
+                        AdaptiveRelease.shared.encoded(t: encDoneNs, durationNs: encNs)
+                    }
+                    let elapsedNs = encDoneNs >= start ? (encDoneNs - start) : 0
+                    let elapsed = Double(elapsedNs) / 100_000.0
+                    let elapsedU16 = UInt16(min(65535.0, elapsed))
+                    self.vd.sendVideoDual(eye0: lData, eye1: rData, poseId: poseId, isKey: lKey && rKey, elapsedTenths: elapsedU16)
+                }
+
+                func encodeEye(session: VTCompressionSession, buffer: CVPixelBuffer, isLeft: Bool) {
+                    let st = VTCompressionSessionEncodeFrame(
+                        session, imageBuffer: buffer, presentationTimeStamp: pts, duration: .invalid,
+                        frameProperties: props, infoFlagsOut: nil
+                    ) { status, _, sb in
+                        if status == noErr, let sb, let res = Encoder.toAnnexB(sb) {
+                            finishEye(isLeft: isLeft, res: res)
+                        } else {
+                            finishEye(isLeft: isLeft, res: nil)
+                        }
+                    }
+                    if st != noErr {
+                        finishEye(isLeft: isLeft, res: nil)
+                    }
+                }
+
+                self.leftEncQ.async { encodeEye(session: ls, buffer: leftPb, isLeft: true) }
+                self.rightEncQ.async { encodeEye(session: rs, buffer: rightPb, isLeft: false) }
+            }
+        }
+        cb.commit()
     }
 }
 
@@ -3960,6 +4469,7 @@ final class GameLink {
     var configLine: String { GameProfiles.shared.configLine(fps: halfRate ? FPS / 2 : FPS, hello: false) }
     /// Mensajes para la app del Quest (la vibración de los controles)
     var sendNative: (Data) -> Void = { _ in }
+    var sendHaptic: ((Data) -> Void)?
     /// La conexión del driver de SteamVR (-1: no hay): con SteamVR real el Quest muestra tus manos reales en el juego
     private var steamVRFd: Int32 = -1
     var steamVROn: Bool { lock.lock(); defer { lock.unlock() }; return steamVRFd >= 0 }
@@ -4252,7 +4762,9 @@ final class GameLink {
                 print("[juego] " + (String(bytes: buf[1..<n], encoding: .utf8) ?? "?"))
             case 14:
                 // Vibración de un control: el runtime ya la manda como mensaje para el Quest
-                var d = Data([3]); d.append(contentsOf: buf[1..<n]); sendNative(d)
+                let hapticData = Data(buf[1..<n])
+                var d = Data([3]); d.append(hapticData); sendNative(d)
+                sendHaptic?(hapticData)
             case 7:
                 Perf.shared.setRuntime(Data(buf[1..<n]))
                 GameProfiles.shared.autoTick(Data(buf[1..<n]))
@@ -5433,7 +5945,7 @@ final class AudioTap {
         if !warnedSilent && now - silentSince > 20_000_000_000 {
             warnedSilent = true
             print("[audio] Llevo 20 s recibiendo silencio de Wine. Si el juego debería sonar: Ajustes del Sistema >"
-                  + " Privacidad y seguridad > Grabación de pantalla y audio del sistema > activá \"VRmin Host\" y volvé a abrirlo")
+                  + " Privacidad y seguridad > Grabación de pantalla y audio del sistema > activá \"Obelisk\" y volvé a abrirlo")
         }
     }
 }
@@ -12297,6 +12809,66 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
     }
 }
 
+private final class CommandFileDeliverer: @unchecked Sendable {
+    private let path: String
+    private let watcher: VnodeWatcher
+    private let sendQ: DispatchQueue
+    private let pollLock = NSLock()
+    private var lastInode: UInt64?
+    private var lastMtime: (sec: Int, nsec: Int)?
+
+    init(path: String, sendQ: DispatchQueue) {
+        self.path = path
+        self.watcher = VnodeWatcher(path: path)
+        self.sendQ = sendQ
+    }
+
+    func markDirty() { watcher.markDirty() }
+
+    func poll(clientFDProvider: () -> Int32) {
+        pollLock.lock()
+        defer { pollLock.unlock() }
+        guard clientFDProvider() >= 0 else { return }
+        guard watcher.takeDirty() else { return }
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return }
+        let ino = UInt64(st.st_ino)
+        let mtime = (sec: Int(st.st_mtimespec.tv_sec), nsec: Int(st.st_mtimespec.tv_nsec))
+        if let prevIno = lastInode, let prevMtime = lastMtime,
+           prevIno == ino && prevMtime.sec == mtime.sec && prevMtime.nsec == mtime.nsec {
+            return
+        }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return }
+        let ok = sendQ.sync { () -> Bool in
+            let fd = clientFDProvider()
+            guard fd >= 0 else { return false }
+            let totalLen = UInt32(1 + data.count)
+            var hdr = (
+                UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+                UInt8(0x03)
+            )
+            return withUnsafeBytes(of: &hdr) { raw in
+                ipcWritevHeader(fd, header: raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 5, payload: data)
+            }
+        }
+        if ok {
+            lastInode = ino
+            lastMtime = mtime
+            var curSt = stat()
+            if lstat(path, &curSt) == 0 {
+                let curIno = UInt64(curSt.st_ino)
+                let curMtime = (sec: Int(curSt.st_mtimespec.tv_sec), nsec: Int(curSt.st_mtimespec.tv_nsec))
+                if curIno == ino && curMtime.sec == mtime.sec && curMtime.nsec == mtime.nsec {
+                    try? FileManager.default.removeItem(atPath: path)
+                }
+            }
+        } else {
+            watcher.markDirty()
+        }
+    }
+}
+
 // MARK: - ALVR v20.14.1 Bridge (Apple Vision Pro & Universal ALVR Headsets)
 final class ALVRLink {
     private let lock = NSLock()
@@ -12307,8 +12879,7 @@ final class ALVRLink {
     private var _connected = false
     private var _displayName = ""
     private var _peerIP = ""
-    private var lastCmdMtime: Date?
-    private let cmdWatcher = VnodeWatcher(path: "alvr-connect.json")
+    private lazy var cmdDeliverer = CommandFileDeliverer(path: "alvr-connect.json", sendQ: sendQ)
     private var inFlightVideo = 0
     private var needKeyAfterDrop = false
     private var idrRequested = false
@@ -12387,6 +12958,8 @@ final class ALVRLink {
             setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &bufSz, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &bufSz, socklen_t(MemoryLayout<Int32>.size))
             self.lock.lock(); self.clientFD = cfd; self.lock.unlock()
+            self.cmdDeliverer.markDirty()
+            self.pollCommandFile()
 
             let rx = BufferedIpcReader(capacity: 65536)
             while let frame = rx.readTaggedFrame(cfd, maxLen: 16 * 1024 * 1024) {
@@ -12448,10 +13021,10 @@ final class ALVRLink {
         toHost(msg)
     }
 
-    private func writevHeader(_ header: UnsafePointer<UInt8>, headerCount: Int, payload: Data) {
+    @discardableResult
+    private func writevHeader(_ header: UnsafePointer<UInt8>, headerCount: Int, payload: Data) -> Bool {
         lock.lock(); let fd = clientFD; lock.unlock()
-        guard fd >= 0 else { return }
-        ipcWritevHeader(fd, header: header, headerCount: headerCount, payload: payload)
+        return ipcWritevHeader(fd, header: header, headerCount: headerCount, payload: payload)
     }
 
     func sendVideo(_ annexB: Data, poseId: UInt32, isKey: Bool) {
@@ -12501,7 +13074,7 @@ final class ALVRLink {
                 UInt8(isKey ? 1 : 0)
             )
             withUnsafeBytes(of: &hdr) { raw in
-                self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 10, payload: annexB)
+                _ = self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 10, payload: annexB)
             }
         }
     }
@@ -12518,32 +13091,15 @@ final class ALVRLink {
                 UInt8(0x02)
             )
             withUnsafeBytes(of: &hdr) { raw in
-                self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 5, payload: body)
+                _ = self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 5, payload: body)
             }
         }
     }
 
     func pollCommandFile() {
-        guard cmdWatcher.takeDirty() else { return }
-        let path = "alvr-connect.json"
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-              let mtime = attrs[.modificationDate] as? Date else { return }
-        lock.lock()
-        if let prev = lastCmdMtime, prev == mtime { lock.unlock(); return }
-        lastCmdMtime = mtime
-        lock.unlock()
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return }
-        sendQ.async { [weak self] in
-            guard let self else { return }
-            let totalLen = UInt32(1 + data.count)
-            var hdr = (
-                UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
-                UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
-                UInt8(0x03)
-            )
-            withUnsafeBytes(of: &hdr) { raw in
-                self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 5, payload: data)
-            }
+        cmdDeliverer.poll {
+            self.lock.lock(); defer { self.lock.unlock() }
+            return self.clientFD
         }
     }
 }
@@ -12558,13 +13114,17 @@ final class VDLink {
     private var _connected = false
     private var _displayName = ""
     private var _peerIP = ""
-    private var lastCmdMtime: Date?
-    private let cmdWatcher = VnodeWatcher(path: "vd-command.json")
+    private var _negotiatedHevc = CODEC_HEVC
+    private var stopping = false
+    private var ipcAccepted = false
+    private var reportedError = false
+    private lazy var cmdDeliverer = CommandFileDeliverer(path: "vd-command.json", sendQ: sendQ)
     private var inFlightVideo = 0
     private var needKeyAfterDrop = false
     private var idrRequested = false
 
     var isConnected: Bool { lock.lock(); defer { lock.unlock() }; return _connected }
+    var negotiatedHevc: Bool { lock.lock(); defer { lock.unlock() }; return _negotiatedHevc }
     var onConnect: (() -> Void)?
     var onDisconnect: (() -> Void)?
     var onRequestIDR: (() -> Void)?
@@ -12601,7 +13161,13 @@ final class VDLink {
             }
         }
         let port = UInt16(bigEndian: bound.sin_port)
-        lock.lock(); listenFD = s; lock.unlock()
+        lock.lock()
+        listenFD = s
+        stopping = false
+        ipcAccepted = false
+        reportedError = false
+        _negotiatedHevc = CODEC_HEVC
+        lock.unlock()
 
         let p = Process()
         p.executableURL = bridgeURL
@@ -12615,6 +13181,37 @@ final class VDLink {
         ]
         if env["VR_VD_PAIR"] == "1" { args.append("--pair") }
         p.arguments = args
+        p.terminationHandler = { [weak self] finished in
+            guard let self else { return }
+            let code = finished.terminationStatus
+            self.lock.lock()
+            let wasStopping = self.stopping
+            let accepted = self.ipcAccepted
+            let hadError = self.reportedError
+            let wasConnected = self._connected
+            let lfd = self.listenFD
+            self.listenFD = -1
+            if !accepted {
+                self._connected = false
+                self.inFlightVideo = 0
+                self.needKeyAfterDrop = false
+                self.idrRequested = false
+            }
+            self.lock.unlock()
+            if lfd >= 0 { Darwin.close(lfd) }
+            if !wasStopping {
+                print("[vd] ObeliskVDBridge exited with status \(code)")
+                if !accepted {
+                    if !hadError && code != 0 {
+                        toHost(["qvb": "vd", "event": "error", "message": "Virtual Desktop bridge exited unexpectedly (code \(code))."])
+                    }
+                    if wasConnected {
+                        self.onDisconnect?()
+                        toHost(["qvb": "vd", "event": "disconnected"])
+                    }
+                }
+            }
+        }
         do {
             try p.run()
             lock.lock(); proc = p; lock.unlock()
@@ -12635,7 +13232,12 @@ final class VDLink {
             var bufSz: Int32 = 2 << 20
             setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &bufSz, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &bufSz, socklen_t(MemoryLayout<Int32>.size))
-            self.lock.lock(); self.clientFD = cfd; self.lock.unlock()
+            self.lock.lock()
+            self.ipcAccepted = true
+            self.clientFD = cfd
+            self.lock.unlock()
+            self.cmdDeliverer.markDirty()
+            self.pollCommandFile()
 
             let rx = BufferedIpcReader(capacity: 65536)
             while let frame = rx.readTaggedFrame(cfd, maxLen: 16 * 1024 * 1024) {
@@ -12647,6 +13249,8 @@ final class VDLink {
             }
             self.lock.lock()
             let was = self._connected
+            let wasStopping = self.stopping
+            let hadError = self.reportedError
             self._connected = false
             self.clientFD = -1
             self.inFlightVideo = 0
@@ -12658,11 +13262,15 @@ final class VDLink {
                 self.onDisconnect?()
                 toHost(["qvb": "vd", "event": "disconnected"])
             }
+            if !wasStopping && !hadError {
+                toHost(["qvb": "vd", "event": "error", "message": "Virtual Desktop bridge disconnected unexpectedly."])
+            }
         }
     }
 
     func stop() {
         lock.lock()
+        stopping = true
         let p = proc; proc = nil
         let cfd = clientFD; clientFD = -1
         let lfd = listenFD; listenFD = -1
@@ -12679,40 +13287,69 @@ final class VDLink {
     private func handleStatus(_ body: Data) {
         guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let ev = obj["event"] as? String else { return }
-        if ev == "request_idr" {
+        if ev == "request_idr" || ev == "idr" {
             onRequestIDR?()
             return
         }
-        if ev == "connected" {
+        if ev == "error" {
+            lock.lock(); reportedError = true; lock.unlock()
+            print("[vd] Error: \((obj["message"] as? String) ?? "unknown")")
+        } else if ev == "connected" {
             let name = (obj["displayName"] as? String) ?? "Virtual Desktop Headset"
             let ip = (obj["ip"] as? String) ?? ""
-            lock.lock(); _connected = true; _displayName = name; _peerIP = ip; inFlightVideo = 0; needKeyAfterDrop = false; idrRequested = false; lock.unlock()
-            print("[vd] Connected: \(name) (\(ip))")
+            let codecStr = (obj["codec"] as? String) ?? (CODEC_HEVC ? "hevc" : "h264")
+            let hevc = codecStr != "h264"
+            lock.lock()
+            _connected = true
+            _displayName = name
+            _peerIP = ip
+            _negotiatedHevc = hevc
+            inFlightVideo = 0
+            needKeyAfterDrop = false
+            idrRequested = false
+            lock.unlock()
+            print("[vd] Connected: \(name) (\(ip)) · \(codecStr.uppercased())")
             onConnect?()
         } else if ev == "disconnected" {
             lock.lock(); _connected = false; inFlightVideo = 0; needKeyAfterDrop = false; idrRequested = false; lock.unlock()
             print("[vd] Disconnected")
             onDisconnect?()
+        } else if ev == "stats" {
+            let sent = (obj["sent"] as? NSNumber)?.intValue ?? 0
+            let dropped = (obj["dropped"] as? NSNumber)?.intValue ?? 0
+            let mbps = (obj["mbps"] as? NSNumber)?.doubleValue ?? 0
+            let avgMs = (obj["sendMsAvg"] as? NSNumber)?.doubleValue ?? 0
+            let maxMs = (obj["sendMsMax"] as? NSNumber)?.doubleValue ?? 0
+            let trkHz = (obj["trackingHz"] as? NSNumber)?.doubleValue ?? 0
+            let audPkts = (obj["audioPkts"] as? NSNumber)?.intValue ?? 0
+            let audHz = (obj["audioSrcHz"] as? NSNumber)?.intValue ?? 48000
+            print("[vd] \(sent) sent · \(dropped) drop · \(String(format: "%.1f", mbps)) Mbps · send \(String(format: "%.2f", avgMs))/\(String(format: "%.2f", maxMs)) ms · trk \(Int(trkHz.rounded())) Hz · aud \(audPkts) (\(audHz) Hz)")
         }
         var msg = obj
         msg["qvb"] = "vd"
         toHost(msg)
     }
 
-    private func writevHeader(_ header: UnsafePointer<UInt8>, headerCount: Int, payload: Data) {
+    @discardableResult
+    private func writevHeader(_ header: UnsafePointer<UInt8>, headerCount: Int, payload: Data) -> Bool {
         lock.lock(); let fd = clientFD; lock.unlock()
-        guard fd >= 0 else { return }
-        ipcWritevHeader(fd, header: header, headerCount: headerCount, payload: payload)
+        return ipcWritevHeader(fd, header: header, headerCount: headerCount, payload: payload)
     }
 
-    func sendVideo(_ annexB: Data, poseId: UInt32, isKey: Bool, elapsedTenths: UInt16) {
+    @discardableResult
+    private func writevHeader2(_ header: UnsafePointer<UInt8>, headerCount: Int, payload1: Data, payload2: Data) -> Bool {
+        lock.lock(); let fd = clientFD; lock.unlock()
+        return ipcWritevHeader2(fd, header: header, headerCount: headerCount, payload1: payload1, payload2: payload2)
+    }
+
+    private func beginVideoSend(isKey: Bool) -> Bool {
         var triggerIDR = false
         lock.lock()
-        guard _connected else { lock.unlock(); return }
+        guard _connected else { lock.unlock(); return false }
         if inFlightVideo > 0 {
             needKeyAfterDrop = true
             lock.unlock()
-            return
+            return false
         }
         if !isKey && needKeyAfterDrop {
             if !idrRequested {
@@ -12721,7 +13358,7 @@ final class VDLink {
             }
             lock.unlock()
             if triggerIDR { onRequestIDR?() }
-            return
+            return false
         }
         if isKey {
             needKeyAfterDrop = false
@@ -12729,19 +13366,26 @@ final class VDLink {
         }
         inFlightVideo += 1
         lock.unlock()
+        return true
+    }
+
+    private func endVideoSend() {
+        var askIDR = false
+        lock.lock()
+        inFlightVideo = max(0, inFlightVideo - 1)
+        if _connected && inFlightVideo == 0 && needKeyAfterDrop && !idrRequested {
+            idrRequested = true
+            askIDR = true
+        }
+        lock.unlock()
+        if askIDR { onRequestIDR?() }
+    }
+
+    func sendVideo(_ annexB: Data, poseId: UInt32, isKey: Bool, elapsedTenths: UInt16) {
+        guard beginVideoSend(isKey: isKey) else { return }
         sendQ.async { [weak self] in
             guard let self else { return }
-            defer {
-                var askIDR = false
-                self.lock.lock()
-                self.inFlightVideo = max(0, self.inFlightVideo - 1)
-                if self._connected && self.inFlightVideo == 0 && self.needKeyAfterDrop && !self.idrRequested {
-                    self.idrRequested = true
-                    askIDR = true
-                }
-                self.lock.unlock()
-                if askIDR { self.onRequestIDR?() }
-            }
+            defer { self.endVideoSend() }
             let totalLen = UInt32(8 + annexB.count)
             var hdr = (
                 UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
@@ -12753,14 +13397,38 @@ final class VDLink {
                 UInt8((elapsedTenths >> 8) & 0xFF), UInt8(elapsedTenths & 0xFF)
             )
             withUnsafeBytes(of: &hdr) { raw in
-                self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 12, payload: annexB)
+                _ = self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 12, payload: annexB)
+            }
+        }
+    }
+
+    func sendVideoDual(eye0: Data, eye1: Data, poseId: UInt32, isKey: Bool, elapsedTenths: UInt16) {
+        guard !eye0.isEmpty, !eye1.isEmpty, beginVideoSend(isKey: isKey) else { return }
+        sendQ.async { [weak self] in
+            guard let self else { return }
+            defer { self.endVideoSend() }
+            let totalLen = UInt32(12 + eye0.count + eye1.count)
+            let eye0Len = UInt32(eye0.count)
+            var hdr = (
+                UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+                UInt8(0x04),
+                UInt8((poseId >> 24) & 0xFF), UInt8((poseId >> 16) & 0xFF),
+                UInt8((poseId >> 8) & 0xFF), UInt8(poseId & 0xFF),
+                UInt8(isKey ? 1 : 0),
+                UInt8((elapsedTenths >> 8) & 0xFF), UInt8(elapsedTenths & 0xFF),
+                UInt8((eye0Len >> 24) & 0xFF), UInt8((eye0Len >> 16) & 0xFF),
+                UInt8((eye0Len >> 8) & 0xFF), UInt8(eye0Len & 0xFF)
+            )
+            withUnsafeBytes(of: &hdr) { raw in
+                _ = self.writevHeader2(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 16, payload1: eye0, payload2: eye1)
             }
         }
     }
 
     func sendAudio(_ audioPayload: Data) {
         guard isConnected, audioPayload.count > 8, audioPayload.first == 2 else { return }
-        let body = audioPayload[audioPayload.startIndex + 4 ..< audioPayload.endIndex] // [rateBE: 4][raw 48kHz stereo i16 PCM]
+        let body = audioPayload[audioPayload.startIndex + 4 ..< audioPayload.endIndex] // [rateBE: 4][raw stereo i16 PCM]
         sendQ.async { [weak self] in
             guard let self else { return }
             let totalLen = UInt32(1 + body.count)
@@ -12770,32 +13438,41 @@ final class VDLink {
                 UInt8(0x02)
             )
             withUnsafeBytes(of: &hdr) { raw in
-                self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 5, payload: body)
+                _ = self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 5, payload: body)
             }
         }
     }
 
-    func pollCommandFile() {
-        guard cmdWatcher.takeDirty() else { return }
-        let path = "vd-command.json"
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-              let mtime = attrs[.modificationDate] as? Date else { return }
-        lock.lock()
-        if let prev = lastCmdMtime, prev == mtime { lock.unlock(); return }
-        lastCmdMtime = mtime
-        lock.unlock()
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return }
+    func sendControlJSON(_ jsonData: Data) {
+        guard !jsonData.isEmpty else { return }
         sendQ.async { [weak self] in
             guard let self else { return }
-            let totalLen = UInt32(1 + data.count)
+            let totalLen = UInt32(1 + jsonData.count)
             var hdr = (
                 UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
                 UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
                 UInt8(0x03)
             )
             withUnsafeBytes(of: &hdr) { raw in
-                self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 5, payload: data)
+                _ = self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 5, payload: jsonData)
             }
+        }
+    }
+
+    func sendReconfigure(eyeW: Int, eyeH: Int, hevc: Bool) {
+        let json = "{\"type\":\"reconfigure\",\"eyeW\":\(eyeW),\"eyeH\":\(eyeH),\"codec\":\"\(hevc ? "hevc" : "h264")\"}"
+        sendControlJSON(Data(json.utf8))
+    }
+
+    func sendHaptic(_ jsonBytes: Data) {
+        guard isConnected else { return }
+        sendControlJSON(jsonBytes)
+    }
+
+    func pollCommandFile() {
+        cmdDeliverer.poll {
+            self.lock.lock(); defer { self.lock.unlock() }
+            return self.clientFD
         }
     }
 }
@@ -12803,6 +13480,8 @@ final class VDLink {
 let native = NativeLink(shared: shared)
 let alvr = ALVRLink()
 let vd = VDLink()
+let vdEncoder = VDEyePairEncoder(vd: vd)
+encoder.vdEncoder = vdEncoder
 Link.mirror = {
     native.send($0)
     if $0.first == 2 {
@@ -12812,9 +13491,9 @@ Link.mirror = {
 }
 Link.videoSink = { annexB, poseId, isKey, isLtrRefresh, ltrToken, elapsed in
     if alvr.isConnected { alvr.sendVideo(annexB, poseId: poseId, isKey: isKey) }
-    if vd.isConnected { vd.sendVideo(annexB, poseId: poseId, isKey: isKey, elapsedTenths: elapsed) }
+    if vd.isConnected && vdEncoder == nil { vd.sendVideo(annexB, poseId: poseId, isKey: isKey, elapsedTenths: elapsed) }
     let sentQuest = native.isConnected ? native.sendVideoUDP(annexB, poseId: poseId, isKey: isKey, isLtrRefresh: isLtrRefresh, ltrToken: ltrToken, elapsedTenths: elapsed) : false
-    return sentQuest || alvr.isConnected || vd.isConnected
+    return sentQuest || alvr.isConnected || (vd.isConnected && vdEncoder == nil)
 }
 alvr.onConnect = {
     AdaptiveRelease.shared.reset()
@@ -12826,13 +13505,20 @@ alvr.onRequestIDR = {
 vd.onConnect = {
     Foveator.vdFoveationActive = !native.isConnected
     AdaptiveRelease.shared.reset()
-    encoder.requestRecovery(preferLtr: false)
+    vdEncoder?.updateNegotiatedCodec(hevc: vd.negotiatedHevc)
+    vdEncoder?.requestRecovery()
+    if native.isConnected || alvr.isConnected || link.isConnected {
+        encoder.requestRecovery(preferLtr: false)
+    }
 }
 vd.onDisconnect = {
     Foveator.vdFoveationActive = false
 }
 vd.onRequestIDR = {
-    encoder.requestRecovery(preferLtr: false)
+    vdEncoder?.requestRecovery()
+    if native.isConnected || alvr.isConnected || link.isConnected {
+        encoder.requestRecovery(preferLtr: false)
+    }
 }
 native.onUdpAck = { tok, reqRec in
     if tok != 0 { encoder.acknowledgeLtr(tok) }
@@ -12843,6 +13529,7 @@ encoder.onVideoSizeChange = { vw, vh, sgsr in
 }
 BitrateController.shared.onTargetChange = { bps in
     encoder.setLiveBitrate(bps)
+    vdEncoder?.setLiveBitrate(bps / 2)
     print("[abr] Live bitrate target -> \(bps / 1_000_000) Mbps")
 }
 HeadCam.shared.send = { var d = Data([3]); d.append(Data($0.utf8)); native.send(d) }
@@ -12850,6 +13537,7 @@ renderer.lobby?.isNative = { native.isConnected }
 renderer.lobby?.sendNative = { native.send($0) }
 QuestProTongueTracker.shared.startIfAvailable()
 game.sendNative = { native.send($0) }
+game.sendHaptic = { vd.sendHaptic($0) }
 native.onConnect = { renderQueue.async { renderer.lobby?.mode2D = false; renderer.lobby?.uiInHeadset = false; renderer.lobby?.stopWindows() }; renderer.lobby?.requestResend() }
 renderer.lobby?.queue = renderQueue
 VRRecorder.shared.isGameActive = { shared.gameActive }
@@ -12930,7 +13618,7 @@ let steamVRIdleTimer = DispatchSource.makeTimerSource(queue: DispatchQueue(label
 steamVRIdleTimer.schedule(deadline: .now() + 15, repeating: 15)
 steamVRIdleTimer.setEventHandler {
     let data = env["QVB_DATA"] ?? ""
-    if native.isConnected || data.isEmpty { steamVRIdleSince = nil; return }
+    if native.isConnected || alvr.isConnected || vd.isConnected || data.isEmpty { steamVRIdleSince = nil; return }
     let hasWatchdog = FileManager.default.fileExists(atPath: data + "/prefijo/drive_c/questvrbridge/.vigia_steamvr")
     if hasWatchdog { steamVRIdleSince = nil; return }
     let open = processRunningMatching("vrserver.exe", caseInsensitive: true)

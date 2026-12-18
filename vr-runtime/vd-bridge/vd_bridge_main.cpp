@@ -2,8 +2,9 @@
 // ObeliskVDBridge — zero-OpenSSL native Virtual Desktop LAN host bridge for Obelisk FX.
 // IPC framing matches ObeliskALVRBridge (4B BE len + 1B tag + payload):
 //   In  (renderer -> bridge): 0x01 video [poseId:u32be][isIdr:u8][encMsX10:u16be][annexB]
-//                             0x02 audio [rate:u32be][raw 48kHz stereo S16LE PCM]
-//                             0x03 ctrl  JSON {"type":"disconnect"|"pair"|"haptic",...}
+//                             0x04 dual  [poseId:u32be][isIdr:u8][encMsX10:u16be][eye0Len:u32be][eye0][eye1]
+//                             0x02 audio [rate:u32be][raw stereo S16LE PCM]
+//                             0x03 ctrl  JSON {"type":"disconnect"|"pair"|"haptic"|"reconfigure",...}
 //   Out (bridge -> renderer): 0x10 quest msg (JSON {"type":"pose",...} or [0x0B][mic 48kHz mono PCM])
 //                             0x11 status JSON
 
@@ -63,9 +64,15 @@ using namespace obelisk::vd;
 constexpr uint8_t TAG_VIDEO_IN = 0x01;
 constexpr uint8_t TAG_AUDIO_IN = 0x02;
 constexpr uint8_t TAG_CTRL_IN = 0x03;
+constexpr uint8_t TAG_VIDEO_DUAL_IN = 0x04;
 
 constexpr uint8_t TAG_QUEST_MSG_OUT = 0x10;
 constexpr uint8_t TAG_STATUS_OUT = 0x11;
+
+inline uint32_t be32(const uint8_t * p)
+{
+	return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
+}
 
 inline int64_t now_ns()
 {
@@ -85,6 +92,7 @@ struct BridgeConfig
 	uint32_t fps = 72;
 	uint32_t bitrate_bps = 80'000'000;
 	bool prefer_hevc = true;
+	bool sbs = false;
 	bool pairing = false;
 	bool encrypt_local = true;
 	uint16_t control_port = default_control_port;
@@ -119,9 +127,11 @@ BridgeConfig parse_args(int argc, char ** argv)
 		else if (a == "--fps")
 			c.fps = uint32_t(std::clamp(atoi(next("--fps")), 36, 144));
 		else if (a == "--mbps")
-			c.bitrate_bps = uint32_t(std::clamp(atoi(next("--mbps")), 5, 200)) * 1'000'000u;
+			c.bitrate_bps = uint32_t(std::clamp(atoi(next("--mbps")), 5, 400)) * 1'000'000u;
 		else if (a == "--codec")
 			c.prefer_hevc = std::string(next("--codec")) != "h264";
+		else if (a == "--sbs")
+			c.sbs = true;
 		else if (a == "--pair")
 			c.pairing = true;
 		else if (a == "--no-encrypt")
@@ -392,6 +402,199 @@ private:
 	size_t rx_end = 0;
 };
 
+class AudioPipeline
+{
+public:
+	void reset()
+	{
+		phase = 0.0;
+		have_prev = false;
+		prev_l = 0;
+		prev_r = 0;
+		last_src_rate = 0;
+		accum.clear();
+		silent_streak = 0;
+	}
+
+	void push_pcm(uint32_t src_rate, std::span<const uint8_t> pcm_bytes, Channel & a,
+	              std::atomic<uint64_t> & pkts_sent, std::atomic<uint64_t> & send_errs)
+	{
+		size_t n_frames = pcm_bytes.size() / 4;
+		if (n_frames == 0)
+			return;
+		pcm_bytes = pcm_bytes.first(n_frames * 4);
+		if (src_rate == audio_rate)
+		{
+			accum.insert(accum.end(), pcm_bytes.begin(), pcm_bytes.end());
+			have_prev = false;
+			phase = 0.0;
+			last_src_rate = src_rate;
+		}
+		else
+		{
+			if (last_src_rate != src_rate)
+			{
+				last_src_rate = src_rate;
+				if (not have_prev)
+					phase = 0.0;
+			}
+			resample(src_rate, pcm_bytes.data(), n_frames);
+		}
+		flush_packets(a, pkts_sent, send_errs);
+	}
+
+private:
+	double phase = 0.0;
+	bool have_prev = false;
+	int16_t prev_l = 0, prev_r = 0;
+	uint32_t last_src_rate = 0;
+	std::vector<uint8_t> accum;
+	uint32_t silent_streak = 0;
+
+	static inline void read_stereo_i16(const uint8_t * p, size_t frame_idx, int16_t & l, int16_t & r)
+	{
+		uint16_t ul = uint16_t(p[frame_idx * 4]) | uint16_t(p[frame_idx * 4 + 1]) << 8;
+		uint16_t ur = uint16_t(p[frame_idx * 4 + 2]) | uint16_t(p[frame_idx * 4 + 3]) << 8;
+		l = int16_t(ul);
+		r = int16_t(ur);
+	}
+
+	static inline void append_i16_le(std::vector<uint8_t> & out, int16_t v)
+	{
+		uint16_t u = uint16_t(v);
+		out.push_back(uint8_t(u & 0xFF));
+		out.push_back(uint8_t(u >> 8));
+	}
+
+	void resample(uint32_t src_rate, const uint8_t * data, size_t n_frames)
+	{
+		const double step = double(src_rate) / double(audio_rate);
+		int16_t f0_l = 0, f0_r = 0;
+		read_stereo_i16(data, 0, f0_l, f0_r);
+		if (not have_prev)
+		{
+			prev_l = f0_l;
+			prev_r = f0_r;
+			have_prev = true;
+			phase = 0.0;
+		}
+		accum.reserve(accum.size() + size_t(double(n_frames) / step + 4.0) * 4);
+		while (phase < double(n_frames))
+		{
+			double sl = 0.0, sr = 0.0;
+			if (phase < 0.0)
+			{
+				double frac = phase + 1.0;
+				sl = double(prev_l) + frac * double(f0_l - prev_l);
+				sr = double(prev_r) + frac * double(f0_r - prev_r);
+			}
+			else
+			{
+				size_t idx = size_t(phase);
+				if (idx + 1 >= n_frames)
+					break;
+				double frac = phase - double(idx);
+				int16_t l0 = 0, r0 = 0, l1 = 0, r1 = 0;
+				read_stereo_i16(data, idx, l0, r0);
+				read_stereo_i16(data, idx + 1, l1, r1);
+				sl = double(l0) + frac * double(l1 - l0);
+				sr = double(r0) + frac * double(r1 - r0);
+			}
+			int32_t il = std::clamp(int32_t(std::llround(sl)), -32768, 32767);
+			int32_t ir = std::clamp(int32_t(std::llround(sr)), -32768, 32767);
+			append_i16_le(accum, int16_t(il));
+			append_i16_le(accum, int16_t(ir));
+			phase += step;
+		}
+		read_stereo_i16(data, n_frames - 1, prev_l, prev_r);
+		have_prev = true;
+		phase -= double(n_frames);
+	}
+
+	static bool is_all_zero(std::span<const uint8_t> b)
+	{
+		for (uint8_t v: b)
+			if (v != 0)
+				return false;
+		return true;
+	}
+
+	void flush_packets(Channel & a, std::atomic<uint64_t> & pkts_sent, std::atomic<uint64_t> & send_errs)
+	{
+		static const std::array<uint8_t, speaker_packet_bytes> kZeroPkt{};
+		std::vector<std::span<const uint8_t>> to_send;
+		size_t off = 0;
+		while (accum.size() - off >= speaker_packet_bytes)
+		{
+			std::span<const uint8_t> pkt(accum.data() + off, speaker_packet_bytes);
+			if (is_all_zero(pkt))
+			{
+				if (silent_streak < 1000)
+					++silent_streak;
+				if (silent_streak <= 4)
+					to_send.push_back(pkt);
+			}
+			else
+			{
+				if (silent_streak > 4)
+					to_send.emplace_back(kZeroPkt);
+				to_send.push_back(pkt);
+				silent_streak = 0;
+			}
+			off += speaker_packet_bytes;
+		}
+		if (not to_send.empty())
+		{
+			if (send_packets(a, to_send))
+				pkts_sent.fetch_add(to_send.size(), std::memory_order_relaxed);
+			else
+			{
+				send_errs.fetch_add(1, std::memory_order_relaxed);
+				fprintf(stderr, "[vd-bridge] audio send failed\n");
+				a.shutdown();
+			}
+		}
+		if (off > 0)
+		{
+			size_t rem = accum.size() - off;
+			if (rem > 0)
+				std::memmove(accum.data(), accum.data() + off, rem);
+			accum.resize(rem);
+		}
+	}
+
+	static bool send_packets(Channel & a, std::span<const std::span<const uint8_t>> pkts)
+	{
+		struct ChunkStorage
+		{
+			std::array<uint8_t, 4> hdr;
+			std::array<std::span<const uint8_t>, 2> spans;
+		};
+		constexpr size_t kStack = 16;
+		std::array<ChunkStorage, kStack> sc;
+		std::array<Channel::Parts, kStack> sm;
+		std::vector<ChunkStorage> hc;
+		std::vector<Channel::Parts> hm;
+		ChunkStorage * chunks = sc.data();
+		Channel::Parts * msgs = sm.data();
+		if (pkts.size() > kStack)
+		{
+			hc.resize(pkts.size());
+			hm.resize(pkts.size());
+			chunks = hc.data();
+			msgs = hm.data();
+		}
+		for (size_t i = 0; i < pkts.size(); ++i)
+		{
+			int32_t n = int32_t(pkts[i].size());
+			memcpy(chunks[i].hdr.data(), &n, 4);
+			chunks[i].spans = {std::span<const uint8_t>(chunks[i].hdr), pkts[i]};
+			msgs[i] = chunks[i].spans;
+		}
+		return a.send_messages({msgs, pkts.size()});
+	}
+};
+
 struct PoseEntry
 {
 	uint32_t seq = 0;
@@ -430,21 +633,55 @@ public:
 
 	bool start()
 	{
-		if (not discovery_key)
+		try
 		{
-			fprintf(stderr, "[vd-bridge] %s\n", key_error.c_str());
+			if (not discovery_key)
+			{
+				fprintf(stderr, "[vd-bridge] %s\n", key_error.c_str());
+				char msg[512];
+				snprintf(msg, sizeof msg, "{\"event\":\"error\",\"message\":\"%s\"}", json_escape(key_error).c_str());
+				ipc.send_status(msg);
+			}
+			else
+			{
+				udp_fd = bind_udp(cfg.discovery_port, bound_discovery);
+			}
+			uint16_t * bp[] = {&bound_control, &bound_data, &bound_video, &bound_audio};
+			uint16_t wp[] = {cfg.control_port, cfg.data_port, cfg.video_port, cfg.audio_port};
+			for (int i = 0; i < 4; ++i)
+				listen_fd[i] = listen_tcp(wp[i], *bp[i]);
+		}
+		catch (const BindError & e)
+		{
+			close_bound_sockets();
 			char msg[512];
-			snprintf(msg, sizeof msg, "{\"event\":\"error\",\"message\":\"%s\"}", json_escape(key_error).c_str());
+			if (e.err == EADDRINUSE)
+			{
+				snprintf(msg, sizeof msg,
+				         "{\"event\":\"error\",\"code\":\"port_in_use\",\"port\":%u,"
+				         "\"message\":\"Port %u is already in use. Quit the official Virtual Desktop Streamer app and restart the Obelisk VR server.\"}",
+				         e.port, e.port);
+			}
+			else
+			{
+				snprintf(msg, sizeof msg,
+				         "{\"event\":\"error\",\"code\":\"bind_failed\",\"port\":%u,\"message\":\"%s\"}",
+				         e.port, json_escape(e.what()).c_str());
+			}
+			fprintf(stderr, "[vd-bridge] %s\n", e.what());
 			ipc.send_status(msg);
+			return false;
 		}
-		else
+		catch (const std::exception & e)
 		{
-			udp_fd = bind_udp(cfg.discovery_port, bound_discovery);
+			close_bound_sockets();
+			char msg[512];
+			snprintf(msg, sizeof msg, "{\"event\":\"error\",\"code\":\"bind_failed\",\"message\":\"%s\"}",
+			         json_escape(e.what()).c_str());
+			fprintf(stderr, "[vd-bridge] %s\n", e.what());
+			ipc.send_status(msg);
+			return false;
 		}
-		uint16_t * bp[] = {&bound_control, &bound_data, &bound_video, &bound_audio};
-		uint16_t wp[] = {cfg.control_port, cfg.data_port, cfg.video_port, cfg.audio_port};
-		for (int i = 0; i < 4; ++i)
-			listen_fd[i] = listen_tcp(wp[i], *bp[i]);
 
 		char buf[256];
 		snprintf(buf, sizeof buf,
@@ -494,25 +731,45 @@ public:
 		for (auto & t: rs)
 			if (t->th.joinable())
 				t->th.join();
-		for (int & fd: listen_fd)
-			if (fd >= 0)
-				::close(std::exchange(fd, -1));
-		if (udp_fd >= 0)
-			::close(std::exchange(udp_fd, -1));
+		close_bound_sockets();
 	}
 
-	void submit_video(uint32_t pose_id, bool is_idr, uint16_t enc_ms_x10, std::span<const uint8_t> annexb)
+	void submit_video(uint32_t pose_id, bool is_idr, uint16_t enc_ms_x10,
+	                  std::span<const uint8_t> eye0, std::span<const uint8_t> eye1, bool dual)
 	{
-		if (not is_connected.load(std::memory_order_acquire) or annexb.empty())
+		if (not is_connected.load(std::memory_order_acquire) or eye0.empty() or (dual and eye1.empty()))
 			return;
-		std::vector<uint8_t> bits;
+		frames_submitted.fetch_add(1, std::memory_order_relaxed);
+		PoseEntry pe = lookup_pose(pose_id);
+		if (not pe.valid)
+		{
+			bool emit_idr = false;
+			{
+				std::lock_guard lk(send_mutex);
+				frames_dropped.fetch_add(1, std::memory_order_relaxed);
+				awaiting_idr = true;
+				if (not sender_busy and not idr_requested and not quit and is_connected.load(std::memory_order_acquire))
+				{
+					idr_requested = true;
+					emit_idr = true;
+				}
+			}
+			if (emit_idr)
+			{
+				idr_requested_count.fetch_add(1, std::memory_order_relaxed);
+				ipc.send_status("{\"event\":\"request_idr\"}");
+			}
+			return;
+		}
+
+		std::array<std::vector<uint8_t>, 2> bits;
 		bool drop_frame = false;
 		bool send_req_idr = false;
 		{
 			std::lock_guard lk(send_mutex);
 			if (sender_busy and awaiting_idr)
 			{
-				++frames_dropped;
+				frames_dropped.fetch_add(1, std::memory_order_relaxed);
 				drop_frame = true;
 			}
 			else
@@ -533,11 +790,7 @@ public:
 								continue;
 							}
 							++dropped;
-							if (free_bits.size() < 2)
-							{
-								it->bits.clear();
-								free_bits.push_back(std::move(it->bits));
-							}
+							recycle_bits_locked(it->bits);
 							it = send_queue.erase(it);
 						}
 						else
@@ -548,10 +801,10 @@ public:
 				}
 				if (queued_video)
 				{
-					frames_dropped += dropped;
+					frames_dropped.fetch_add(dropped, std::memory_order_relaxed);
 					if (not is_idr)
 					{
-						++frames_dropped;
+						frames_dropped.fetch_add(1, std::memory_order_relaxed);
 						awaiting_idr = true;
 						if (not sender_busy and not idr_requested)
 						{
@@ -570,7 +823,7 @@ public:
 				{
 					if (not is_idr)
 					{
-						++frames_dropped;
+						frames_dropped.fetch_add(1, std::memory_order_relaxed);
 						if (not sender_busy and not idr_requested)
 						{
 							idr_requested = true;
@@ -589,40 +842,44 @@ public:
 					idr_requested = false;
 				}
 			}
-			if (not drop_frame and not free_bits.empty())
+			if (not drop_frame)
 			{
-				bits = std::move(free_bits.back());
-				free_bits.pop_back();
+				for (size_t i = 0; i < (dual ? 2u : 1u) and not free_bits.empty(); ++i)
+				{
+					bits[i] = std::move(free_bits.back());
+					free_bits.pop_back();
+				}
 			}
 		}
 		if (drop_frame)
 		{
 			if (send_req_idr)
+			{
+				idr_requested_count.fetch_add(1, std::memory_order_relaxed);
 				ipc.send_status("{\"event\":\"request_idr\"}");
+			}
 			return;
 		}
 
 		std::shared_ptr<Channel> v;
 		bool annexb_out = use_annexb.load(std::memory_order_acquire);
-		uint32_t ew = cfg.eye_w, eh = cfg.eye_h, rw = (ew * 3 / 2 + 1) & ~1u, rh = (eh * 3 / 2 + 1) & ~1u;
+		uint32_t ew = 0, eh = 0;
 		{
 			std::lock_guard lk(m);
 			v = ch[video];
+			ew = cfg.eye_w;
+			eh = cfg.eye_h;
 		}
+		uint32_t rw = (ew * 3 / 2 + 1) & ~1u, rh = (eh * 3 / 2 + 1) & ~1u;
 		if (not v)
 		{
 			std::lock_guard lk(send_mutex);
 			if (is_idr)
 				awaiting_idr = true;
-			if (free_bits.size() < 2)
-			{
-				bits.clear();
-				free_bits.push_back(std::move(bits));
-			}
+			recycle_bits_locked(bits);
 			return;
 		}
 
-		PoseEntry pe = lookup_pose(pose_id);
 		int64_t now = now_ns();
 		float ft_ms = 1000.0f / float(cfg.fps);
 		FrameMetadata md{};
@@ -651,22 +908,33 @@ public:
 		Outgoing out;
 		out.chan = std::move(v);
 		out.md = md;
+		out.dual = dual;
 		if (annexb_out)
-			bits.assign(annexb.begin(), annexb.end());
+		{
+			bits[0].assign(eye0.begin(), eye0.end());
+			if (dual)
+				bits[1].assign(eye1.begin(), eye1.end());
+		}
 		else
-			annexb_to_avcc(annexb, bits);
+		{
+			annexb_to_avcc(eye0, bits[0]);
+			if (dual)
+				annexb_to_avcc(eye1, bits[1]);
+		}
 		out.bits = std::move(bits);
-		out.md.data_size = int32_t(out.bits.size());
+		out.md.data_size = int32_t(out.bits[0].size());
 
 		std::lock_guard lk(send_mutex);
 		send_queue.push_back(std::move(out));
 		send_cv.notify_one();
 	}
 
-	void send_audio(std::span<const uint8_t> pcm_bytes)
+	void send_audio(uint32_t src_rate, std::span<const uint8_t> pcm_bytes)
 	{
-		if (not is_connected.load(std::memory_order_acquire) or pcm_bytes.empty())
+		size_t usable = pcm_bytes.size() & ~size_t(3);
+		if (not is_connected.load(std::memory_order_acquire) or usable == 0)
 			return;
+		audio_src_hz.store(src_rate, std::memory_order_relaxed);
 		std::shared_ptr<Channel> a;
 		{
 			std::lock_guard lk(audio_ch_mutex);
@@ -679,46 +947,14 @@ public:
 		{
 			audio_head = (audio_head + 1) % kAudioRingSlots;
 			--audio_count;
+			audio_drops.fetch_add(1, std::memory_order_relaxed);
 		}
 		size_t tail = (audio_head + audio_count) % kAudioRingSlots;
 		audio_ring[tail].chan = std::move(a);
-		audio_ring[tail].pcm.assign(pcm_bytes.begin(), pcm_bytes.end());
+		audio_ring[tail].src_rate = src_rate;
+		audio_ring[tail].pcm.assign(pcm_bytes.begin(), pcm_bytes.begin() + usable);
 		++audio_count;
 		audio_cv.notify_one();
-	}
-
-	static void send_audio_now(Channel & a, std::span<const uint8_t> pcm_bytes)
-	{
-		const size_t n_chunks = (pcm_bytes.size() + speaker_packet_bytes - 1) / speaker_packet_bytes;
-		struct ChunkStorage
-		{
-			std::array<uint8_t, 4> hdr;
-			std::array<std::span<const uint8_t>, 2> spans;
-		};
-		constexpr size_t kStack = 16;
-		std::array<ChunkStorage, kStack> sc;
-		std::array<Channel::Parts, kStack> sm;
-		std::vector<ChunkStorage> hc;
-		std::vector<Channel::Parts> hm;
-		ChunkStorage * chunks = sc.data();
-		Channel::Parts * msgs = sm.data();
-		if (n_chunks > kStack)
-		{
-			hc.resize(n_chunks);
-			hm.resize(n_chunks);
-			chunks = hc.data();
-			msgs = hm.data();
-		}
-		for (size_t i = 0; i < n_chunks; ++i)
-		{
-			auto part = pcm_bytes.first(std::min<size_t>(pcm_bytes.size(), speaker_packet_bytes));
-			pcm_bytes = pcm_bytes.subspan(part.size());
-			int32_t n = int32_t(part.size());
-			memcpy(chunks[i].hdr.data(), &n, 4);
-			chunks[i].spans = {std::span<const uint8_t>(chunks[i].hdr), part};
-			msgs[i] = chunks[i].spans;
-		}
-		a.send_messages({msgs, n_chunks});
 	}
 
 	void handle_ctrl_json(std::string_view json)
@@ -742,15 +978,68 @@ public:
 		else if (type == "haptic")
 		{
 			int hand = int(s.number("hand").value_or(-1));
-			float amp = float(s.number("amplitude").value_or(0.0));
-			float dur = float(s.number("duration").value_or(0.05));
 			if (hand == 0 or hand == 1)
 			{
+				float amp = float(s.number("amplitude").value_or(s.number("amp").value_or(0.0)));
+				amp = std::clamp(amp, 0.0f, 1.0f);
+				double dur_s = 0.05;
+				if (auto d = s.number("duration"))
+					dur_s = *d;
+				else if (auto dms = s.number("dur"))
+					dur_s = (*dms < 0.0) ? 0.03 : (*dms / 1000.0);
 				std::lock_guard lk(haptic_mutex);
-				haptic_amp[hand] = std::clamp(amp, 0.0f, 1.0f);
-				int64_t hold = std::max(int64_t(std::clamp(dur, 0.0f, 5.0f) * 1e9), int64_t(2e9 / cfg.fps));
-				haptic_until[hand] = now_ns() + hold;
+				if (amp <= 0.0f)
+				{
+					haptic_amp[hand] = 0.0f;
+					haptic_until[hand] = 0;
+				}
+				else
+				{
+					haptic_amp[hand] = amp;
+					int64_t hold = std::max(int64_t(std::clamp(dur_s, 0.0, 5.0) * 1e9), int64_t(2e9 / cfg.fps));
+					haptic_until[hand] = now_ns() + hold;
+				}
 			}
+		}
+		else if (type == "reconfigure")
+		{
+			bool changed = false;
+			bool codec_changed = false;
+			std::shared_ptr<Channel> ctrl_ch;
+			std::string active_codec_payload;
+			{
+				std::lock_guard lk(m);
+				uint32_t new_w = cfg.eye_w, new_h = cfg.eye_h;
+				bool new_hevc = cfg.prefer_hevc;
+				if (auto ew = s.number("eyeW"))
+					new_w = uint32_t(std::clamp(int(std::llround(*ew)), 256, 4096));
+				if (auto eh = s.number("eyeH"))
+					new_h = uint32_t(std::clamp(int(std::llround(*eh)), 256, 4096));
+				if (auto c = s.string("codec"))
+					new_hevc = (*c != "h264");
+				if (new_w != cfg.eye_w or new_h != cfg.eye_h or new_hevc != cfg.prefer_hevc)
+				{
+					changed = true;
+					cfg.eye_w = new_w;
+					cfg.eye_h = new_h;
+					cfg.prefer_hevc = new_hevc;
+					std::string active = std::to_string(int((cfg.prefer_hevc and headset_hevc) ? VideoCodec::hevc : VideoCodec::h264));
+					if (streamer.raw(key_active_codec) != active)
+					{
+						streamer.set_raw(key_active_codec, active);
+						codec_changed = true;
+						if (ch[control])
+						{
+							ctrl_ch = ch[control];
+							active_codec_payload = setting_changed_payload(key_active_codec, active);
+						}
+					}
+				}
+			}
+			if (codec_changed and ctrl_ch)
+				ctrl_ch->send(control_message(Msg::streamer_setting_changed, active_codec_payload));
+			if (changed)
+				resend_video_format();
 		}
 	}
 
@@ -810,14 +1099,33 @@ private:
 	std::array<float, 2> haptic_amp{};
 	std::array<int64_t, 2> haptic_until{};
 	int64_t last_submit_ns = 0;
+	std::atomic<uint64_t> frames_submitted{0};
+	std::atomic<uint64_t> frames_sent{0};
 	std::atomic<uint64_t> frames_dropped{0};
+	std::atomic<uint64_t> send_errors{0};
+	std::atomic<uint64_t> idr_requested_count{0};
+	std::atomic<uint64_t> idr_sent{0};
+	std::atomic<uint64_t> audio_packets_sent{0};
+	std::atomic<uint64_t> audio_drops{0};
+	std::atomic<uint64_t> audio_send_errors{0};
+	std::atomic<uint32_t> audio_src_hz{48000};
+	std::atomic<uint64_t> audio_epoch{0};
+
+	std::mutex stats_mutex;
+	int64_t stats_window_start_ns = 0;
+	uint64_t stats_bytes_window = 0;
+	int64_t stats_send_ns_sum = 0;
+	int64_t stats_send_ns_max = 0;
+	uint64_t stats_send_samples = 0;
+	uint64_t stats_tracking_window = 0;
 
 	struct Outgoing
 	{
 		std::shared_ptr<Channel> chan;
 		std::optional<VideoFormat> fmt;
 		FrameMetadata md{};
-		std::vector<uint8_t> bits;
+		std::array<std::vector<uint8_t>, 2> bits;
+		bool dual = false;
 	};
 	std::mutex send_mutex;
 	std::condition_variable send_cv;
@@ -827,10 +1135,11 @@ private:
 	bool sender_busy = false;
 	bool idr_requested = false;
 
-	static constexpr size_t kAudioRingSlots = 8;
+	static constexpr size_t kAudioRingSlots = 32;
 	struct AudioSlot
 	{
 		std::shared_ptr<Channel> chan;
+		uint32_t src_rate = 48000;
 		std::vector<uint8_t> pcm;
 	};
 	std::mutex audio_queue_mutex;
@@ -838,6 +1147,131 @@ private:
 	std::array<AudioSlot, kAudioRingSlots> audio_ring{};
 	size_t audio_head = 0;
 	size_t audio_count = 0;
+	AudioPipeline audio_pipeline;
+
+	void close_bound_sockets()
+	{
+		for (int & fd: listen_fd)
+			if (fd >= 0)
+				::close(std::exchange(fd, -1));
+		if (udp_fd >= 0)
+			::close(std::exchange(udp_fd, -1));
+	}
+
+	void recycle_bits_locked(std::array<std::vector<uint8_t>, 2> & b)
+	{
+		for (auto & v: b)
+		{
+			if (v.capacity() > 0 and free_bits.size() < 4)
+			{
+				v.clear();
+				free_bits.push_back(std::move(v));
+			}
+		}
+	}
+
+	void purge_video_queue_locked()
+	{
+		for (auto it = send_queue.begin(); it != send_queue.end();)
+		{
+			if (not it->fmt)
+			{
+				recycle_bits_locked(it->bits);
+				it = send_queue.erase(it);
+			}
+			else
+			{
+				++it;
+			}
+		}
+	}
+
+	void reset_stats_window()
+	{
+		std::lock_guard lk(stats_mutex);
+		stats_window_start_ns = now_ns();
+		stats_bytes_window = 0;
+		stats_send_ns_sum = 0;
+		stats_send_ns_max = 0;
+		stats_send_samples = 0;
+		stats_tracking_window = 0;
+	}
+
+	void maybe_emit_stats()
+	{
+		if (not is_connected.load(std::memory_order_acquire))
+			return;
+		int64_t now = now_ns();
+		uint64_t bytes = 0, samples = 0, trk = 0;
+		int64_t sum_ns = 0, max_ns = 0;
+		double dt_s = 0.0;
+		{
+			std::lock_guard lk(stats_mutex);
+			if (stats_window_start_ns == 0)
+			{
+				stats_window_start_ns = now;
+				return;
+			}
+			int64_t dt_ns = now - stats_window_start_ns;
+			if (dt_ns < 2'000'000'000)
+				return;
+			dt_s = double(dt_ns) / 1e9;
+			stats_window_start_ns = now;
+			bytes = std::exchange(stats_bytes_window, 0);
+			sum_ns = std::exchange(stats_send_ns_sum, 0);
+			max_ns = std::exchange(stats_send_ns_max, 0);
+			samples = std::exchange(stats_send_samples, 0);
+			trk = std::exchange(stats_tracking_window, 0);
+		}
+		size_t q_depth = 0;
+		{
+			std::lock_guard lk(send_mutex);
+			q_depth = send_queue.size();
+		}
+		VideoFormat vf;
+		{
+			std::lock_guard lk(m);
+			vf = current_video_format();
+		}
+		double mbps = dt_s > 0.0 ? (double(bytes) * 8.0) / (dt_s * 1e6) : 0.0;
+		double send_avg_ms = samples > 0 ? (double(sum_ns) / double(samples) / 1e6) : 0.0;
+		double send_max_ms = double(max_ns) / 1e6;
+		double trk_hz = dt_s > 0.0 ? double(trk) / dt_s : 0.0;
+		const char * codec_str = vf.codec == VideoCodec::hevc ? "hevc" : "h264";
+		bool annexb = use_annexb.load(std::memory_order_acquire);
+		bool encrypted = cfg.encrypt_local and discovery_key.has_value();
+
+		uint64_t sub = frames_submitted.load(std::memory_order_relaxed);
+		uint64_t snt = frames_sent.load(std::memory_order_relaxed);
+		uint64_t drp = frames_dropped.load(std::memory_order_relaxed);
+		uint64_t serr = send_errors.load(std::memory_order_relaxed);
+		uint64_t ireq = idr_requested_count.load(std::memory_order_relaxed);
+		uint64_t isent = idr_sent.load(std::memory_order_relaxed);
+		uint64_t apkt = audio_packets_sent.load(std::memory_order_relaxed);
+		uint64_t adrp = audio_drops.load(std::memory_order_relaxed);
+		uint32_t ahz = audio_src_hz.load(std::memory_order_relaxed);
+
+		char msg[768];
+		snprintf(msg, sizeof msg,
+		         "{\"event\":\"stats\",\"submitted\":%llu,\"sent\":%llu,\"dropped\":%llu,"
+		         "\"sendErrors\":%llu,\"idrReq\":%llu,\"idrSent\":%llu,"
+		         "\"mbps\":%.2f,\"sendMsAvg\":%.2f,\"sendMsMax\":%.2f,\"qDepth\":%zu,"
+		         "\"audioPkts\":%llu,\"audioDrops\":%llu,\"audioSrcHz\":%u,\"trackingHz\":%.1f,"
+		         "\"codec\":\"%s\",\"streams\":%d,\"w\":%d,\"h\":%d,\"annexB\":%s,\"encrypted\":%s}",
+		         (unsigned long long)sub, (unsigned long long)snt, (unsigned long long)drp,
+		         (unsigned long long)serr, (unsigned long long)ireq, (unsigned long long)isent,
+		         mbps, send_avg_ms, send_max_ms, q_depth,
+		         (unsigned long long)apkt, (unsigned long long)adrp, ahz, trk_hz,
+		         codec_str, vf.stream_count, vf.frame_size.width, vf.frame_size.height,
+		         annexb ? "true" : "false", encrypted ? "true" : "false");
+		ipc.send_status(msg);
+		fprintf(stderr,
+		        "[vd-bridge] stats %s %dx%d x%d | sent=%llu drop=%llu err=%llu | %.1f Mbps | send %.2f/%.2f ms | q=%zu | trk=%.0f Hz | aud=%llu (%u Hz, drop=%llu)\n",
+		        codec_str, vf.frame_size.width, vf.frame_size.height, vf.stream_count,
+		        (unsigned long long)snt, (unsigned long long)drp, (unsigned long long)serr,
+		        mbps, send_avg_ms, send_max_ms, q_depth, trk_hz,
+		        (unsigned long long)apkt, ahz, (unsigned long long)adrp);
+	}
 
 	void spawn(std::function<void()> fn)
 	{
@@ -899,22 +1333,53 @@ private:
 			send_queue.pop_front();
 			sender_busy = true;
 			lk.unlock();
+			int64_t t0 = now_ns();
+			bool ok = false;
+			size_t bytes = 0;
 			if (o.fmt)
-				o.chan->send(video_format_message(*o.fmt));
+			{
+				auto msg = video_format_message(*o.fmt);
+				bytes = msg.size();
+				ok = o.chan->send(msg);
+			}
 			else
-				send_video_frame(*o.chan, o.md, o.bits, {});
+			{
+				bytes = send_video_frame(*o.chan, o.md, o.bits[0],
+				                         o.dual ? std::span<const uint8_t>(o.bits[1]) : std::span<const uint8_t>{});
+				ok = bytes > 0;
+			}
+			int64_t t1 = now_ns();
+			if (not ok)
+			{
+				send_errors.fetch_add(1, std::memory_order_relaxed);
+				fprintf(stderr, "[vd-bridge] video send failed\n");
+				o.chan->shutdown();
+			}
+			else if (not o.fmt)
+			{
+				frames_sent.fetch_add(1, std::memory_order_relaxed);
+				if (o.md.is_sync_frame)
+					idr_sent.fetch_add(1, std::memory_order_relaxed);
+				int64_t dt = std::max<int64_t>(0, t1 - t0);
+				std::lock_guard slk(stats_mutex);
+				stats_bytes_window += bytes;
+				stats_send_ns_sum += dt;
+				if (dt > stats_send_ns_max)
+					stats_send_ns_max = dt;
+				++stats_send_samples;
+			}
 			lk.lock();
 			sender_busy = false;
-			if (not o.fmt and free_bits.size() < 2)
-			{
-				o.bits.clear();
-				free_bits.push_back(std::move(o.bits));
-			}
+			if (not ok)
+				awaiting_idr = true;
+			if (not o.fmt)
+				recycle_bits_locked(o.bits);
 			bool emit_idr = awaiting_idr and not idr_requested and not quit and is_connected.load(std::memory_order_acquire);
 			if (emit_idr)
 			{
 				idr_requested = true;
 				lk.unlock();
+				idr_requested_count.fetch_add(1, std::memory_order_relaxed);
 				ipc.send_status("{\"event\":\"request_idr\"}");
 				lk.lock();
 			}
@@ -926,6 +1391,8 @@ private:
 		set_rt_qos();
 		std::vector<uint8_t> local_pcm;
 		std::shared_ptr<Channel> local_chan;
+		uint32_t local_rate = 48000;
+		uint64_t seen_epoch = audio_epoch.load(std::memory_order_relaxed);
 		std::unique_lock lk(audio_queue_mutex);
 		while (true)
 		{
@@ -934,12 +1401,19 @@ private:
 				return;
 			auto & slot = audio_ring[audio_head];
 			local_chan = std::move(slot.chan);
+			local_rate = slot.src_rate;
 			local_pcm.swap(slot.pcm);
 			audio_head = (audio_head + 1) % kAudioRingSlots;
 			--audio_count;
 			lk.unlock();
+			uint64_t cur_epoch = audio_epoch.load(std::memory_order_relaxed);
+			if (cur_epoch != seen_epoch)
+			{
+				seen_epoch = cur_epoch;
+				audio_pipeline.reset();
+			}
 			if (local_chan and is_connected.load(std::memory_order_acquire) and not local_pcm.empty())
-				send_audio_now(*local_chan, local_pcm);
+				audio_pipeline.push_pcm(local_rate, local_pcm, *local_chan, audio_packets_sent, audio_send_errors);
 			local_chan.reset();
 			lk.lock();
 		}
@@ -988,6 +1462,7 @@ private:
 				ipc.send_status("{\"event\":\"offer_refused\"}");
 				return;
 			}
+			ipc.send_status("{\"event\":\"pairing\",\"pairing\":false}");
 		}
 		accounts.allow(platform, offer->account);
 		auto reply = encode_reply(offer->rsa_public_xml, make_record());
@@ -1004,13 +1479,16 @@ private:
 			fds.push_back({udp_fd, POLLIN, 0});
 		while (not quit)
 		{
-			if (::poll(fds.data(), fds.size(), 100) <= 0)
-				continue;
-			for (int i = 0; i < ch_count; ++i)
-				if (fds[i].revents & POLLIN)
-					accept_channel(Ch(i));
-			if (udp_fd >= 0 and (fds.back().revents & POLLIN))
-				on_datagram();
+			int pr = ::poll(fds.data(), fds.size(), 100);
+			if (pr > 0)
+			{
+				for (int i = 0; i < ch_count; ++i)
+					if (fds[i].revents & POLLIN)
+						accept_channel(Ch(i));
+				if (udp_fd >= 0 and (fds.back().revents & POLLIN))
+					on_datagram();
+			}
+			maybe_emit_stats();
 		}
 	}
 
@@ -1047,8 +1525,8 @@ private:
 		tune_socket(fd, c == video, svc);
 		if (c == video)
 		{
-			int buf = int(std::clamp<uint64_t>(uint64_t(cfg.bitrate_bps) / 8 * 30 / 1000, 128 << 10, 1 << 20));
-			setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf);
+			int sndbuf = std::clamp(std::max(512 * 1024, 2 * std::max(int(cfg.bitrate_bps / 8 / 20), 256 * 1024)), 512 * 1024, 2 * 1024 * 1024);
+			setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf);
 		}
 		auto chan = std::make_shared<Channel>(fd);
 		if (discovery_key and (c == control or cfg.encrypt_local))
@@ -1136,8 +1614,8 @@ private:
 		bool use_hevc = cfg.prefer_hevc and headset_hevc;
 		f.codec = use_hevc ? VideoCodec::hevc : VideoCodec::h264;
 		f.frame_rate = int32_t(cfg.fps);
-		f.frame_size = {int32_t(cfg.eye_w * 2), int32_t(cfg.eye_h)};
-		f.stream_count = 1; // Side-by-side SBS frame from ObeliskVRRenderer
+		f.frame_size = {int32_t(cfg.sbs ? cfg.eye_w * 2 : cfg.eye_w), int32_t(cfg.eye_h)};
+		f.stream_count = cfg.sbs ? 1 : 2;
 		int32_t rw = int32_t((cfg.eye_w * 3 / 2 + 1) & ~1u);
 		int32_t rh = int32_t((cfg.eye_h * 3 / 2 + 1) & ~1u);
 		f.bounds = {0, 0, rw, rh};
@@ -1150,22 +1628,27 @@ private:
 		std::shared_ptr<Channel> v;
 		std::string name, ip, codec_str;
 		VideoFormat vf;
+		uint32_t ew = 0, eh = 0;
 		{
 			std::lock_guard lk(m);
 			now = have_mobile and ch[control] and ch[data] and ch[video];
 			v = ch[video];
 			name = hmd_title;
 			ip = peer_ip;
+			ew = cfg.eye_w;
+			eh = cfg.eye_h;
 			vf = current_video_format();
 			codec_str = vf.codec == VideoCodec::hevc ? "hevc" : "h264";
 		}
 		bool was = is_connected.exchange(now);
 		if (now and not was)
 		{
+			audio_epoch.fetch_add(1, std::memory_order_relaxed);
+			reset_stats_window();
 			{
 				std::lock_guard sk(send_mutex);
-				std::erase_if(send_queue, [](const Outgoing & o) { return not o.fmt.has_value(); });
-				awaiting_idr = false;
+				purge_video_queue_locked();
+				awaiting_idr = true;
 				idr_requested = false;
 				send_queue.push_back(Outgoing{.chan = std::move(v), .fmt = vf});
 				send_cv.notify_one();
@@ -1175,15 +1658,25 @@ private:
 			         "{\"event\":\"connected\",\"displayName\":\"%s\",\"ip\":\"%s\","
 			         "\"eyeW\":%u,\"eyeH\":%u,\"fps\":%u,\"codec\":\"%s\",\"encrypted\":%s}",
 			         json_escape(name).c_str(), json_escape(ip).c_str(),
-			         cfg.eye_w, cfg.eye_h, cfg.fps, codec_str.c_str(),
+			         ew, eh, cfg.fps, codec_str.c_str(),
 			         (cfg.encrypt_local and discovery_key) ? "true" : "false");
 			ipc.send_status(status);
+			idr_requested_count.fetch_add(1, std::memory_order_relaxed);
+			ipc.send_status("{\"event\":\"idr\"}");
 		}
 		else if (was and not now)
 		{
+			audio_epoch.fetch_add(1, std::memory_order_relaxed);
+			{
+				std::lock_guard ak(audio_queue_mutex);
+				for (auto & slot: audio_ring)
+					slot.chan.reset();
+				audio_head = 0;
+				audio_count = 0;
+			}
 			{
 				std::lock_guard sk(send_mutex);
-				std::erase_if(send_queue, [](const Outgoing & o) { return not o.fmt.has_value(); });
+				purge_video_queue_locked();
 				awaiting_idr = false;
 				idr_requested = false;
 			}
@@ -1260,11 +1753,11 @@ private:
 				break;
 			}
 			case Msg::force_key_frame:
+				idr_requested_count.fetch_add(1, std::memory_order_relaxed);
 				ipc.send_status("{\"event\":\"request_idr\"}");
 				return;
 			case Msg::restart_stream:
 				resend_video_format();
-				ipc.send_status("{\"event\":\"request_idr\"}");
 				return;
 			case Msg::update_required:
 				send_control(Msg::update_unavailable);
@@ -1339,9 +1832,16 @@ private:
 		}
 		if (v and is_connected.load(std::memory_order_acquire))
 		{
-			std::lock_guard lk(send_mutex);
-			send_queue.push_back(Outgoing{.chan = std::move(v), .fmt = vf});
-			send_cv.notify_one();
+			{
+				std::lock_guard lk(send_mutex);
+				purge_video_queue_locked();
+				awaiting_idr = true;
+				idr_requested = false;
+				send_queue.push_back(Outgoing{.chan = std::move(v), .fmt = vf});
+				send_cv.notify_one();
+			}
+			idr_requested_count.fetch_add(1, std::memory_order_relaxed);
+			ipc.send_status("{\"event\":\"idr\"}");
 		}
 	}
 
@@ -1395,6 +1895,10 @@ private:
 				uint32_t next_id = pose_seq.load(std::memory_order_relaxed) + 1;
 				build_pose_json(next_id, *sample, cur_ipd, cur_fov, eye_poses, pose_scratch, &fov_cache);
 				record_pose(sample->frame_index, eye_poses, cur_fov_ports);
+				{
+					std::lock_guard slk(stats_mutex);
+					++stats_tracking_window;
+				}
 				ipc.send_frame(TAG_QUEST_MSG_OUT, {reinterpret_cast<const uint8_t *>(pose_scratch.data()), pose_scratch.size()});
 			}
 		}
@@ -1447,13 +1951,18 @@ int main(int argc, char ** argv)
 
 	BridgeServer server(cfg, ipc);
 	if (not server.start())
-		return 1;
+	{
+		usleep(50'000);
+		ipc.close_fd();
+		return 2;
+	}
 
 	std::atomic<bool> running{true};
 	std::thread ipc_reader([&] {
 		set_rt_qos();
 		uint8_t len_be[4];
 		std::vector<uint8_t> buf;
+		bool warned_sbs_ignored = false;
 		while (running.load(std::memory_order_relaxed))
 		{
 			if (not ipc.read_exact(len_be, 4))
@@ -1469,14 +1978,37 @@ int main(int argc, char ** argv)
 			std::span<const uint8_t> body(buf.data() + 1, total - 1);
 			if (tag == TAG_VIDEO_IN and body.size() >= 7)
 			{
-				uint32_t pose_id = uint32_t(body[0]) << 24 | uint32_t(body[1]) << 16 | uint32_t(body[2]) << 8 | body[3];
+				if (not cfg.sbs)
+				{
+					if (not warned_sbs_ignored)
+					{
+						warned_sbs_ignored = true;
+						fprintf(stderr, "[vd-bridge] ignoring single-stream 0x01 video in 2-stream per-eye mode\n");
+					}
+					continue;
+				}
+				uint32_t pose_id = be32(body.data());
 				bool is_idr = body[4] != 0;
 				uint16_t enc_ms_x10 = uint16_t(body[5]) << 8 | body[6];
-				server.submit_video(pose_id, is_idr, enc_ms_x10, body.subspan(7));
+				server.submit_video(pose_id, is_idr, enc_ms_x10, body.subspan(7), {}, false);
+			}
+			else if (tag == TAG_VIDEO_DUAL_IN and body.size() >= 11)
+			{
+				if (cfg.sbs)
+					continue;
+				uint32_t pose_id = be32(body.data());
+				bool is_idr = body[4] != 0;
+				uint16_t enc_ms_x10 = uint16_t(body[5]) << 8 | body[6];
+				uint32_t eye0_len = be32(body.data() + 7);
+				if (size_t(eye0_len) <= body.size() - 11)
+					server.submit_video(pose_id, is_idr, enc_ms_x10, body.subspan(11, eye0_len), body.subspan(11 + eye0_len), true);
 			}
 			else if (tag == TAG_AUDIO_IN and body.size() > 4)
 			{
-				server.send_audio(body.subspan(4));
+				uint32_t src_rate = be32(body.data());
+				if (src_rate < 8000 or src_rate > 192000)
+					src_rate = 48000;
+				server.send_audio(src_rate, body.subspan(4));
 			}
 			else if (tag == TAG_CTRL_IN)
 			{

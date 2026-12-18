@@ -23,6 +23,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -358,6 +359,120 @@ void test_pose_json_and_annexb_bench()
 	       pose_ns, (unsigned long long)(json_bytes / kIters), avcc_ns, (unsigned long long)(avcc_bytes / kIters));
 }
 
+void test_discovery_offers_and_accounts()
+{
+	RsaKeyPair kp(1024);
+	std::string xml = kp.public_xml();
+	AesKey disc = AesKey::random();
+
+	// 1. VD 1.34.25 signed discovery offers across randomized 256-byte signatures
+	uint32_t rng = 0x13579BDFu;
+	for (int iter = 0; iter < 16; ++iter)
+	{
+		std::vector<uint8_t> raw(xml.begin(), xml.end());
+		raw.push_back(1); // signed v1 marker
+		for (int i = 0; i < 256; ++i)
+		{
+			rng = rng * 1664525u + 1013904223u;
+			uint8_t byte = uint8_t(rng >> 24);
+			if (iter == 0 && i == 0)
+				byte = 0x00;
+			if (iter == 1 && i == 5)
+				byte = '\n';
+			if (iter == 2 && i == 7)
+				byte = '\t';
+			raw.push_back(byte);
+		}
+		raw.push_back(1); // major version
+		raw.push_back(34); // minor version
+		uint8_t plat = uint8_t((iter % 4) + 1);
+		raw.push_back(plat); // offset 259 in rest
+		std::string acct = "SignedUser_" + std::to_string(iter);
+		raw.insert(raw.end(), acct.begin(), acct.end());
+		if (iter % 2 == 0)
+		{
+			raw.push_back(' ');
+			raw.push_back('\0');
+		}
+		auto parsed = parse_offer(raw);
+		check(parsed and parsed->platform == plat and parsed->account == acct,
+		      "VD 1.34.25 signed offer parse");
+
+		std::vector<uint8_t> parts[] = {raw};
+		auto wrapped = chunk_wrap(disc, parts);
+		auto unwrapped = unwrap_offer(disc, wrapped);
+		check(unwrapped and unwrapped->platform == plat and unwrapped->account == acct,
+		      "VD 1.34.25 signed offer unwrap");
+	}
+
+	// 2. Legacy 0x00 offer
+	{
+		Offer leg{.rsa_public_xml = xml, .platform = uint8_t(2), .account = "LegacyUser"};
+		auto w = wrap_offer(disc, leg);
+		auto u = unwrap_offer(disc, w);
+		check(u and u->platform == 2 and u->account == "LegacyUser", "legacy 0x00 offer round-trip");
+	}
+
+	// 3. Control-char & empty rejection
+	const std::string bad_offers[] = {
+	        "", "bad\ruser", "bad\nuser", "bad\tuser", std::string("bad\0user", 8), std::string("   \0\r\n", 6),
+	};
+	for (const std::string & bad: bad_offers)
+	{
+		std::vector<uint8_t> raw(xml.begin(), xml.end());
+		raw.push_back(0);
+		raw.push_back(1);
+		raw.insert(raw.end(), bad.begin(), bad.end());
+		check(not parse_offer(raw).has_value(), "reject empty/control-char offer");
+	}
+	printf("[test] VD 1.34.25 signed offers + legacy + control rejection: PASS\n");
+
+	// 4. AccountStore malformed resilience + legacy signed entry auto-migration
+	std::string acct_path = "/tmp/test_vd_accounts_" + std::to_string(getpid());
+	::unlink(acct_path.c_str());
+	{
+		std::ofstream f(acct_path, std::ios::binary | std::ios::trunc);
+		f << "not_a_num\t12345\tBadLine\n";
+		f << "1\tnot_ts\tBadTs\n";
+		f << "999999\t123\tOverflowPlat\n";
+		f << "missing_tabs\n";
+		f << "0\t1700000000\t";
+		f.put(1);
+		for (int i = 0; i < 256; ++i)
+			f.put(char((i % 200) + 32)); // printable bytes without tab/newline
+		f.put(1);
+		f.put(34);
+		f.put(3); // platform = 3
+		f << "MigratedUser\n";
+		f << "0\t1700000001\t";
+		f.put(1);
+		for (int i = 0; i < 258; ++i)
+			f.put(char(0x21));
+		f.put(2);
+		f << "\xFF\xFE" "BadUtf8\n";
+		f << "2\t1700000002\tCleanUser\n";
+	}
+	AccountStore store(acct_path);
+	auto all = store.list();
+	check(all.size() == 2, "AccountStore skipped malformed & kept migrated + clean");
+	check(store.allowed(3, "MigratedUser"), "AccountStore migrated legacy signed entry");
+	check(store.allowed(2, "CleanUser"), "AccountStore kept valid entry");
+	// Verify migrated file was persisted cleanly on disk
+	auto all2 = store.list();
+	check(all2.size() == 2 and all2[0].platform == 3 and all2[0].name == "MigratedUser",
+	      "AccountStore persisted migrated entry");
+
+	// Reject control chars & empty in allow()
+	store.allow(1, "");
+	store.allow(1, "bad\tname");
+	store.allow(1, "bad\nname");
+	store.allow(1, "bad\rname");
+	store.allow(1, std::string("bad\0name", 8));
+	check(store.list().size() == 2, "AccountStore::allow rejected control/empty names");
+	::unlink(acct_path.c_str());
+	printf("[test] AccountStore corruption resilience + migration: PASS\n");
+}
+
 void test_e2e_bridge(const char * bridge_path)
 {
 	int ipc_listen = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -462,13 +577,49 @@ void test_e2e_bridge(const char * bridge_path)
 	}
 	check(got_connected, "bridge emitted connected");
 
-	// Verify VideoFormat received on video channel (SBS 2880x1584, stream_count=1, hevc)
+	// Verify VideoFormat received on video channel (2-stream per-eye 1440x1584, stream_count=2, hevc)
 	uint8_t vf_tag = 0;
 	VideoFormat vf{};
 	check(v_ch.read_exact(&vf_tag, 1, 2000) and vf_tag == tag_video_format, "video format tag 4");
 	check(v_ch.read_exact(&vf, sizeof vf, 2000), "video format struct");
-	check(vf.frame_size.width == 2880 and vf.frame_size.height == 1584 and vf.stream_count == 1 and vf.frame_rate == 72,
-	      "video format matches SBS 1440*2 x 1584 @ 72 Hz");
+	check(vf.frame_size.width == 1440 and vf.frame_size.height == 1584 and vf.stream_count == 2 and vf.frame_rate == 72,
+	      "video format matches 2-stream per-eye 1440x1584 @ 72 Hz");
+
+	// Verify bridge emitted "idr" right after "connected"
+	{
+		bool got_idr = false;
+		for (int i = 0; i < 10 and not got_idr; ++i)
+		{
+			uint8_t tag = 0;
+			std::vector<uint8_t> body;
+			check(recv_ipc(ipc_fd, tag, body), "recv idr after connect");
+			std::string s(body.begin(), body.end());
+			if (tag == 0x11 and s.find("\"idr\"") != std::string::npos)
+				got_idr = true;
+		}
+		check(got_idr, "bridge emitted idr on connect");
+	}
+
+	// Send dual-eye video BEFORE any pose arrives -> must drop cleanly (no zero-quaternion frame!) and request IDR
+	{
+		std::vector<uint8_t> dummy = {0, 0, 0, 1, 0x40, 0x01, 0xAA};
+		std::vector<uint8_t> vip(11 + dummy.size() * 2);
+		vip[0] = 0; vip[1] = 0; vip[2] = 0; vip[3] = 1;
+		vip[4] = 1;
+		vip[5] = 0; vip[6] = 10;
+		uint32_t e0l = uint32_t(dummy.size());
+		vip[7] = uint8_t(e0l >> 24); vip[8] = uint8_t(e0l >> 16); vip[9] = uint8_t(e0l >> 8); vip[10] = uint8_t(e0l);
+		memcpy(vip.data() + 11, dummy.data(), e0l);
+		memcpy(vip.data() + 11 + e0l, dummy.data(), e0l);
+		send_ipc(ipc_fd, 0x04, vip);
+		uint8_t rtag = 0;
+		std::vector<uint8_t> rbody;
+		check(recv_ipc(ipc_fd, rtag, rbody) and rtag == 0x11 and
+		      std::string(rbody.begin(), rbody.end()).find("\"request_idr\"") != std::string::npos,
+		      "dropped pose-less frame emitted request_idr");
+		uint8_t probe_b = 0;
+		check(not v_ch.read_exact(&probe_b, 1, 150), "dropped video frame when pose ring empty");
+	}
 
 	// Send tracking sample (FrameData LZ4 + XXH3) -> verify {"type":"pose",...,"xr":[1,...]} over IPC
 	TrackingSample ts;
@@ -496,23 +647,65 @@ void test_e2e_bridge(const char * bridge_path)
 	check(pjson.starts_with("{\"type\":\"pose\",\"id\":1,\"views\":[") and pjson.find("\"xr\":[1,") != std::string::npos,
 	      "pose JSON matches zero-parse format");
 
-	// Send SBS Annex-B video frame over IPC (pose_id = 1) -> verify VD client receives FrameMetadata(frame_index=4242) + payload
-	std::vector<uint8_t> annexb = {0, 0, 0, 1, 0x40, 0x01, 0xAA, 0, 0, 0, 1, 0x26, 0x01, 0xBB, 0xCC};
-	std::vector<uint8_t> vip(7 + annexb.size());
+	// Send OpenXR-style haptic ("amp"/"dur" ms) BEFORE video frame -> verify FrameMetadata.haptic[0]
+	{
+		std::string hjson = "{\"type\":\"haptic\",\"hand\":0,\"dur\":200.0,\"amp\":0.75,\"freq\":0.0}";
+		send_ipc(ipc_fd, 0x03, {reinterpret_cast<const uint8_t *>(hjson.data()), hjson.size()});
+		usleep(20'000);
+	}
+
+	// Send 2-stream per-eye Annex-B video frame over IPC 0x04 (pose_id = 1) -> verify tag_frame + tag_slice
+	std::vector<uint8_t> eye0 = {0, 0, 0, 1, 0x40, 0x01, 0xAA, 0, 0, 0, 1, 0x26, 0x01, 0xBB, 0xCC};
+	std::vector<uint8_t> eye1 = {0, 0, 0, 1, 0x40, 0x01, 0xDD, 0, 0, 0, 1, 0x26, 0x01, 0xEE, 0xFF, 0x12};
+	std::vector<uint8_t> vip(11 + eye0.size() + eye1.size());
 	vip[0] = 0; vip[1] = 0; vip[2] = 0; vip[3] = 1; // pose_id = 1
 	vip[4] = 1; // is_idr
 	vip[5] = 0; vip[6] = 45; // 4.5 ms
-	memcpy(vip.data() + 7, annexb.data(), annexb.size());
-	send_ipc(ipc_fd, 0x01, vip);
+	uint32_t e0len = uint32_t(eye0.size());
+	vip[7] = uint8_t(e0len >> 24); vip[8] = uint8_t(e0len >> 16); vip[9] = uint8_t(e0len >> 8); vip[10] = uint8_t(e0len);
+	memcpy(vip.data() + 11, eye0.data(), e0len);
+	memcpy(vip.data() + 11 + e0len, eye1.data(), eye1.size());
+	send_ipc(ipc_fd, 0x04, vip);
 
 	uint8_t ftag = 0;
 	FrameMetadata md{};
 	check(v_ch.read_exact(&ftag, 1, 2000) and ftag == tag_frame, "recv tag_frame");
 	check(v_ch.read_exact(&md, sizeof md, 2000), "recv FrameMetadata");
-	check(md.frame_index == 4242 and md.is_sync_frame == 1 and md.data_size == int32_t(annexb.size()) and
-	      std::abs(md.encode_time_ms - 4.5f) < 0.15f, "FrameMetadata exact match");
-	std::vector<uint8_t> got_annexb(size_t(md.data_size));
-	check(v_ch.read_exact(got_annexb.data(), got_annexb.size(), 2000) and got_annexb == annexb, "Annex-B payload intact");
+	check(md.frame_index == 4242 and md.is_sync_frame == 1 and md.data_size == int32_t(eye0.size()) and
+	      std::abs(md.encode_time_ms - 4.5f) < 0.15f and std::abs(md.haptic[0].amplitude - 0.75f) < 0.02f,
+	      "FrameMetadata + OpenXR haptic exact match");
+	std::vector<uint8_t> got_eye0(size_t(md.data_size));
+	check(v_ch.read_exact(got_eye0.data(), got_eye0.size(), 2000) and got_eye0 == eye0, "eye0 payload intact");
+
+	uint8_t stag = 0;
+	SliceHeader sh{};
+	check(v_ch.read_exact(&stag, 1, 2000) and stag == tag_slice, "recv tag_slice");
+	check(v_ch.read_exact(&sh, sizeof sh, 2000), "recv SliceHeader");
+	check(sh.timestamp_us == md.timestamp_us and sh.stream_index == 1 and sh.data_size == int32_t(eye1.size()),
+	      "SliceHeader timestamp & stream_index == 1 match");
+	std::vector<uint8_t> got_eye1(size_t(sh.data_size));
+	check(v_ch.read_exact(got_eye1.data(), got_eye1.size(), 2000) and got_eye1 == eye1, "eye1 payload intact");
+
+	// Stop haptic with amp=0, dur=-1 and send P-frame -> verify haptic[0] cleared to 0
+	{
+		std::string hstop = "{\"type\":\"haptic\",\"hand\":0,\"dur\":-1.0,\"amp\":0.0,\"freq\":0.0}";
+		send_ipc(ipc_fd, 0x03, {reinterpret_cast<const uint8_t *>(hstop.data()), hstop.size()});
+		usleep(20'000);
+		vip[4] = 0; // P-frame
+		send_ipc(ipc_fd, 0x04, vip);
+		uint8_t pft = 0;
+		FrameMetadata pmd{};
+		check(v_ch.read_exact(&pft, 1, 2000) and pft == tag_frame, "recv P-frame tag");
+		check(v_ch.read_exact(&pmd, sizeof pmd, 2000), "recv P-frame md");
+		check(pmd.is_sync_frame == 0 and pmd.haptic[0].amplitude == 0.0f, "haptic cleared on amp=0");
+		std::vector<uint8_t> skip0(size_t(pmd.data_size));
+		check(v_ch.read_exact(skip0.data(), skip0.size(), 2000), "skip P eye0");
+		uint8_t pst = 0;
+		SliceHeader psh{};
+		check(v_ch.read_exact(&pst, 1, 2000) and pst == tag_slice and v_ch.read_exact(&psh, sizeof psh, 2000), "recv P slice hdr");
+		std::vector<uint8_t> skip1(size_t(psh.data_size));
+		check(v_ch.read_exact(skip1.data(), skip1.size(), 2000), "skip P eye1");
+	}
 
 	// Force key frame -> verify request_idr over IPC 0x11
 	check(c_ch.send(control_message(Msg::force_key_frame, "")), "send force_key_frame");
@@ -528,13 +721,69 @@ void test_e2e_bridge(const char * bridge_path)
 	}
 	check(got_idr_req, "force_key_frame -> request_idr status");
 
-	// Send audio over IPC -> verify audio packet received by client
-	std::vector<uint8_t> apcm(4 + 1152, 0x11);
-	send_ipc(ipc_fd, 0x02, apcm);
-	int32_t alen_out = 0;
-	check(a_ch.read_exact(&alen_out, 4, 2000) and alen_out == 1152, "recv audio packet hdr");
-	std::vector<uint8_t> apcm_rx(1152);
-	check(a_ch.read_exact(apcm_rx.data(), 1152, 2000) and apcm_rx[0] == 0x11, "recv audio PCM");
+	// Audio 44.1 kHz -> 48 kHz resampler + exact 1,152B packetizer + silence gating
+	{
+		// 2206 frames @ 44100 Hz -> 2400 frames @ 48 kHz (9600 B = 8 * 1152 + 384 B)
+		constexpr size_t kInFrames = 2206;
+		std::vector<uint8_t> a44(4 + kInFrames * 4);
+		uint32_t rate44 = 44100;
+		a44[0] = uint8_t(rate44 >> 24); a44[1] = uint8_t(rate44 >> 16); a44[2] = uint8_t(rate44 >> 8); a44[3] = uint8_t(rate44);
+		for (size_t i = 0; i < kInFrames; ++i)
+		{
+			int16_t s = int16_t(12000.0 * std::sin(2.0 * 3.14159265 * 440.0 * double(i) / 44100.0));
+			if (s == 0)
+				s = 1;
+			uint16_t u = uint16_t(s);
+			a44[4 + i * 4 + 0] = uint8_t(u & 0xFF); a44[4 + i * 4 + 1] = uint8_t(u >> 8);
+			a44[4 + i * 4 + 2] = uint8_t(u & 0xFF); a44[4 + i * 4 + 3] = uint8_t(u >> 8);
+		}
+		send_ipc(ipc_fd, 0x02, a44);
+		// Flush remaining 384 B in accumulator with 768 B (192 frames) @ 48 kHz -> 9 exact 1152B packets, 0 remainder
+		uint32_t rate48 = 48000;
+		std::vector<uint8_t> flush48(4 + 768, 0x11);
+		flush48[0] = uint8_t(rate48 >> 24); flush48[1] = uint8_t(rate48 >> 16); flush48[2] = uint8_t(rate48 >> 8); flush48[3] = uint8_t(rate48);
+		send_ipc(ipc_fd, 0x02, flush48);
+
+		for (int p = 0; p < 9; ++p)
+		{
+			int32_t alen = 0;
+			check(a_ch.read_exact(&alen, 4, 2000) and alen == 1152, "resampled audio exact 1152B pkt");
+			std::vector<uint8_t> rxp(1152);
+			check(a_ch.read_exact(rxp.data(), 1152, 2000), "read resampled audio pkt");
+			bool nonzero = false;
+			for (uint8_t v: rxp)
+				if (v != 0) { nonzero = true; break; }
+			check(nonzero, "resampled audio pkt non-zero");
+		}
+
+		// Send 7 silent 1152B packets at 48 kHz -> only 4 silent packets should be transmitted (paused on >4)
+		std::vector<uint8_t> silent(4 + 7 * 1152, 0);
+		silent[0] = uint8_t(rate48 >> 24); silent[1] = uint8_t(rate48 >> 16); silent[2] = uint8_t(rate48 >> 8); silent[3] = uint8_t(rate48);
+		send_ipc(ipc_fd, 0x02, silent);
+		for (int p = 0; p < 4; ++p)
+		{
+			int32_t alen = 0;
+			check(a_ch.read_exact(&alen, 4, 2000) and alen == 1152, "silent streak packet 1152B");
+			std::vector<uint8_t> rxp(1152);
+			check(a_ch.read_exact(rxp.data(), 1152, 2000), "read silent streak pkt");
+		}
+		int32_t extra_len = 0;
+		check(not a_ch.read_exact(&extra_len, 4, 150), "silence gating paused after 4 silent packets");
+
+		// Wake with 1 non-zero packet -> must prepend 1 zero pre-roll packet before the live packet!
+		std::vector<uint8_t> wake(4 + 1152, 0x22);
+		wake[0] = uint8_t(rate48 >> 24); wake[1] = uint8_t(rate48 >> 16); wake[2] = uint8_t(rate48 >> 8); wake[3] = uint8_t(rate48);
+		send_ipc(ipc_fd, 0x02, wake);
+		int32_t pre_len = 0, live_len = 0;
+		std::vector<uint8_t> pre_pkt(1152), live_pkt(1152);
+		check(a_ch.read_exact(&pre_len, 4, 2000) and pre_len == 1152, "wake zero pre-roll hdr");
+		check(a_ch.read_exact(pre_pkt.data(), 1152, 2000), "wake zero pre-roll body");
+		for (uint8_t v: pre_pkt)
+			check(v == 0, "wake pre-roll is all zero");
+		check(a_ch.read_exact(&live_len, 4, 2000) and live_len == 1152, "wake live hdr");
+		check(a_ch.read_exact(live_pkt.data(), 1152, 2000) and live_pkt[0] == 0x22, "wake live body");
+	}
+	printf("[test] 2-stream video + haptics + 44.1->48kHz resampler + silence gating E2E: PASS\n");
 
 	::close(ipc_fd);
 	int st = 0;
@@ -543,6 +792,81 @@ void test_e2e_bridge(const char * bridge_path)
 	check(WIFEXITED(st) and WEXITSTATUS(st) == 0, "bridge exited cleanly on IPC close");
 	printf("[test] ObeliskVDBridge full E2E loopback: PASS\n");
 }
+
+void test_eaddrinuse_graceful(const char * bridge_path)
+{
+	// Occupy a TCP port to force EADDRINUSE
+	int busy_fd = ::socket(AF_INET6, SOCK_STREAM, 0);
+	check(busy_fd >= 0, "busy socket");
+	int zero = 0, one = 1;
+	setsockopt(busy_fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
+	setsockopt(busy_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+	sockaddr_in6 ba{};
+	ba.sin6_family = AF_INET6;
+	ba.sin6_addr = in6addr_any;
+	check(::bind(busy_fd, (sockaddr *)&ba, sizeof ba) == 0 and ::listen(busy_fd, 1) == 0, "bind busy port");
+	socklen_t blen = sizeof ba;
+	::getsockname(busy_fd, (sockaddr *)&ba, &blen);
+	uint16_t busy_port = ntohs(ba.sin6_port);
+
+	int ipc_listen = ::socket(AF_INET, SOCK_STREAM, 0);
+	setsockopt(ipc_listen, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+	sockaddr_in ia{};
+	ia.sin_family = AF_INET;
+	ia.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	check(::bind(ipc_listen, (sockaddr *)&ia, sizeof ia) == 0 and ::listen(ipc_listen, 1) == 0, "listen ipc eaddrinuse");
+	socklen_t ilen = sizeof ia;
+	::getsockname(ipc_listen, (sockaddr *)&ia, &ilen);
+	uint16_t ipc_port = ntohs(ia.sin_port);
+
+	char s_ipc[16], s_ctrl[16], s_data[16], s_vid[16], s_aud[16], s_disc[16];
+	snprintf(s_ipc, sizeof s_ipc, "%u", ipc_port);
+	snprintf(s_ctrl, sizeof s_ctrl, "%u", busy_port);
+	snprintf(s_data, sizeof s_data, "%u", pick_free_tcp());
+	snprintf(s_vid, sizeof s_vid, "%u", pick_free_tcp());
+	snprintf(s_aud, sizeof s_aud, "%u", pick_free_tcp());
+	snprintf(s_disc, sizeof s_disc, "%u", pick_free_udp());
+
+	std::string acct = "/tmp/test_vd_eaddrinuse_" + std::to_string(getpid());
+	const char * argv[] = {
+	        bridge_path,
+	        "--ipc-port", s_ipc,
+	        "--control-port", s_ctrl,
+	        "--data-port", s_data,
+	        "--video-port", s_vid,
+	        "--audio-port", s_aud,
+	        "--discovery-port", s_disc,
+	        "--streamer-app", "/nonexistent",
+	        "--accounts-file", acct.c_str(),
+	        nullptr,
+	};
+	pid_t pid = -1;
+	check(posix_spawn(&pid, bridge_path, nullptr, nullptr, const_cast<char * const *>(argv), environ) == 0, "spawn eaddrinuse");
+	int ipc_fd = ::accept(ipc_listen, nullptr, nullptr);
+	check(ipc_fd >= 0, "accept ipc eaddrinuse");
+	::close(ipc_listen);
+
+	bool got_port_in_use = false;
+	for (int i = 0; i < 8 and not got_port_in_use; ++i)
+	{
+		uint8_t tag = 0;
+		std::vector<uint8_t> body;
+		if (not recv_ipc(ipc_fd, tag, body))
+			break;
+		std::string s(body.begin(), body.end());
+		if (tag == 0x11 and s.find("\"port_in_use\"") != std::string::npos and
+		    s.find("\"port\":" + std::to_string(busy_port)) != std::string::npos)
+			got_port_in_use = true;
+	}
+	check(got_port_in_use, "emitted structured port_in_use JSON");
+	::close(ipc_fd);
+	::close(busy_fd);
+	int st = 0;
+	waitpid(pid, &st, 0);
+	::unlink(acct.c_str());
+	check(WIFEXITED(st) and WEXITSTATUS(st) == 2, "EADDRINUSE exited cleanly with code 2 (non-aborting)");
+	printf("[test] EADDRINUSE graceful error reporting: PASS\n");
+}
 } // namespace
 
 int main(int argc, char ** argv)
@@ -550,7 +874,11 @@ int main(int argc, char ** argv)
 	signal(SIGPIPE, SIG_IGN);
 	test_crypto_and_channel();
 	test_pose_json_and_annexb_bench();
+	test_discovery_offers_and_accounts();
 	if (argc >= 2)
+	{
 		test_e2e_bridge(argv[1]);
+		test_eaddrinuse_graceful(argv[1]);
+	}
 	return 0;
 }

@@ -121,7 +121,7 @@ struct VRView: View {
     private var statusSection: some View {
         ObeliskCard {
             ObeliskRow(title: statusTitle) {
-                let connected = vr.questConnected || vr.alvrConnected
+                let connected = vr.questConnected || vr.alvrConnected || vr.vdConnected
                 SymbolTile(
                     name: connected ? "checkmark.circle.fill" : (vr.isRunning ? "dot.radiowaves.left.and.right" : "wifi.slash"),
                     colors: connected ? TileColors.green : (vr.isRunning ? TileColors.blue : TileColors.graphite)
@@ -176,6 +176,10 @@ struct VRView: View {
             let name = vr.alvrDisplayName.isEmpty ? "Apple Vision Pro" : vr.alvrDisplayName
             return vr.gameStreaming ? "Streaming to \(name) (ALVR)" : "Connected · \(name) (ALVR)"
         }
+        if vr.vdConnected {
+            let name = vr.vdDisplayName.isEmpty ? "Virtual Desktop Headset" : vr.vdDisplayName
+            return vr.gameStreaming ? "Streaming to \(name) (Virtual Desktop)" : "Connected · \(name) (Virtual Desktop)"
+        }
         if vr.questConnected {
             return vr.gameStreaming
                 ? L10n.string("ui.vr.status.streaming")
@@ -193,13 +197,24 @@ struct VRView: View {
             if let bat = vr.alvrBatteryPct { parts.append("\(vr.alvrBatteryPlugged ? "⚡" : "Battery ")\(bat)%") }
             return parts.joined(separator: " · ")
         }
+        if vr.vdConnected {
+            let encLabel = vr.vdEncrypted ? "AES-256" : "LAN"
+            let codecLabel = vr.vdCodec.isEmpty ? vr.codec.title : vr.vdCodec.uppercased()
+            var parts = ["Virtual Desktop · \(vr.eye)×\(vr.eyeH) per eye @ \(vr.fps) Hz · \(vr.mbps) Mbps (\(codecLabel), \(encLabel))"]
+            if !vr.vdPeerIP.isEmpty { parts.append(vr.vdPeerIP) }
+            return parts.joined(separator: " · ")
+        }
         if vr.questConnected {
             return L10n.string("ui.vr.status.connected_detail", vr.eye, vr.fps, vr.mbps)
         }
         if vr.isRunning {
-            return vr.alvrEnabled
-                ? "Waiting for Quest (VRmin) or Apple Vision Pro (ALVR v20.14.x) on your local network…"
-                : L10n.string("ui.vr.status.waiting_detail")
+            var transports = ["Quest (VRmin)"]
+            if vr.alvrEnabled { transports.append("Apple Vision Pro (ALVR v20.14.x)") }
+            if vr.vdEnabled { transports.append("Virtual Desktop") }
+            if transports.count > 1 {
+                return "Waiting for \(transports.joined(separator: ", ")) on your local network…"
+            }
+            return L10n.string("ui.vr.status.waiting_detail")
         }
         return L10n.string("ui.vr.status.stopped_detail")
     }
@@ -1698,26 +1713,38 @@ struct VRView: View {
 
                     ObeliskRow(title: "Virtual Desktop Status") {
                         SymbolTile(
-                            name: vr.vdConnected ? "checkmark.circle.fill" : (vr.vdError != nil ? "exclamationmark.triangle.fill" : "waveform.path.ecg"),
-                            colors: vr.vdConnected ? TileColors.green : (vr.vdError != nil ? TileColors.gold : TileColors.blue)
+                            name: vr.vdConnected ? "checkmark.circle.fill" : ((vr.vdError != nil || vr.officialVDStreamerRunning) ? "exclamationmark.triangle.fill" : "waveform.path.ecg"),
+                            colors: vr.vdConnected ? TileColors.green : ((vr.vdError != nil || vr.officialVDStreamerRunning) ? TileColors.gold : TileColors.blue)
                         )
                     } detail: {
                         if vr.vdConnected {
                             let encLabel = vr.vdEncrypted ? "AES-256" : "LAN"
                             let codecLabel = vr.vdCodec.isEmpty ? "HEVC" : vr.vdCodec.uppercased()
-                            Text("Streaming SBS \(vr.eye * 2)x\(vr.eyeH) @ \(vr.fps) Hz (\(codecLabel), \(encLabel), VD Foveation) to \(vr.vdPeerIP). Launch VRChat above whenever you're ready.")
+                            Text("Streaming \(vr.eye)×\(vr.eyeH) per eye @ \(vr.fps) Hz (\(codecLabel), \(encLabel), VD Foveation) to \(vr.vdPeerIP). Launch VRChat above whenever you're ready.")
                         } else if let err = vr.vdError, !err.isEmpty {
                             Text(err)
                                 .foregroundStyle(.orange)
+                        } else if vr.officialVDStreamerRunning {
+                            Text("Official Virtual Desktop Streamer is running and holds ports 38810–38850. Quit it to use Obelisk's Virtual Desktop bridge.")
+                                .foregroundStyle(.orange)
                         } else if !vr.vdStreamerInstalled {
-                            Text("Install Virtual Desktop Streamer.app in Applications once so Obelisk can advertise on UDP 38810.")
+                            Text("Install Virtual Desktop Streamer.app in Applications once (for discovery protocol data), then keep it closed while Obelisk's bridge is active on UDP 38850.")
                         } else if vr.vdPairing {
                             Text("Pairing armed — select this Mac from the Virtual Desktop Computers tab on your headset.")
                         } else {
-                            Text("Listening on UDP 38810 / TCP 38810-38813 for Virtual Desktop headsets on your LAN…")
+                            Text("Listening on UDP 38850 / TCP 38810, 38820, 38830, 38840 for Virtual Desktop headsets on your LAN…")
                         }
                     } accessory: {
                         HStack(spacing: 8) {
+                            if !vr.vdConnected && vr.officialVDStreamerRunning {
+                                GlassCapsuleButton(
+                                    title: "Quit Official Streamer",
+                                    systemImage: "xmark.octagon",
+                                    identifier: "vr-vd-quit-official"
+                                ) {
+                                    vr.quitOfficialVDStreamer()
+                                }
+                            }
                             if vr.vdConnected {
                                 GlassCapsuleButton(
                                     title: "Disconnect",

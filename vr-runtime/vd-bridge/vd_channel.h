@@ -9,12 +9,19 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <sys/uio.h>
 #include <vector>
 
 namespace obelisk::vd
 {
+struct BindError : std::runtime_error
+{
+	uint16_t port;
+	int err;
+	BindError(uint16_t p, int e, const std::string & msg) : std::runtime_error(msg), port(p), err(e) {}
+};
 class Channel
 {
 public:

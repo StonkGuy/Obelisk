@@ -399,7 +399,10 @@ static int bind_any(int type, uint16_t port, uint16_t & bound)
 {
 	int fd = socket(AF_INET6, type, 0);
 	if (fd < 0)
-		throw std::runtime_error(std::string("vd: socket: ") + strerror(errno));
+	{
+		int e = errno;
+		throw BindError(port, e, std::string("vd: socket: ") + strerror(e));
+	}
 	int zero = 0, one = 1;
 	setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
 	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
@@ -411,7 +414,7 @@ static int bind_any(int type, uint16_t port, uint16_t & bound)
 	{
 		int e = errno;
 		close(fd);
-		throw std::runtime_error("vd: bind port " + std::to_string(port) + ": " + strerror(e));
+		throw BindError(port, e, "vd: bind port " + std::to_string(port) + ": " + strerror(e));
 	}
 	socklen_t len = sizeof a;
 	getsockname(fd, (sockaddr *)&a, &len);
@@ -424,8 +427,9 @@ int listen_tcp(uint16_t port, uint16_t & bound)
 	int fd = bind_any(SOCK_STREAM, port, bound);
 	if (listen(fd, 4) != 0)
 	{
+		int e = errno;
 		close(fd);
-		throw std::runtime_error("vd: listen failed");
+		throw BindError(port, e, std::string("vd: listen failed: ") + strerror(e));
 	}
 	return fd;
 }
