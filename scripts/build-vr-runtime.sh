@@ -146,28 +146,23 @@ fi
 
 IDENTITY="${EXPANDED_CODE_SIGN_IDENTITY:?A stable Apple signing identity is required}"
 if [[ "$IDENTITY" == "-" ]]; then
-    TIMESTAMP=--timestamp=none
-    RUNTIME_FLAGS=()
+    sign_rt() { /usr/bin/codesign --force --sign - --timestamp=none "$@"; }
 else
     if [[ "${CONFIGURATION:-Debug}" == Release ]]; then TIMESTAMP=--timestamp; else TIMESTAMP=--timestamp=none; fi
-    RUNTIME_FLAGS=(--options runtime)
+    sign_rt() { /usr/bin/codesign --force --sign "$IDENTITY" "$TIMESTAMP" --options runtime "$@"; }
 fi
-/usr/bin/codesign --force --sign "$IDENTITY" "$TIMESTAMP" "${RUNTIME_FLAGS[@]}" \
-    --identifier com.zagrios.obelisk.vr-renderer \
+sign_rt --identifier com.zagrios.obelisk.vr-renderer \
     --entitlements "$PROJECT_ROOT/packaging/vr-renderer.entitlements" \
     "$HELPERS_DEST/ObeliskVRRenderer"
 if [[ -x "$HELPERS_DEST/ObeliskALVRBridge" ]]; then
-    /usr/bin/codesign --force --sign "$IDENTITY" "$TIMESTAMP" "${RUNTIME_FLAGS[@]}" \
-        --identifier com.zagrios.obelisk.alvr-bridge \
+    sign_rt --identifier com.zagrios.obelisk.alvr-bridge \
         "$HELPERS_DEST/ObeliskALVRBridge"
 fi
 if [[ -x "$HELPERS_DEST/ObeliskVDBridge" ]]; then
-    /usr/bin/codesign --force --sign "$IDENTITY" "$TIMESTAMP" "${RUNTIME_FLAGS[@]}" \
-        --identifier com.zagrios.obelisk.vd-bridge \
+    sign_rt --identifier com.zagrios.obelisk.vd-bridge \
         "$HELPERS_DEST/ObeliskVDBridge"
 fi
 if [[ -d "$RESOURCES_DEST/VRminMic.driver" ]]; then
-    /usr/bin/codesign --force --sign "$IDENTITY" "$TIMESTAMP" "${RUNTIME_FLAGS[@]}" \
-        --identifier com.thevermin.vrmin.mic \
+    sign_rt --identifier com.thevermin.vrmin.mic \
         "$RESOURCES_DEST/VRminMic.driver"
 fi
