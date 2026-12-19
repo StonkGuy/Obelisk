@@ -242,6 +242,8 @@ pub fn launch_custom(
                     host_metal_hud: None,
                     host_metal_hud_log: None,
                     host_smart_pacing: None,
+                    vr_dxmt_msaa_discard: false,
+                    host_dxmt_msaa_discard: None,
                 },
             };
             wine_config.settings.capture_host_overrides();

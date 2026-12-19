@@ -949,6 +949,20 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
+                ObeliskRow(title: "Discard MSAA After Resolve") {
+                    SymbolTile(name: "square.stack.3d.down.right", colors: vr.dxmtMsaaDiscardInVR ? TileColors.violet : TileColors.graphite)
+                } detail: {
+                    Text("DXMT only: skips storing resolved MSAA color and depth buffers back to RAM on Apple Silicon GPUs for higher VR frame rates.")
+                } accessory: {
+                    Toggle("Discard MSAA After Resolve",
+                           isOn: Binding(get: { vr.dxmtMsaaDiscardInVR }, set: { vr.dxmtMsaaDiscardInVR = $0 }))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .pointerCursor()
+                }
+
+                ObeliskCardDivider()
+
                 ObeliskRow(title: L10n.string("ui.vr.streaming.cable_only")) {
                     SymbolTile(name: "cable.connector", colors: TileColors.graphite)
                 } detail: {

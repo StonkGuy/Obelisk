@@ -125,4 +125,24 @@ final class VRControlsTests: XCTestCase {
         let reloaded = VRModel(locations: locations, defaults: defaults, isBaseAppleSilicon: true)
         XCTAssertTrue(reloaded.vdEnabled)
     }
+
+    @MainActor
+    func testDxmtMsaaDiscardDefaultAndVdSpacewarpMapping() throws {
+        let suiteName = "com.zagrios.obelisk.tests.msaa-ssw.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let library = FileManager.default.temporaryDirectory.appendingPathComponent(suiteName)
+        let locations = ObeliskLocations.of(library: library)
+
+        let vr = VRModel(locations: locations, defaults: defaults, isBaseAppleSilicon: false)
+        XCTAssertTrue(vr.dxmtMsaaDiscardInVR)
+        vr.dxmtMsaaDiscardInVR = false
+        let reloaded = VRModel(locations: locations, defaults: defaults, isBaseAppleSilicon: false)
+        XCTAssertFalse(reloaded.dxmtMsaaDiscardInVR)
+
+        XCTAssertEqual(VRModel.vdSpacewarpEnvValue(for: .off), "off")
+        XCTAssertEqual(VRModel.vdSpacewarpEnvValue(for: .autoFill), "headset")
+        XCTAssertEqual(VRModel.vdSpacewarpEnvValue(for: .spaceWarp), "on")
+        XCTAssertEqual(VRModel.vdSpacewarpEnvValue(for: .macOpticalFlow), "off")
+    }
 }

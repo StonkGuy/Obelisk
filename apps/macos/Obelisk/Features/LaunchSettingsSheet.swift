@@ -779,14 +779,14 @@ enum GraphicsRenderer: Hashable {
     }
 }
 
-/// The frame caps the player picks from, in frames a second: none, two
-/// fixed ones and the screen's refresh rate. Rust holds the game to the
+/// The frame caps the player picks from, in frames a second: none, fixed
+/// rates and the screen's refresh rate. Rust holds the game to the
 /// refresh rate over the fewest whole refreshes a frame that stay at or
 /// below the one picked.
 enum FrameCap {
     /// The screen's refresh rate, as Rust spells it.
     static let display: UInt32 = 0
-    static let choices: [UInt32?] = [nil, 30, 60, display]
+    static let choices: [UInt32?] = [nil, 30, 40, 60, 90, 120, display]
 
     static func name(of cap: UInt32?) -> String {
         switch cap {

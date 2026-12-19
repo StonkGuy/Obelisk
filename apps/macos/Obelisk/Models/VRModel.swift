@@ -1247,6 +1247,15 @@ final class VRModel {
         }
     }
 
+    /// Enables `DXMT_MSAA_DISCARD_AFTER_RESOLVE` on `dxmt-native` in VR mode so Apple Silicon GPUs
+    /// skip storing resolved MSAA color and depth buffers back to RAM.
+    var dxmtMsaaDiscardInVR: Bool {
+        didSet {
+            defaults.set(dxmtMsaaDiscardInVR, forKey: Keys.dxmtMsaaDiscardInVR)
+            persistDxmtMsaaDiscardToggle(dxmtMsaaDiscardInVR)
+        }
+    }
+
     var faceTrackingOSC: Bool {
         didSet {
             defaults.set(faceTrackingOSC, forKey: Keys.faceTrackingOSC)
@@ -1699,6 +1708,7 @@ final class VRModel {
         static let showHeadsetHud = "obelisk.vr.showHeadsetHud"
         static let hudToggleRev = "obelisk.vr.hudToggleRev"
         static let hideDesktopWindowInVR = "obelisk.vr.hideDesktopWindowInVR"
+        static let dxmtMsaaDiscardInVR = "obelisk.vr.dxmtMsaaDiscardInVR"
         static let faceTrackingOSC = "obelisk.vr.faceTrackingOSC"
         static let slimeVRFeeder = "obelisk.vr.slimeVRFeeder"
         static let frameGenMode = "obelisk.vr.frameGenMode"
@@ -1807,6 +1817,7 @@ final class VRModel {
         cableOnly = defaults.bool(forKey: Keys.cableOnly)
         showHeadsetHud = defaults.bool(forKey: Keys.showHeadsetHud)
         hideDesktopWindowInVR = defaults.object(forKey: Keys.hideDesktopWindowInVR) as? Bool ?? baseSilicon
+        dxmtMsaaDiscardInVR = defaults.object(forKey: Keys.dxmtMsaaDiscardInVR) as? Bool ?? true
         faceTrackingOSC = defaults.object(forKey: Keys.faceTrackingOSC) as? Bool ?? true
         slimeVRFeeder = defaults.object(forKey: Keys.slimeVRFeeder) as? Bool
             ?? FileManager.default.fileExists(atPath: "/Applications/SlimeVR.app")
@@ -1879,6 +1890,7 @@ final class VRModel {
             persistTongueCalActive(false)
             persistQuestMicToggle(useQuestMic)
             persistHideDesktopWindowToggle(hideDesktopWindowInVR)
+            persistDxmtMsaaDiscardToggle(dxmtMsaaDiscardInVR)
             persistCableOnlyToggle(cableOnly, bumpRev: false)
             persistPlayHeight(playHeightM, bumpRev: false)
             persistSpaceDrag(spaceDragMode, bumpRev: false)
@@ -2211,7 +2223,7 @@ final class VRModel {
             env["VR_ALVR_IP"] = trimmedAlvrIp
         }
         env["VR_VD"] = vdEnabled ? "1" : "0"
-        env["VR_VD_SSW"] = frameGenMode == .spaceWarp ? "on" : (frameGenMode == .macOpticalFlow ? "off" : "headset")
+        env["VR_VD_SSW"] = Self.vdSpacewarpEnvValue(for: frameGenMode)
         if vdEnabled && vdPendingPair {
             env["VR_VD_PAIR"] = "1"
             vdPendingPair = false
@@ -2221,7 +2233,7 @@ final class VRModel {
         persistFaceTrackingToggle(faceTrackingOSC)
         persistSlimeVRToggle(slimeVRFeeder)
         persistQuestMicToggle(useQuestMic)
-        if frameGenMode != .off { persistFrameGenMode(frameGenMode) }
+        persistFrameGenMode(frameGenMode, bumpRev: false)
 
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -3409,10 +3421,26 @@ final class VRModel {
         try? "\(on ? 1 : 0)\n".write(to: file, atomically: true, encoding: .utf8)
     }
 
+    static func vdSpacewarpEnvValue(for mode: VRFrameGenMode) -> String {
+        switch mode {
+        case .off: "off"
+        case .autoFill: "headset"
+        case .spaceWarp: "on"
+        case .macOpticalFlow: "off"
+        }
+    }
+
     private func persistHideDesktopWindowToggle(_ on: Bool) {
         guard !AppIdentity.isTestHost else { return }
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
         let file = dataDirectory.appendingPathComponent("hide-desktop-window.txt")
+        try? "\(on ? 1 : 0)\n".write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    private func persistDxmtMsaaDiscardToggle(_ on: Bool) {
+        guard !AppIdentity.isTestHost else { return }
+        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let file = dataDirectory.appendingPathComponent("msaa-discard-toggle.txt")
         try? "\(on ? 1 : 0)\n".write(to: file, atomically: true, encoding: .utf8)
     }
 

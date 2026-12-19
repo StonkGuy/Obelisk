@@ -1670,6 +1670,8 @@ fn a_configuration_reaches_its_game_session_whole() {
             host_metal_hud: Some("1".into()),
             host_metal_hud_log: Some("0".into()),
             host_smart_pacing: Some("72".into()),
+            vr_dxmt_msaa_discard: true,
+            host_dxmt_msaa_discard: Some("1".into()),
         },
     };
 
@@ -1781,6 +1783,20 @@ fn a_configuration_reaches_its_game_session_whole() {
             "host_smart_pacing",
             Settings {
                 host_smart_pacing: None,
+                ..config.settings.clone()
+            },
+        ),
+        (
+            "vr_dxmt_msaa_discard",
+            Settings {
+                vr_dxmt_msaa_discard: false,
+                ..config.settings.clone()
+            },
+        ),
+        (
+            "host_dxmt_msaa_discard",
+            Settings {
+                host_dxmt_msaa_discard: None,
                 ..config.settings.clone()
             },
         ),

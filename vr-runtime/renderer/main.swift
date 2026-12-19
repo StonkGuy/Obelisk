@@ -14104,8 +14104,8 @@ alvr.onRequestIDR = {
     encoder.requestRecovery(preferLtr: false)
 }
 HostFrameGen.shared?.onModeChange = { fgMode in
-    vd.setSpacewarpMode(fgMode == 2 ? "on" : (fgMode == 3 ? "off" : "headset"))
-    if fgMode == 3 { game.halfRate = false }
+    vd.setSpacewarpMode(fgMode == 2 ? "on" : (fgMode == 1 ? "headset" : "off"))
+    if fgMode == 0 || fgMode == 3 { game.halfRate = false }
 }
 vd.onConnect = {
     Foveator.vdFoveationActive = !native.isConnected

@@ -871,6 +871,8 @@ impl Installation {
         }
         settings.vr_headless = settings.vr_mode.is_enabled()
             && crate::vr::hide_desktop_window_in_vr(&locations.vr_data);
+        settings.vr_dxmt_msaa_discard = settings.vr_mode.is_enabled()
+            && crate::vr::dxmt_msaa_discard_in_vr(&locations.vr_data);
         Ok(Self {
             install: install.to_owned(),
             prefix: settings.engine.prefix(&locations.wine_prefixes, install)?,

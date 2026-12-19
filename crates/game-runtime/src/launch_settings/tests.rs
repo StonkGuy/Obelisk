@@ -1230,3 +1230,14 @@ fn a_chosen_engine_needs_no_profile() {
     choose(&library, OTHER, &install, None, None, rosetta).unwrap();
     assert_eq!(engine(&library, OTHER, &install), Engine::Rosetta);
 }
+
+#[test]
+fn capture_host_overrides_records_dxmt_msaa_discard() {
+    let mut settings = Settings::default();
+    assert_eq!(settings.host_dxmt_msaa_discard, None);
+
+    settings.capture_host_overrides_from(|key| {
+        (key == crate::wine::linux_engine::DXMT_MSAA_DISCARD_ENV).then(|| "1".to_owned())
+    });
+    assert_eq!(settings.host_dxmt_msaa_discard.as_deref(), Some("1"));
+}

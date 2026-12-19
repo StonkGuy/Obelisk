@@ -25,6 +25,8 @@
 #   --low-latency on|off      enables wsd low-latency mode and sets max drawables to 2 when unset
 #   --metal-hud off|on|log    whether wsd enables Metal's Performance HUD (default off; also OBELISK_METAL_HUD=1 or
 #                             OBELISK_METAL_HUD_LOG=1 for explicit opt-in)
+#   --dxmt-msaa-discard on|off
+#                             whether dxmt-native skips storing resolved MSAA buffers back to RAM
 #   --program NAME            the file name of the game's program, for DXMT's per-game options
 #   --bind GUEST=HOST[:ro]    a folder the guest also sees, at GUEST, whose parent exists in the root
 #   --env NAME=VALUE          a variable of the guest
@@ -36,7 +38,11 @@ set -u
 unset DYLD_INSERT_LIBRARIES
 runtime=$1 home=$2 install=$3 cwd=$4
 shift 4
-graphics=dxmt wine_dir= render_percent= metalfx_spatial=off metalfx_framegen=off metalfx_output_cap=${OBELISK_METALFX_OUTPUT_SCALE:-} voice_processing=off headless=off game_mode=on frame_rate= max_drawables= low_latency=off metal_hud= program= dxmt_config=${DXMT_CONFIG:-} binds= guest_env=()
+graphics=dxmt wine_dir= render_percent= metalfx_spatial=off metalfx_framegen=off metalfx_output_cap=${OBELISK_METALFX_OUTPUT_SCALE:-} voice_processing=off headless=off game_mode=on frame_rate= max_drawables= low_latency=off metal_hud= program= dxmt_config=${DXMT_CONFIG:-} dxmt_msaa_discard= wsd_immediate_present=${WSD_IMMEDIATE_PRESENT:-} binds= guest_env=()
+case $(printf '%s' "${DXMT_MSAA_DISCARD_AFTER_RESOLVE:-}" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -d '[:space:]') in
+1|on|true) dxmt_msaa_discard=1 ;;
+0|off|false) dxmt_msaa_discard=0 ;;
+esac
 while [ $# -gt 0 ] && [ "$1" != "--" ]; do
     [ $# -ge 2 ] || exit 2
     case $1 in
@@ -61,11 +67,25 @@ while [ $# -gt 0 ] && [ "$1" != "--" ]; do
         *) exit 2 ;;
         esac
         ;;
+    --dxmt-msaa-discard)
+        case $2 in
+        on) dxmt_msaa_discard=1 ;;
+        off) dxmt_msaa_discard=0 ;;
+        *) exit 2 ;;
+        esac
+        ;;
     --program) program=$2 ;;
     --bind) binds="$binds;$2" ;;
     --env)
         case $2 in
         DXMT_CONFIG=*) dxmt_config=${2#DXMT_CONFIG=} ;;
+        DXMT_MSAA_DISCARD_AFTER_RESOLVE=*)
+            case $(printf '%s' "${2#DXMT_MSAA_DISCARD_AFTER_RESOLVE=}" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -d '[:space:]') in
+            1|on|true) dxmt_msaa_discard=1 ;;
+            0|off|false) dxmt_msaa_discard=0 ;;
+            esac
+            ;;
+        WSD_IMMEDIATE_PRESENT=*) wsd_immediate_present=${2#WSD_IMMEDIATE_PRESENT=} ;;
         esac
         guest_env+=(--env "$2")
         ;;
@@ -250,6 +270,7 @@ fi
     [ "$headless" = on ] && export WSD_HEADLESS=1
     [ "$low_latency" = on ] && export WSD_LOW_LATENCY=1
     [ -n "$max_drawables" ] && export WSD_MAX_DRAWABLES="$max_drawables"
+    [ -n "$wsd_immediate_present" ] && export WSD_IMMEDIATE_PRESENT="$wsd_immediate_present"
     exec "$app/Contents/MacOS/wsd" "${wsd_args[@]}"
 ) &
 helpers+=($!)
@@ -278,6 +299,7 @@ else
     # persistent per-game cache rather than an ephemeral temp dir or a shared render-server cache.
     env ${program:+"DXMT_APP_NAME=$program"} \
         ${dxmt_config:+"DXMT_CONFIG=$dxmt_config"} \
+        ${dxmt_msaa_discard:+"DXMT_MSAA_DISCARD_AFTER_RESOLVE=$dxmt_msaa_discard"} \
         DXMT_SHADER_CACHE_PATH="$dxmt_cache_dir" \
         NPT_TRUSTED_GUEST_ZEROCOPY="${NPT_TRUSTED_GUEST_ZEROCOPY:-1}" \
         RENDER_SERVER_EXEC_PATH="$render" NPT_BACKEND=dxmt \

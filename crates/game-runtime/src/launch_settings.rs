@@ -138,6 +138,14 @@ pub struct Settings {
     /// before spawning the `.env_clear()` supervisor.
     #[serde(default)]
     pub host_smart_pacing: Option<String>,
+    /// Enable `DXMT_MSAA_DISCARD_AFTER_RESOLVE` in VR mode when toggled on in
+    /// the VR hub.
+    #[serde(default)]
+    pub vr_dxmt_msaa_discard: bool,
+    /// Host-process `DXMT_MSAA_DISCARD_AFTER_RESOLVE` override captured in the
+    /// GUI process before spawning the `.env_clear()` supervisor.
+    #[serde(default)]
+    pub host_dxmt_msaa_discard: Option<String>,
 }
 
 /// How a game no profile names runs without choices: in Rosetta's Wine,
@@ -220,6 +228,9 @@ impl Settings {
         }
         if self.host_smart_pacing.is_none() {
             self.host_smart_pacing = read(crate::wine::linux_engine::SMART_PACING_ENV);
+        }
+        if self.host_dxmt_msaa_discard.is_none() {
+            self.host_dxmt_msaa_discard = read(crate::wine::linux_engine::DXMT_MSAA_DISCARD_ENV);
         }
     }
 }
@@ -674,6 +685,8 @@ impl Choices {
             host_metal_hud: None,
             host_metal_hud_log: None,
             host_smart_pacing: None,
+            vr_dxmt_msaa_discard: false,
+            host_dxmt_msaa_discard: None,
         };
         settings.metalfx_spatial = self.metalfx_spatial
             && (offered.metalfx || settings.takes(GraphicsOption::MetalFxSpatial));

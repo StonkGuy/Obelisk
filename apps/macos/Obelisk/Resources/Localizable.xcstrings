@@ -67373,7 +67373,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Synthesizes intermediate per-eye frames on Apple Silicon via MetalFX Optical Flow (auto-bypasses when GPU-bound or near refresh rate)."
+            "value" : "Synthesizes intermediate per-eye frames on Apple Silicon via MetalFX Optical Flow (auto-bypasses when GPU-bound or near refresh rate). Adds host GPU overhead best suited for Pro/Max/Ultra chips; headset-side SpaceWarp is recommended on base Apple Silicon."
           }
         },
         "es" : {

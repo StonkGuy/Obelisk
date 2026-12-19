@@ -86,6 +86,7 @@ cat <<'SH' > "$MOCK_RT/engine/wsd"
 #!/bin/sh
 printf '%s:%s\n' "${MTL_HUD_ENABLED-unset}" "${MTL_HUD_OPACITY-unset}" > "$OBELISK_TEST_ROOT/wsd-hud.txt"
 printf '%s:%s\n' "${WSD_HEADLESS-unset}" "${WSD_MAX_DRAWABLES-unset}" > "$OBELISK_TEST_ROOT/wsd-env.txt"
+printf '%s\n' "${WSD_IMMEDIATE_PRESENT-unset}" > "$OBELISK_TEST_ROOT/wsd-immediate.txt"
 printf '%s\n' "$@" > "$OBELISK_TEST_ROOT/wsd-args.txt"
 exec /usr/bin/nc -lU "$2/wsd.sock"
 SH
@@ -93,6 +94,7 @@ cat <<'SH' > "$MOCK_RT/graphics/bin/virgl_test_server"
 #!/bin/sh
 printf '%s:%s\n' "${MTL_HUD_ENABLED-unset}" "${MTL_HUD_OPACITY-unset}" > "$OBELISK_TEST_ROOT/vtest-hud.txt"
 printf '%s:%s\n' "${NPT_TRUSTED_GUEST_ZEROCOPY-unset}" "${DXMT_SHADER_CACHE_PATH-unset}" > "$OBELISK_TEST_ROOT/vtest-env.txt"
+printf '%s\n' "${DXMT_MSAA_DISCARD_AFTER_RESOLVE-unset}" > "$OBELISK_TEST_ROOT/vtest-msaa.txt"
 exec /usr/bin/nc -lU "$4"
 SH
 printf '#!/bin/sh\nexit 0\n' > "$MOCK_RT/graphics/libexec/virgl_render_server"
@@ -152,6 +154,38 @@ env -i PATH=/usr/bin:/bin HOME="$TMP_ROOT/userhome" TMPDIR="$TMP_ROOT" OBELISK_T
 [ "$(cat "$TMP_ROOT/wsd-env.txt")" = "1:unset" ]
 grep -qx -- "--headless" "$TMP_ROOT/wsd-args.txt"
 grep -q "<key>LSUIElement</key><true/>" "$TMP_ROOT/obelisk-apps/VRChatEnv/VRChatEnv.app/Contents/Info.plist"
+
+# Verify --dxmt-msaa-discard and --env DXMT_MSAA_DISCARD_AFTER_RESOLVE / WSD_IMMEDIATE_PRESENT forwarding
+[ "$(cat "$TMP_ROOT/vtest-msaa.txt")" = "unset" ]
+[ "$(cat "$TMP_ROOT/wsd-immediate.txt")" = "unset" ]
+
+env -i PATH=/usr/bin:/bin HOME="$TMP_ROOT/userhome" TMPDIR="$TMP_ROOT" OBELISK_TEST_ROOT="$TMP_ROOT" \
+    /bin/bash "$LAUNCH_SH" "$MOCK_RT" "$TMP_ROOT/home" "$TMP_ROOT/install" /opt/game \
+    --dxmt-msaa-discard on --env WSD_IMMEDIATE_PRESENT=1 -- /opt/game/Game.exe
+[ "$(cat "$TMP_ROOT/vtest-msaa.txt")" = "1" ]
+[ "$(cat "$TMP_ROOT/wsd-immediate.txt")" = "1" ]
+
+env -i PATH=/usr/bin:/bin HOME="$TMP_ROOT/userhome" TMPDIR="$TMP_ROOT" OBELISK_TEST_ROOT="$TMP_ROOT" \
+    DXMT_MSAA_DISCARD_AFTER_RESOLVE=1 \
+    /bin/bash "$LAUNCH_SH" "$MOCK_RT" "$TMP_ROOT/home" "$TMP_ROOT/install" /opt/game \
+    --dxmt-msaa-discard off -- /opt/game/Game.exe
+[ "$(cat "$TMP_ROOT/vtest-msaa.txt")" = "0" ]
+
+env -i PATH=/usr/bin:/bin HOME="$TMP_ROOT/userhome" TMPDIR="$TMP_ROOT" OBELISK_TEST_ROOT="$TMP_ROOT" \
+    /bin/bash "$LAUNCH_SH" "$MOCK_RT" "$TMP_ROOT/home" "$TMP_ROOT/install" /opt/game \
+    --env DXMT_MSAA_DISCARD_AFTER_RESOLVE=1 -- /opt/game/Game.exe
+[ "$(cat "$TMP_ROOT/vtest-msaa.txt")" = "1" ]
+
+env -i PATH=/usr/bin:/bin HOME="$TMP_ROOT/userhome" TMPDIR="$TMP_ROOT" OBELISK_TEST_ROOT="$TMP_ROOT" \
+    /bin/bash "$LAUNCH_SH" "$MOCK_RT" "$TMP_ROOT/home" "$TMP_ROOT/install" /opt/game \
+    --dxmt-msaa-discard on --env DXMT_MSAA_DISCARD_AFTER_RESOLVE=true -- /opt/game/Game.exe
+[ "$(cat "$TMP_ROOT/vtest-msaa.txt")" = "1" ]
+
+env -i PATH=/usr/bin:/bin HOME="$TMP_ROOT/userhome" TMPDIR="$TMP_ROOT" OBELISK_TEST_ROOT="$TMP_ROOT" \
+    /bin/bash "$LAUNCH_SH" "$MOCK_RT" "$TMP_ROOT/home" "$TMP_ROOT/install" /opt/game \
+    --dxmt-msaa-discard on --env DXMT_MSAA_DISCARD_AFTER_RESOLVE=false -- /opt/game/Game.exe
+[ "$(cat "$TMP_ROOT/vtest-msaa.txt")" = "0" ]
+
 echo "[PASS] launch.sh HUD isolation & frame-rate forwarding"
 
 if command -v cargo >/dev/null 2>&1 && cargo --version >/dev/null 2>&1; then

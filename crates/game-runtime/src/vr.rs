@@ -562,6 +562,19 @@ pub(crate) fn hide_desktop_window_in_vr(vr_data: &Path) -> bool {
     trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
 }
 
+/// Returns `true` when DXMT MSAA resolve discard is enabled in the VR hub
+/// (written to `<vr_data>/msaa-discard-toggle.txt`; defaults to `true` when
+/// missing or unreadable).
+pub fn dxmt_msaa_discard_in_vr(vr_data: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(vr_data.join("msaa-discard-toggle.txt")) else {
+        return true;
+    };
+    let trimmed = text.trim();
+    !(trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off"))
+}
+
 /// Returns `true` when `ObeliskVRRenderer` is currently running, verified by
 /// reading `<vr_data>/renderer.pid` and checking that the process is still alive.
 pub(crate) fn is_renderer_active(vr_data: &Path) -> bool {
@@ -1073,5 +1086,21 @@ mod tests {
 
         fs::write(dir.path().join("hide-desktop-window.txt"), "1\n").unwrap();
         assert!(hide_desktop_window_in_vr(dir.path()));
+    }
+
+    #[test]
+    fn reads_dxmt_msaa_discard_in_vr_toggle() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(dxmt_msaa_discard_in_vr(dir.path()));
+
+        for disabled in ["0\n", "false\n", "FALSE", "off\n", "OFF"] {
+            fs::write(dir.path().join("msaa-discard-toggle.txt"), disabled).unwrap();
+            assert!(!dxmt_msaa_discard_in_vr(dir.path()), "{disabled:?}");
+        }
+
+        for enabled in ["1\n", "true\n", "on\n", ""] {
+            fs::write(dir.path().join("msaa-discard-toggle.txt"), enabled).unwrap();
+            assert!(dxmt_msaa_discard_in_vr(dir.path()), "{enabled:?}");
+        }
     }
 }

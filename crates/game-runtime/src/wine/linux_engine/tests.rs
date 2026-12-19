@@ -1647,3 +1647,112 @@ fn smart_frame_pacing_matches_display_refresh_for_metalfx_and_respects_overrides
         "{vars:?}"
     );
 }
+
+#[test]
+fn dxmt_msaa_discard_respects_vr_defaults_overrides_and_backend() {
+    let (_directory, root) = installation();
+    let install = root.join("install");
+    fs::create_dir_all(&install).unwrap();
+    let executable = install.join("Game.exe");
+    fs::write(&executable, pe()).unwrap();
+    let launched = launch_target(&executable, &[]);
+
+    // Desktop default without overrides omits --dxmt-msaa-discard.
+    let desktop = linux_config(&root);
+    assert_eq!(effective_dxmt_msaa_discard(&desktop), None);
+    let desktop_target =
+        wine::target::<Plain>(&desktop, &game(&install), &launched, HashMap::new(), None).unwrap();
+    assert!(options(&desktop_target, "--dxmt-msaa-discard").is_empty());
+
+    // VR default (Installation::new sets vr_dxmt_msaa_discard=true when toggle file is missing)
+    // enables --dxmt-msaa-discard on.
+    let locations = crate::wine::tests::locations(&root);
+    let mut vr_choices = crate::launch_settings::Choices::default();
+    vr_choices.engine = Some(wine::Engine::Linux);
+    vr_choices.graphics = Some(wine::Graphics::Dxmt);
+    vr_choices.vr_mode = Some(crate::vr::VrMode::OpenXr);
+    let vr_view = crate::launch_settings::View {
+        settings: Settings {
+            engine: wine::Engine::Linux,
+            graphics: wine::Graphics::Dxmt,
+            vr_mode: crate::vr::VrMode::OpenXr,
+            ..Settings::default()
+        },
+        choices: vr_choices,
+        default_engine: wine::Engine::Linux,
+        default_graphics: [wine::Graphics::Dxmt; crate::launch_settings::ENGINES.len()],
+        minimum_voile: None,
+    };
+    let vr_inst = wine::Installation::new(
+        &locations,
+        crate::profile::Game::Steam { app_id: 438100 },
+        &install,
+        vr_view.clone(),
+    )
+    .unwrap();
+    let vr_cfg = wine::Config {
+        runtime: desktop.runtime.clone(),
+        prefix: vr_inst.prefix().to_path_buf(),
+        log: desktop.log.clone(),
+        settings: vr_inst.settings.clone(),
+    };
+    assert_eq!(effective_dxmt_msaa_discard(&vr_cfg), Some(true));
+    let vr_target =
+        wine::target::<Plain>(&vr_cfg, &game(&install), &launched, HashMap::new(), None).unwrap();
+    assert_eq!(options(&vr_target, "--dxmt-msaa-discard"), ["on"]);
+
+    // VR toggle off disables vr_dxmt_msaa_discard.
+    fs::create_dir_all(&locations.vr_data).unwrap();
+    fs::write(locations.vr_data.join("msaa-discard-toggle.txt"), "0\n").unwrap();
+    let vr_off_inst = wine::Installation::new(
+        &locations,
+        crate::profile::Game::Steam { app_id: 438100 },
+        &install,
+        vr_view,
+    )
+    .unwrap();
+    let vr_off_cfg = wine::Config {
+        runtime: desktop.runtime.clone(),
+        prefix: vr_off_inst.prefix().to_path_buf(),
+        log: desktop.log.clone(),
+        settings: vr_off_inst.settings.clone(),
+    };
+    assert_eq!(effective_dxmt_msaa_discard(&vr_off_cfg), None);
+    let vr_off_target =
+        wine::target::<Plain>(&vr_off_cfg, &game(&install), &launched, HashMap::new(), None)
+            .unwrap();
+    assert!(options(&vr_off_target, "--dxmt-msaa-discard").is_empty());
+
+    // Variable override beats both VR default and host override.
+    let mut var_off = vr_cfg.clone();
+    var_off
+        .settings
+        .variables
+        .insert(DXMT_MSAA_DISCARD_ENV.to_owned(), "0".to_owned());
+    var_off.settings.host_dxmt_msaa_discard = Some("1".to_owned());
+    assert_eq!(effective_dxmt_msaa_discard(&var_off), Some(false));
+    let var_off_target =
+        wine::target::<Plain>(&var_off, &game(&install), &launched, HashMap::new(), None).unwrap();
+    assert_eq!(options(&var_off_target, "--dxmt-msaa-discard"), ["off"]);
+
+    // Host env opt-in enables it on Desktop DXMT.
+    let mut host_on = desktop.clone();
+    host_on.settings.host_dxmt_msaa_discard = Some("true".to_owned());
+    assert_eq!(effective_dxmt_msaa_discard(&host_on), Some(true));
+    let host_on_target =
+        wine::target::<Plain>(&host_on, &game(&install), &launched, HashMap::new(), None).unwrap();
+    assert_eq!(options(&host_on_target, "--dxmt-msaa-discard"), ["on"]);
+
+    // D3DMetal and compatibility mode skip DXMT MSAA discard even in VR or with host override.
+    let mut d3dmetal = vr_cfg.clone();
+    d3dmetal.settings.graphics = wine::Graphics::D3DMetal;
+    d3dmetal.settings.host_dxmt_msaa_discard = Some("1".to_owned());
+    assert_eq!(effective_dxmt_msaa_discard(&d3dmetal), None);
+    let d3dmetal_target =
+        wine::target::<Plain>(&d3dmetal, &game(&install), &launched, HashMap::new(), None).unwrap();
+    assert!(options(&d3dmetal_target, "--dxmt-msaa-discard").is_empty());
+
+    let mut compat = vr_cfg.clone();
+    compat.settings.compatibility = true;
+    assert_eq!(effective_dxmt_msaa_discard(&compat), None);
+}

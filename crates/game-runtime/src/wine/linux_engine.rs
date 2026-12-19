@@ -84,6 +84,45 @@ const DEFAULT_SMART_PACE_HZ: u32 = 60;
 /// Opt-out (`0`/`off`/`false`) or explicit cap override (`1`/`on`/Hz) for smart
 /// display-matched frame pacing.
 pub(crate) const SMART_PACING_ENV: &str = "OBELISK_SMART_PACING";
+/// Enables discarding resolved MSAA color/depth buffers in `dxmt-native`
+/// instead of storing them back to RAM.
+pub(crate) const DXMT_MSAA_DISCARD_ENV: &str = "DXMT_MSAA_DISCARD_AFTER_RESOLVE";
+
+fn parse_dxmt_msaa_discard_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" => Some(true),
+        "0" | "off" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Computes whether `--dxmt-msaa-discard` should be forwarded to `launch.sh`
+/// for `virgl_test_server` (`dxmt-native`).
+pub(crate) fn effective_dxmt_msaa_discard(config: &Config) -> Option<bool> {
+    if config.settings.compatibility || config.settings.graphics != Graphics::Dxmt {
+        return None;
+    }
+    if let Some(raw) = config.settings.variables.get(DXMT_MSAA_DISCARD_ENV)
+        && let Some(parsed) = parse_dxmt_msaa_discard_flag(raw)
+    {
+        return Some(parsed);
+    }
+    let process_override = if config.settings.host_dxmt_msaa_discard.is_none() {
+        std::env::var(DXMT_MSAA_DISCARD_ENV).ok()
+    } else {
+        None
+    };
+    if let Some(raw) = config
+        .settings
+        .host_dxmt_msaa_discard
+        .as_deref()
+        .or(process_override.as_deref())
+        && let Some(parsed) = parse_dxmt_msaa_discard_flag(raw)
+    {
+        return Some(parsed);
+    }
+    config.settings.vr_dxmt_msaa_discard.then_some(true)
+}
 
 /// Computes the effective display-matched frame cap for a Linux-engine launch.
 ///
@@ -650,6 +689,11 @@ impl Adapter for LinuxEngine {
                 arguments.extend(["--metal-hud".to_owned(), "log".to_owned()]);
             }
             crate::metal_hud::Mode::Off => {}
+        }
+        match effective_dxmt_msaa_discard(config) {
+            Some(true) => arguments.extend(["--dxmt-msaa-discard".to_owned(), "on".to_owned()]),
+            Some(false) => arguments.extend(["--dxmt-msaa-discard".to_owned(), "off".to_owned()]),
+            None => {}
         }
         // DXMT picks its fixes for a game by its program's name, which its
         // render server, outside the guest, cannot see.
