@@ -522,6 +522,7 @@ void test_e2e_bridge(const char * bridge_path)
 	        "--discovery-port", s_disc,
 	        "--streamer-app", "/nonexistent",
 	        "--accounts-file", acct.c_str(),
+	        "--trace-desktop-input",
 	        nullptr,
 	};
 	pid_t pid = -1;
@@ -629,6 +630,9 @@ void test_e2e_bridge(const char * bridge_path)
 	ts.controller[1].tracked = controller_tracked;
 	ts.input.trigger[1] = 255;
 	auto raw_ts = encode_tracking(ts, frame_data_base);
+	// Exercise --trace-desktop-input over FrameData[12..93] without disturbing tracking
+	raw_ts[12] = 0x01;
+	raw_ts[16] = 0x3f;
 	std::vector<uint8_t> comp(size_t(LZ4_compressBound(int(raw_ts.size()))));
 	int csz = LZ4_compress_default((const char *)raw_ts.data(), (char *)comp.data(), int(raw_ts.size()), int(comp.size()));
 	check(csz > 0, "LZ4 compress tracking");
@@ -818,6 +822,42 @@ void test_e2e_bridge(const char * bridge_path)
 	}
 	printf("[test] 2-stream video + haptics + 44.1->48kHz resampler + silence gating E2E: PASS\n");
 
+	// Desktop/session control messages -> verify clean logging & IPC event emission
+	{
+		check(c_ch.send(control_message(Msg::switch_monitor, "")), "send switch_monitor");
+		check(c_ch.send(control_message(Msg::launch_steamvr, "")), "send launch_steamvr");
+		check(c_ch.send(control_message(Msg::exit_steamvr, "")), "send exit_steamvr");
+		auto vrc = game_id_payload(GamePlatform::steam, 438100);
+		std::string vrc_str(vrc.begin(), vrc.end());
+		check(c_ch.send(control_message(Msg::launch_game, vrc_str)), "send launch_game");
+		check(c_ch.send(control_message(Msg::exit_game, vrc_str)), "send exit_game");
+		check(c_ch.send(control_message(Msg::request_cursor, "")), "send request_cursor");
+
+		bool got_sw = false, got_lsvr = false, got_esvr = false, got_lg = false, got_eg = false;
+		for (int i = 0; i < 16 and not(got_sw and got_lsvr and got_esvr and got_lg and got_eg); ++i)
+		{
+			uint8_t tag = 0;
+			std::vector<uint8_t> body;
+			check(recv_ipc(ipc_fd, tag, body), "recv desktop/session control ipc");
+			if (tag != 0x11)
+				continue;
+			std::string s(body.begin(), body.end());
+			if (s == "{\"event\":\"switch_monitor\"}")
+				got_sw = true;
+			else if (s == "{\"event\":\"launch_steamvr\"}")
+				got_lsvr = true;
+			else if (s == "{\"event\":\"exit_steamvr\"}")
+				got_esvr = true;
+			else if (s == "{\"event\":\"launch_game\",\"platform\":1,\"appId\":438100}")
+				got_lg = true;
+			else if (s == "{\"event\":\"exit_game\",\"platform\":1,\"appId\":438100}")
+				got_eg = true;
+		}
+		check(got_sw and got_lsvr and got_esvr and got_lg and got_eg,
+		      "all 5 desktop/session control IPC events observed");
+	}
+	printf("[test] Desktop/session control logging & IPC events E2E: PASS\n");
+
 	::close(ipc_fd);
 	int st = 0;
 	waitpid(pid, &st, 0);
@@ -871,6 +911,7 @@ void test_eaddrinuse_graceful(const char * bridge_path)
 	        "--discovery-port", s_disc,
 	        "--streamer-app", "/nonexistent",
 	        "--accounts-file", acct.c_str(),
+	        "--trace-desktop-input",
 	        nullptr,
 	};
 	pid_t pid = -1;

@@ -110,11 +110,14 @@ struct BridgeConfig
 	uint16_t discovery_port = default_discovery_port;
 	std::filesystem::path accounts_file;
 	std::filesystem::path streamer_app;
+	bool trace_desktop_input = false;
 };
 
 BridgeConfig parse_args(int argc, char ** argv)
 {
 	BridgeConfig c;
+	if (const char * t = getenv("OBELISK_VD_TRACE_INPUT"); t and strcmp(t, "1") == 0)
+		c.trace_desktop_input = true;
 	for (int i = 1; i < argc; ++i)
 	{
 		std::string a = argv[i];
@@ -168,8 +171,27 @@ BridgeConfig parse_args(int argc, char ** argv)
 			c.accounts_file = next("--accounts-file");
 		else if (a == "--streamer-app")
 			c.streamer_app = next("--streamer-app");
+		else if (a == "--trace-desktop-input")
+			c.trace_desktop_input = true;
 	}
 	return c;
+}
+
+std::string sanitize_log_preview(std::string_view s, size_t max_len)
+{
+	std::string out;
+	out.reserve(std::min(s.size(), max_len) + 4);
+	for (char c: s)
+	{
+		if (out.size() >= max_len)
+		{
+			out += "...";
+			break;
+		}
+		unsigned char u = static_cast<unsigned char>(c);
+		out.push_back((u >= 0x20 and u < 0x7f) ? c : ' ');
+	}
+	return out;
 }
 
 std::string json_escape(std::string_view s)
@@ -1150,6 +1172,8 @@ private:
 	std::atomic<uint64_t> audio_send_errors{0};
 	std::atomic<uint32_t> audio_src_hz{48000};
 	std::atomic<uint64_t> audio_epoch{0};
+	std::atomic<int64_t> last_cursor_log_ns{0};
+	std::atomic<int64_t> last_unhandled_log_ns{0};
 
 	std::mutex stats_mutex;
 	int64_t stats_window_start_ns = 0;
@@ -1783,6 +1807,12 @@ private:
 			case Msg::reload_user_settings:
 			case Msg::reload_mobile_settings:
 			case Msg::reload_streamer_settings: {
+				if (cfg.trace_desktop_input and (type == Msg::reload_mobile_settings or type == Msg::reload_user_settings))
+				{
+					fprintf(stderr, "[vd-bridge] trace %s: %s\n",
+					        type == Msg::reload_mobile_settings ? "mobile_settings" : "user_settings",
+					        sanitize_log_preview(text, 512).c_str());
+				}
 				std::lock_guard lk(m);
 				Settings & s = type == Msg::reload_user_settings ? user
 				             : type == Msg::reload_mobile_settings ? mobile
@@ -1793,6 +1823,17 @@ private:
 			case Msg::user_setting_changed:
 			case Msg::mobile_setting_changed:
 			case Msg::streamer_setting_changed: {
+				if (type == Msg::streamer_setting_changed)
+				{
+					fprintf(stderr, "[vd-bridge] control: streamer_setting_changed %s\n",
+					        sanitize_log_preview(text, 160).c_str());
+				}
+				else if (cfg.trace_desktop_input)
+				{
+					fprintf(stderr, "[vd-bridge] trace %s: %s\n",
+					        type == Msg::mobile_setting_changed ? "mobile_setting_changed" : "user_setting_changed",
+					        sanitize_log_preview(text, 160).c_str());
+				}
 				Settings chg;
 				if (not chg.parse(text))
 					return;
@@ -1826,8 +1867,69 @@ private:
 				send_control(Msg::games, std::string(g.begin(), g.end()));
 				return;
 			}
-			default:
+			case Msg::switch_monitor:
+				fprintf(stderr, "[vd-bridge] control: switch_monitor (len=%zu)\n", payload.size());
+				ipc.send_status("{\"event\":\"switch_monitor\"}");
 				return;
+			case Msg::launch_steamvr:
+				fprintf(stderr, "[vd-bridge] control: launch_steamvr (len=%zu)\n", payload.size());
+				ipc.send_status("{\"event\":\"launch_steamvr\"}");
+				return;
+			case Msg::exit_steamvr:
+				fprintf(stderr, "[vd-bridge] control: exit_steamvr (len=%zu)\n", payload.size());
+				ipc.send_status("{\"event\":\"exit_steamvr\"}");
+				return;
+			case Msg::launch_game:
+				if (auto g = parse_game_id(payload))
+				{
+					fprintf(stderr, "[vd-bridge] control: launch_game platform=%u appId=%llu\n",
+					        unsigned(g->platform), (unsigned long long)g->id);
+					char msg[128];
+					snprintf(msg, sizeof msg, "{\"event\":\"launch_game\",\"platform\":%u,\"appId\":%llu}",
+					         unsigned(g->platform), (unsigned long long)g->id);
+					ipc.send_status(msg);
+				}
+				else
+				{
+					fprintf(stderr, "[vd-bridge] control: launch_game malformed payload (len=%zu)\n", payload.size());
+				}
+				return;
+			case Msg::exit_game:
+				if (auto g = parse_game_id(payload))
+				{
+					fprintf(stderr, "[vd-bridge] control: exit_game platform=%u appId=%llu\n",
+					        unsigned(g->platform), (unsigned long long)g->id);
+					char msg[128];
+					snprintf(msg, sizeof msg, "{\"event\":\"exit_game\",\"platform\":%u,\"appId\":%llu}",
+					         unsigned(g->platform), (unsigned long long)g->id);
+					ipc.send_status(msg);
+				}
+				else
+				{
+					fprintf(stderr, "[vd-bridge] control: exit_game malformed payload (len=%zu)\n", payload.size());
+				}
+				return;
+			case Msg::request_cursor: {
+				int64_t now = now_ns();
+				int64_t prev = last_cursor_log_ns.load(std::memory_order_relaxed);
+				if (prev == 0 or now - prev >= 5'000'000'000)
+				{
+					last_cursor_log_ns.store(now, std::memory_order_relaxed);
+					fprintf(stderr, "[vd-bridge] control: request_cursor (len=%zu)\n", payload.size());
+				}
+				return;
+			}
+			default: {
+				int64_t now = now_ns();
+				int64_t prev = last_unhandled_log_ns.load(std::memory_order_relaxed);
+				if (cfg.trace_desktop_input or prev == 0 or now - prev >= 2'000'000'000)
+				{
+					last_unhandled_log_ns.store(now, std::memory_order_relaxed);
+					fprintf(stderr, "[vd-bridge] control: unhandled msg=%u len=%zu\n",
+					        unsigned(type), payload.size());
+				}
+				return;
+			}
 		}
 		if (type != Msg::reload_streamer_settings and type != Msg::streamer_setting_changed)
 			apply_mobile();
@@ -1950,6 +2052,11 @@ private:
 			std::vector<uint8_t> in, out(frame_data_face);
 			std::string pose_scratch;
 			FovJsonCache fov_cache;
+			constexpr size_t kDesktopOff = 12;
+			constexpr size_t kDesktopLen = fd_off::controller - kDesktopOff;
+			std::array<uint8_t, kDesktopLen> prev_fd_desktop{};
+			bool have_prev_fd_desktop = false;
+			int64_t last_fd_trace_ns = 0;
 			while (not quit)
 			{
 				uint8_t prefix[frame_data_prefix];
@@ -1967,6 +2074,52 @@ private:
 				int n = LZ4_decompress_safe((const char *)in.data(), (char *)out.data(), comp, int(out.size()));
 				if (n <= 0 or XXH3_64bits(out.data(), size_t(n)) != hash)
 					continue;
+				if (cfg.trace_desktop_input and size_t(n) >= frame_data_base)
+				{
+					bool changed = false;
+					if (not have_prev_fd_desktop)
+					{
+						for (size_t i = 0; i < kDesktopLen; ++i)
+							if (out[kDesktopOff + i] != 0)
+							{
+								changed = true;
+								break;
+							}
+					}
+					else if (std::memcmp(out.data() + kDesktopOff, prev_fd_desktop.data(), kDesktopLen) != 0)
+					{
+						changed = true;
+					}
+					int64_t now = now_ns();
+					if (changed and (last_fd_trace_ns == 0 or now - last_fd_trace_ns >= 200'000'000))
+					{
+						char trace_buf[384];
+						size_t pos = 0;
+						int shown = 0;
+						for (size_t i = 0; i < kDesktopLen; ++i)
+						{
+							uint8_t v = out[kDesktopOff + i];
+							bool diff = have_prev_fd_desktop ? (v != prev_fd_desktop[i]) : (v != 0);
+							if (not diff and v == 0)
+								continue;
+							if (shown >= 20 or pos + 10 >= sizeof trace_buf)
+							{
+								pos += size_t(snprintf(trace_buf + pos, sizeof trace_buf - pos, " ..."));
+								break;
+							}
+							pos += size_t(snprintf(trace_buf + pos, sizeof trace_buf - pos, "%s%zu=%02x",
+							                       shown ? " " : "", kDesktopOff + i, unsigned(v)));
+							++shown;
+						}
+						if (shown > 0)
+						{
+							fprintf(stderr, "[vd-bridge] trace FrameData[12..93] (len=%d): %s\n", n, trace_buf);
+							std::memcpy(prev_fd_desktop.data(), out.data() + kDesktopOff, kDesktopLen);
+							have_prev_fd_desktop = true;
+							last_fd_trace_ns = now;
+						}
+					}
+				}
 				auto sample = decode_tracking(std::span(out.data(), size_t(n)));
 				if (not sample)
 					continue;
@@ -2029,6 +2182,7 @@ private:
 int main(int argc, char ** argv)
 {
 	signal(SIGPIPE, SIG_IGN);
+	setvbuf(stderr, nullptr, _IOLBF, 0);
 	BridgeConfig cfg = parse_args(argc, argv);
 
 	IpcClient ipc;
