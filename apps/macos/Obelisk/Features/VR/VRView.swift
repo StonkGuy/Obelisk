@@ -201,7 +201,7 @@ struct VRView: View {
         } detail: {
             Text(vr.vdConnected
                  ? "Connected: \(vr.vdDisplayName) (\(vr.vdPeerIP))"
-                 : "Stream to the official Virtual Desktop app (1.34.25+) on Quest, Pico, or Vive XR over LAN. Sign into Virtual Desktop Streamer once, quit it, then enable this and start the VR server.")
+                 : "Stream your macOS desktop and VR games to the official Virtual Desktop app (1.34.25+) with seamless Desktop ↔ VR switching. Sign into Virtual Desktop Streamer once, quit it, then enable this and start the VR server.")
         } accessory: {
             Toggle("Virtual Desktop Bridge",
                    isOn: Binding(get: { vr.vdEnabled }, set: { vr.vdEnabled = $0 }))
@@ -223,7 +223,16 @@ struct VRView: View {
                 if vr.vdConnected {
                     let encLabel = vr.vdEncrypted ? "AES-256" : "LAN"
                     let codecLabel = vr.vdCodec.isEmpty ? "HEVC" : vr.vdCodec.uppercased()
-                    Text("Streaming \(vr.eye)×\(vr.eyeH) per eye @ \(vr.fps) Hz (\(codecLabel), \(encLabel), VD Foveation) to \(vr.vdPeerIP). Launch VRChat above whenever you're ready.")
+                    let isDesktop = vr.vdSourceMode == "desktop"
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(isDesktop
+                             ? "Desktop Mode (\(codecLabel), \(encLabel)) · \(vr.vdPeerIP). Launch a VR game or use Switch to VR from Quest or here."
+                             : "VR Mode · \(vr.eye)×\(vr.eyeH) per eye @ \(vr.fps) Hz (\(codecLabel), \(encLabel), VD Foveation) · \(vr.vdPeerIP).")
+                        if let hint = vr.vdPermissionHint, !hint.isEmpty {
+                            Text(hint)
+                                .foregroundStyle(.orange)
+                        }
+                    }
                 } else if let err = vr.vdError, !err.isEmpty {
                     Text(err)
                         .foregroundStyle(.orange)
@@ -249,6 +258,14 @@ struct VRView: View {
                         }
                     }
                     if vr.vdConnected {
+                        let isDesktop = vr.vdSourceMode == "desktop"
+                        GlassCapsuleButton(
+                            title: isDesktop ? "Switch to VR" : "Show Desktop",
+                            systemImage: isDesktop ? "visionpro" : "macwindow",
+                            identifier: "vr-vd-toggle-source"
+                        ) {
+                            vr.vdSwitchSource(isDesktop ? "vr" : "desktop")
+                        }
                         GlassCapsuleButton(
                             title: "Disconnect",
                             systemImage: "xmark.circle",
@@ -414,6 +431,9 @@ struct VRView: View {
         }
         if vr.vdConnected {
             let name = vr.vdDisplayName.isEmpty ? "Virtual Desktop Headset" : vr.vdDisplayName
+            if vr.vdSourceMode == "desktop" {
+                return "Desktop Mode · \(name) (Virtual Desktop)"
+            }
             return vr.gameStreaming ? "Streaming to \(name) (Virtual Desktop)" : "Connected · \(name) (Virtual Desktop)"
         }
         if vr.questConnected {
@@ -436,7 +456,11 @@ struct VRView: View {
         if vr.vdConnected {
             let encLabel = vr.vdEncrypted ? "AES-256" : "LAN"
             let codecLabel = vr.vdCodec.isEmpty ? vr.codec.title : vr.vdCodec.uppercased()
-            var parts = ["Virtual Desktop · \(vr.eye)×\(vr.eyeH) per eye @ \(vr.fps) Hz · \(vr.mbps) Mbps (\(codecLabel), \(encLabel))"]
+            var parts = [
+                vr.vdSourceMode == "desktop"
+                    ? "Virtual Desktop · Desktop Mode (\(codecLabel), \(encLabel))"
+                    : "Virtual Desktop · VR \(vr.eye)×\(vr.eyeH) per eye @ \(vr.fps) Hz · \(vr.mbps) Mbps (\(codecLabel), \(encLabel))"
+            ]
             if !vr.vdPeerIP.isEmpty { parts.append(vr.vdPeerIP) }
             return parts.joined(separator: " · ")
         }

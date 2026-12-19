@@ -834,7 +834,7 @@ void test_e2e_bridge(const char * bridge_path)
 		check(c_ch.send(control_message(Msg::request_cursor, "")), "send request_cursor");
 
 		bool got_sw = false, got_lsvr = false, got_esvr = false, got_lg = false, got_eg = false;
-		for (int i = 0; i < 16 and not(got_sw and got_lsvr and got_esvr and got_lg and got_eg); ++i)
+		for (int i = 0; i < 32 and not(got_sw and got_lsvr and got_esvr and got_lg and got_eg); ++i)
 		{
 			uint8_t tag = 0;
 			std::vector<uint8_t> body;
@@ -941,6 +941,335 @@ void test_eaddrinuse_graceful(const char * bridge_path)
 	check(WIFEXITED(st) and WEXITSTATUS(st) == 2, "EADDRINUSE exited cleanly with code 2 (non-aborting)");
 	printf("[test] EADDRINUSE graceful error reporting: PASS\n");
 }
+
+void test_desktop_wire_and_input()
+{
+	// Verify exact RawInputState field offsets & round-trip encode/decode
+	TrackingSample s{};
+	s.frame_index = 777;
+	s.latency_s = 0.012f;
+	s.floor_height = 0.0f;
+	s.desktop.pointer[0] = {.active = true, .overlay_active = false, .left_down = true, .right_down = false, .middle_down = false, .x = 640, .y = 360};
+	s.desktop.pointer[1] = {.active = true, .overlay_active = true, .left_down = false, .right_down = true, .middle_down = false, .x = -120, .y = 480};
+	s.desktop.keys[0] = {.scan_code = 0x001E, .state = key_down | key_pressed}; // A
+	s.desktop.keys[1] = {.scan_code = 0xE048, .state = key_down};               // Up arrow
+	s.desktop.mouse = {.active = true, .left = false, .middle = true, .right = false, .x1 = false, .x2 = true, .x = 12.5f, .y = -4.25f, .scroll_x = -1, .scroll_y = 2};
+	s.lock_states = 3;
+	s.input.buttons = button_a;
+	s.head.tracked = true;
+	s.head.orientation = {0, 0, 0, 1};
+	s.head.position = {0, 1.5f, 0};
+
+	auto raw = encode_tracking(s);
+	check(raw.size() >= frame_data_base, "encoded desktop FrameData size");
+	check(raw[fd_off::left_pointer] == 1 and raw[fd_off::left_pointer + 2] == 1, "raw left_pointer @12");
+	check(raw[fd_off::right_pointer + 1] == 1 and raw[fd_off::right_pointer + 3] == 1, "raw right_pointer @22");
+	uint16_t sc0 = 0, sc1 = 0;
+	memcpy(&sc0, raw.data() + fd_off::keyboard, 2);
+	memcpy(&sc1, raw.data() + fd_off::keyboard + 3, 2);
+	check(sc0 == 0x001E and raw[fd_off::keyboard + 2] == (key_down | key_pressed), "raw keyboard key0 @32");
+	check(sc1 == 0xE048 and raw[fd_off::keyboard + 5] == key_down, "raw keyboard key1 @35");
+	check(raw[fd_off::mouse] == 1 and raw[fd_off::mouse + 2] == 1 and raw[fd_off::mouse + 5] == 1, "raw mouse @60");
+	check(int8_t(raw[fd_off::mouse + 16]) == -1 and int8_t(raw[fd_off::mouse + 17]) == 2, "raw mouse scroll @76..77");
+
+	auto dec = decode_tracking(raw);
+	check(dec.has_value(), "decode desktop FrameData");
+	check(dec->desktop.pointer[0] == s.desktop.pointer[0] and dec->desktop.pointer[1] == s.desktop.pointer[1], "pointer round-trip");
+	check(dec->desktop.keys == s.desktop.keys, "keyboard round-trip");
+	check(dec->desktop.mouse == s.desktop.mouse, "mouse round-trip");
+	check(dec->lock_states == 3 and dec->input.buttons == button_a, "controller & lock_states intact");
+
+	DesktopInputState idle{};
+	std::string js;
+	check(not build_desktop_input_json(idle, idle, js), "idle desktop input produces no JSON");
+	check(build_desktop_input_json(dec->desktop, idle, js), "active desktop input produces JSON");
+	check(js.find("\"type\":\"vd_input\"") != std::string::npos and
+	      js.find("\"p0\":[1,0,1,0,0,640,360]") != std::string::npos and
+	      js.find("\"p1\":[1,1,0,1,0,-120,480]") != std::string::npos and
+	      js.find("\"m\":[1,0,1,0,0,1,12.50000,-4.25000,-1,2]") != std::string::npos and
+	      js.find("\"k\":[[30,3],[57416,1]]") != std::string::npos and
+	      js.find("\"locks\":3") != std::string::npos,
+	      "desktop input JSON format matches contract");
+
+	// Key release emits empty k array so held keys are cleanly released
+	DesktopInputState released = dec->desktop;
+	released.keys = {};
+	released.mouse.x = 0; released.mouse.y = 0; released.mouse.scroll_x = 0; released.mouse.scroll_y = 0;
+	check(build_desktop_input_json(released, dec->desktop, js), "key release emits JSON");
+	check(js.find("\"k\":[]") != std::string::npos, "key release emits empty k array");
+
+	// Desktop VideoFormat 1-monitor & 2-monitor layouts
+	std::array<MonitorFormat, 2> mons = {
+	        MonitorFormat{.frame_size = {2560, 1600}, .bounds = {0, 0, 1440, 900}},
+	        MonitorFormat{.frame_size = {1920, 1080}, .bounds = {1440, 0, 1920, 1080}},
+	};
+	VideoFormat vf1 = make_desktop_video_format(VideoCodec::hevc, 60, std::span(mons).first(1));
+	check(vf1.source == Source::desktop and vf1.stream_count == 1 and vf1.frame_size.width == 2560 and vf1.bounds.width == 1440,
+	      "1-monitor desktop VideoFormat");
+	VideoFormat vf2 = make_desktop_video_format(VideoCodec::hevc, 60, mons);
+	check(vf2.source == Source::desktop and vf2.stream_count == 2 and
+	      vf2.more[0].size.width == 1920 and vf2.more[0].bounds.x == 1440,
+	      "2-monitor desktop VideoFormat");
+	printf("[test] Desktop RawInputState + JSON + VideoFormat unit tests: PASS\n");
+}
+
+void test_desktop_and_switching_e2e(const char * bridge_path)
+{
+	int ipc_listen = ::socket(AF_INET, SOCK_STREAM, 0);
+	check(ipc_listen >= 0, "desktop e2e listen");
+	int one = 1;
+	setsockopt(ipc_listen, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+	sockaddr_in ia{};
+	ia.sin_family = AF_INET;
+	ia.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	check(::bind(ipc_listen, (sockaddr *)&ia, sizeof ia) == 0 and ::listen(ipc_listen, 1) == 0, "bind ipc");
+	socklen_t ilen = sizeof ia;
+	::getsockname(ipc_listen, (sockaddr *)&ia, &ilen);
+	uint16_t ipc_port = ntohs(ia.sin_port);
+
+	uint16_t p_ctrl = pick_free_tcp(), p_data = pick_free_tcp(), p_vid = pick_free_tcp(), p_aud = pick_free_tcp();
+	uint16_t p_disc = pick_free_udp();
+	char s_ipc[16], s_ctrl[16], s_data[16], s_vid[16], s_aud[16], s_disc[16];
+	snprintf(s_ipc, sizeof s_ipc, "%u", ipc_port);
+	snprintf(s_ctrl, sizeof s_ctrl, "%u", p_ctrl);
+	snprintf(s_data, sizeof s_data, "%u", p_data);
+	snprintf(s_vid, sizeof s_vid, "%u", p_vid);
+	snprintf(s_aud, sizeof s_aud, "%u", p_aud);
+	snprintf(s_disc, sizeof s_disc, "%u", p_disc);
+	std::string acct = "/tmp/test_vd_desktop_accts_" + std::to_string(getpid());
+	::unlink(acct.c_str());
+
+	const char * argv[] = {
+	        bridge_path,
+	        "--ipc-port", s_ipc,
+	        "--eye-w", "1440",
+	        "--eye-h", "1584",
+	        "--fps", "90",
+	        "--mbps", "100",
+	        "--codec", "hevc",
+	        "--start-mode", "desktop",
+	        "--pair",
+	        "--no-encrypt",
+	        "--control-port", s_ctrl,
+	        "--data-port", s_data,
+	        "--video-port", s_vid,
+	        "--audio-port", s_aud,
+	        "--discovery-port", s_disc,
+	        "--streamer-app", "/nonexistent",
+	        "--accounts-file", acct.c_str(),
+	        nullptr,
+	};
+	pid_t pid = -1;
+	check(posix_spawn(&pid, bridge_path, nullptr, nullptr, const_cast<char * const *>(argv), environ) == 0, "spawn desktop bridge");
+	int ipc_fd = ::accept(ipc_listen, nullptr, nullptr);
+	check(ipc_fd >= 0, "accept desktop ipc");
+	::close(ipc_listen);
+
+	// Wait for listening
+	{
+		bool ok = false;
+		for (int i = 0; i < 8 and not ok; ++i)
+		{
+			uint8_t t = 0; std::vector<uint8_t> b;
+			check(recv_ipc(ipc_fd, t, b), "recv listening desktop");
+			if (t == 0x11 and std::string(b.begin(), b.end()).find("\"listening\"") != std::string::npos)
+				ok = true;
+		}
+		check(ok, "desktop bridge listening");
+	}
+
+	int c_fd = connect_tcp("127.0.0.1", p_ctrl);
+	int v_fd = connect_tcp("127.0.0.1", p_vid);
+	int a_fd = connect_tcp("127.0.0.1", p_aud);
+	int d_fd = connect_tcp("127.0.0.1", p_data);
+	check(c_fd >= 0 and v_fd >= 0 and a_fd >= 0 and d_fd >= 0, "connect all 4 channels in desktop mode");
+	Channel c_ch(c_fd), v_ch(v_fd), a_ch(a_fd), d_ch(d_fd);
+	uint8_t probe[4];
+	check(d_ch.read_exact(probe, 4, 2000), "read probe");
+
+	// Read initial reload_streamer_settings -> must advertise desktop source (0), HasVR=true, CanLaunchSteamVR=true
+	auto read_ctrl_msg = [&](Msg expected, std::string & out_text) {
+		for (int i = 0; i < 16; ++i)
+		{
+			uint8_t hdr[5];
+			check(c_ch.read_exact(hdr, 5, 2000), "read control hdr");
+			uint32_t len = uint32_t(hdr[1]) << 24 | uint32_t(hdr[2]) << 16 | uint32_t(hdr[3]) << 8 | hdr[4];
+			std::vector<uint8_t> pl(len);
+			if (len) check(c_ch.read_exact(pl.data(), len, 2000), "read control payload");
+			if (Msg(hdr[0]) == expected)
+			{
+				out_text.assign(pl.begin(), pl.end());
+				return;
+			}
+		}
+		check(false, "expected control message not received");
+	};
+	std::string ss_json;
+	read_ctrl_msg(Msg::reload_streamer_settings, ss_json);
+	Settings ss;
+	check(ss.parse(ss_json), "parse reload_streamer_settings");
+	check(ss.boolean(key_has_vr) == true and ss.boolean(key_can_launch_steamvr) == true and
+	      ss.boolean(key_can_add_monitor) == true and int(ss.number(key_streaming_source).value_or(-1)) == 0,
+	      "streamer settings advertise Desktop (0) + HasVR + CanLaunchSteamVR + CanAddMonitor");
+
+	Settings mob;
+	mob.set(key_hmd_type, double(int(HmdType::quest3)));
+	mob.set(key_ipd, 0.064);
+	mob.set(key_features, double(int(feature_hevc)));
+	mob.set(key_annexb, true);
+	mob.set(key_desktop_framerate, 60);
+	mob.set(key_desktop_bitrate, 35);
+	check(c_ch.send(control_message(Msg::reload_mobile_settings, mob.to_json())), "send desktop mobile settings");
+
+	// Initial VideoFormat must be Source::desktop!
+	uint8_t vf_tag = 0; VideoFormat vf{};
+	check(v_ch.read_exact(&vf_tag, 1, 2000) and vf_tag == tag_video_format, "initial vf tag");
+	check(v_ch.read_exact(&vf, sizeof vf, 2000) and vf.source == Source::desktop, "initial VideoFormat is Source::desktop");
+
+	// Push 2-monitor desktop_config -> expect new VideoFormat (stream_count=2) and CanSwitchMonitor=true
+	const std::string dcfg =
+	        "{\"type\":\"desktop_config\",\"monitors\":["
+	        "{\"w\":2560,\"h\":1600,\"bx\":0,\"by\":0,\"bw\":1440,\"bh\":900},"
+	        "{\"w\":1920,\"h\":1080,\"bx\":1440,\"by\":0,\"bw\":1920,\"bh\":1080}],"
+	        "\"canSwitch\":true,\"canAdd\":true,\"canRemove\":true,\"fps\":60,\"codec\":\"hevc\"}";
+	send_ipc(ipc_fd, 0x03, {reinterpret_cast<const uint8_t *>(dcfg.data()), dcfg.size()});
+	std::string chg1, chg2;
+	read_ctrl_msg(Msg::streamer_setting_changed, chg1);
+	read_ctrl_msg(Msg::streamer_setting_changed, chg2);
+	std::string both_chg = chg1 + " " + chg2;
+	check(both_chg.find("\"CanSwitchMonitor\":true") != std::string::npos and
+	      both_chg.find("\"CanRemoveMonitor\":true") != std::string::npos,
+	      "CanSwitchMonitor and CanRemoveMonitor updated on multi-monitor config");
+	check(v_ch.read_exact(&vf_tag, 1, 2000) and vf_tag == tag_video_format, "multi-monitor vf tag");
+	check(v_ch.read_exact(&vf, sizeof vf, 2000) and vf.source == Source::desktop and vf.stream_count == 2 and
+	      vf.more[0].size.width == 1920 and vf.more[0].bounds.x == 1440,
+	      "2-monitor VideoFormat matches desktop_config");
+
+	// Submit desktop primary frame (0x05 streamIdx=0 IDR) + secondary monitor slice (streamIdx=1)
+	auto submit_desk = [&](uint8_t sIdx, bool idr, uint16_t w, uint16_t h, const std::vector<uint8_t> & nal) {
+		std::vector<uint8_t> p(8 + nal.size());
+		p[0] = sIdx; p[1] = idr ? 1 : 0; p[2] = 0; p[3] = 12;
+		p[4] = uint8_t(w >> 8); p[5] = uint8_t(w); p[6] = uint8_t(h >> 8); p[7] = uint8_t(h);
+		memcpy(p.data() + 8, nal.data(), nal.size());
+		send_ipc(ipc_fd, 0x05, p);
+	};
+	submit_desk(0, true, 2560, 1600, {0, 0, 0, 1, 0x40, 0x01, 0xAA});
+	submit_desk(1, true, 1920, 1080, {0, 0, 0, 1, 0x40, 0x01, 0xBB});
+	uint8_t ftag = 0; FrameMetadata fmd{};
+	check(v_ch.read_exact(&ftag, 1, 2000) and ftag == tag_frame, "desktop primary tag_frame");
+	check(v_ch.read_exact(&fmd, sizeof fmd, 2000) and fmd.source == Source::desktop and fmd.is_sync_frame == 1 and
+	      fmd.render_width == 2560 and fmd.data_size == 7, "desktop FrameMetadata");
+	std::vector<uint8_t> fdata(size_t(fmd.data_size));
+	check(v_ch.read_exact(fdata.data(), fdata.size(), 2000) and fdata[6] == 0xAA, "desktop primary payload");
+	uint8_t stag = 0; SliceHeader sh{};
+	check(v_ch.read_exact(&stag, 1, 2000) and stag == tag_slice, "desktop secondary tag_slice");
+	check(v_ch.read_exact(&sh, sizeof sh, 2000) and sh.stream_index == 1 and sh.data_size == 7, "desktop SliceHeader");
+	std::vector<uint8_t> sdata(size_t(sh.data_size));
+	check(v_ch.read_exact(sdata.data(), sdata.size(), 2000) and sdata[6] == 0xBB, "desktop secondary payload");
+
+	// Send FrameData with desktop pointer click -> verify vd_input arrives over IPC 0x10
+	TrackingSample ds{};
+	ds.frame_index = 10;
+	ds.desktop.pointer[0] = {.active = true, .left_down = true, .x = 500, .y = 300};
+	ds.head.tracked = true;
+	ds.head.orientation = {0, 0, 0, 1};
+	ds.head.position = {0, 1.5f, 0};
+	auto raw_ds = encode_tracking(ds);
+	std::vector<uint8_t> comp_ds(size_t(LZ4_compressBound(int(raw_ds.size()))));
+	int csz = LZ4_compress_default((const char *)raw_ds.data(), (char *)comp_ds.data(), int(raw_ds.size()), int(comp_ds.size()));
+	check(csz > 0, "lz4 desktop FrameData");
+	uint64_t h64 = XXH3_64bits(raw_ds.data(), raw_ds.size());
+	std::vector<uint8_t> df(12 + size_t(csz));
+	memcpy(df.data(), &csz, 4); memcpy(df.data() + 4, &h64, 8);
+	memcpy(df.data() + 12, comp_ds.data(), size_t(csz));
+	check(d_ch.send(df), "send desktop FrameData");
+	{
+		bool got_vd_in = false;
+		for (int i = 0; i < 16 and not got_vd_in; ++i)
+		{
+			uint8_t t = 0; std::vector<uint8_t> b;
+			check(recv_ipc(ipc_fd, t, b), "recv vd_input");
+			std::string s(b.begin(), b.end());
+			if (t == 0x10 and s.find("\"type\":\"vd_input\"") != std::string::npos and
+			    s.find("[1,0,1,0,0,500,300]") != std::string::npos)
+				got_vd_in = true;
+		}
+		check(got_vd_in, "renderer received vd_input over IPC 0x10");
+	}
+
+	// Switch to VR via LaunchSteamVR without disconnecting TCP channels
+	check(c_ch.send(control_message(Msg::launch_steamvr, "")), "send launch_steamvr");
+	std::string src_chg;
+	read_ctrl_msg(Msg::streamer_setting_changed, src_chg);
+	check(src_chg.find("\"StreamingSource\":1") != std::string::npos, "StreamingSource changed to VR (1)");
+	check(v_ch.read_exact(&vf_tag, 1, 2000) and vf_tag == tag_video_format, "vr vf tag");
+	check(v_ch.read_exact(&vf, sizeof vf, 2000) and vf.source == Source::vr and vf.stream_count == 2,
+	      "switched seamlessly to Source::vr VideoFormat");
+
+	// Submit dual-eye VR frame -> verify Source::vr frame arrives
+	std::vector<uint8_t> vr_nal = {0, 0, 0, 1, 0x40, 0x01, 0xCC};
+	std::vector<uint8_t> vr_pkt(11 + vr_nal.size() * 2);
+	vr_pkt[4] = 1; vr_pkt[6] = 10;
+	uint32_t el = uint32_t(vr_nal.size());
+	vr_pkt[7] = uint8_t(el >> 24); vr_pkt[8] = uint8_t(el >> 16); vr_pkt[9] = uint8_t(el >> 8); vr_pkt[10] = uint8_t(el);
+	memcpy(vr_pkt.data() + 11, vr_nal.data(), el);
+	memcpy(vr_pkt.data() + 11 + el, vr_nal.data(), el);
+	send_ipc(ipc_fd, 0x04, vr_pkt);
+	check(v_ch.read_exact(&ftag, 1, 2000) and ftag == tag_frame, "vr tag_frame");
+	check(v_ch.read_exact(&fmd, sizeof fmd, 2000) and fmd.source == Source::vr, "vr FrameMetadata");
+	fdata.resize(size_t(fmd.data_size));
+	check(v_ch.read_exact(fdata.data(), fdata.size(), 2000), "vr eye0 payload");
+	check(v_ch.read_exact(&stag, 1, 2000) and stag == tag_slice, "vr eye1 tag_slice");
+	check(v_ch.read_exact(&sh, sizeof sh, 2000) and sh.stream_index == 1, "vr eye1 SliceHeader");
+	sdata.resize(size_t(sh.data_size));
+	check(v_ch.read_exact(sdata.data(), sdata.size(), 2000), "vr eye1 payload");
+
+	// Switch back to Desktop via ShowDesktop while keeping TCP connected
+	check(c_ch.send(control_message(Msg::show_desktop, "")), "send show_desktop");
+	read_ctrl_msg(Msg::streamer_setting_changed, src_chg);
+	check(src_chg.find("\"StreamingSource\":0") != std::string::npos, "StreamingSource changed back to Desktop (0)");
+	check(v_ch.read_exact(&vf_tag, 1, 2000) and vf_tag == tag_video_format, "desktop return vf tag");
+	check(v_ch.read_exact(&vf, sizeof vf, 2000) and vf.source == Source::desktop,
+	      "switched seamlessly back to Source::desktop VideoFormat");
+
+	// Test dynamic games + game_exited notification
+	const std::string g1 = "{\"type\":\"games\",\"list\":[{\"platform\":1,\"appId\":438100,\"running\":true}]}";
+	const std::string g2 = "{\"type\":\"games\",\"list\":[{\"platform\":1,\"appId\":438100,\"running\":false}]}";
+	send_ipc(ipc_fd, 0x03, {reinterpret_cast<const uint8_t *>(g1.data()), g1.size()});
+	usleep(50'000);
+	check(c_ch.send(control_message(Msg::request_games, "")), "request_games");
+	std::string gm_bin;
+	read_ctrl_msg(Msg::games, gm_bin);
+	auto parsed_games = parse_games({reinterpret_cast<const uint8_t *>(gm_bin.data()), gm_bin.size()});
+	check(parsed_games and parsed_games->size() == 1 and (*parsed_games)[0].id == 438100 and (*parsed_games)[0].running,
+	      "dynamic Msg::games returned running VRChat");
+	send_ipc(ipc_fd, 0x03, {reinterpret_cast<const uint8_t *>(g2.data()), g2.size()});
+	std::string gx_bin;
+	read_ctrl_msg(Msg::game_exited, gx_bin);
+	auto ex = parse_game_id({reinterpret_cast<const uint8_t *>(gx_bin.data()), gx_bin.size()});
+	check(ex and ex->id == 438100, "Msg::game_exited emitted when game stopped");
+
+	// Test add_monitor / remove_monitor IPC forwarding
+	check(c_ch.send(control_message(Msg::add_monitor, "")), "send add_monitor");
+	check(c_ch.send(control_message(Msg::remove_monitor, "")), "send remove_monitor");
+	bool got_add = false, got_rem = false;
+	for (int i = 0; i < 32 and not(got_add and got_rem); ++i)
+	{
+		uint8_t t = 0; std::vector<uint8_t> b;
+		check(recv_ipc(ipc_fd, t, b), "recv monitor ipc");
+		std::string s(b.begin(), b.end());
+		if (t == 0x11 and s == "{\"event\":\"add_monitor\"}") got_add = true;
+		if (t == 0x11 and s == "{\"event\":\"remove_monitor\"}") got_rem = true;
+	}
+	check(got_add and got_rem, "add_monitor and remove_monitor IPC events emitted");
+
+	::close(ipc_fd);
+	int st = 0;
+	waitpid(pid, &st, 0);
+	::unlink(acct.c_str());
+	check(WIFEXITED(st) and WEXITSTATUS(st) == 0, "desktop bridge exited cleanly on IPC close");
+	printf("[test] Desktop mode + live Desktop <-> VR switching E2E: PASS\n");
+}
 } // namespace
 
 int main(int argc, char ** argv)
@@ -949,9 +1278,11 @@ int main(int argc, char ** argv)
 	test_crypto_and_channel();
 	test_pose_json_and_annexb_bench();
 	test_discovery_offers_and_accounts();
+	test_desktop_wire_and_input();
 	if (argc >= 2)
 	{
 		test_e2e_bridge(argv[1]);
+		test_desktop_and_switching_e2e(argv[1]);
 		test_eaddrinuse_graceful(argv[1]);
 	}
 	return 0;

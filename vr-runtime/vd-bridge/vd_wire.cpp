@@ -152,6 +152,31 @@ std::vector<uint8_t> video_format_message(const VideoFormat & f)
 	return out;
 }
 
+VideoFormat make_desktop_video_format(VideoCodec codec, int32_t fps, std::span<const MonitorFormat> monitors)
+{
+	VideoFormat f;
+	f.source = Source::desktop;
+	f.codec = codec;
+	f.frame_rate = std::max<int32_t>(fps, 1);
+	if (monitors.empty())
+	{
+		f.stream_count = 1;
+		f.frame_size = {1920, 1080};
+		f.bounds = {0, 0, 1920, 1080};
+		return f;
+	}
+	int32_t n = std::min<int32_t>(int32_t(monitors.size()), 4);
+	f.stream_count = n;
+	f.frame_size = monitors[0].frame_size;
+	f.bounds = monitors[0].bounds;
+	for (int32_t i = 1; i < n; ++i)
+	{
+		f.more[i - 1].size = monitors[size_t(i)].frame_size;
+		f.more[i - 1].bounds = monitors[size_t(i)].bounds;
+	}
+	return f;
+}
+
 std::vector<uint8_t> frame_message(const FrameMetadata & md, std::span<const uint8_t> data)
 {
 	std::vector<uint8_t> out{tag_frame};
@@ -213,6 +238,38 @@ std::optional<TrackingSample> decode_tracking(std::span<const uint8_t> b)
 	s.frame_index = get<int32_t>(b, fd_off::frame_index);
 	s.latency_s = get<float>(b, fd_off::latency);
 	s.floor_height = get<float>(b, fd_off::floor_height);
+	for (int i = 0; i < 2; ++i)
+	{
+		size_t p = i ? fd_off::right_pointer : fd_off::left_pointer;
+		auto & dst = s.desktop.pointer[size_t(i)];
+		dst.active = b[p] != 0;
+		dst.overlay_active = b[p + 1] != 0;
+		dst.left_down = b[p + 2] != 0;
+		dst.right_down = b[p + 3] != 0;
+		dst.middle_down = b[p + 4] != 0;
+		dst.x = get<int16_t>(b, p + 6);
+		dst.y = get<int16_t>(b, p + 8);
+	}
+	for (size_t i = 0; i < 8; ++i)
+	{
+		size_t k = fd_off::keyboard + i * 3;
+		s.desktop.keys[i].scan_code = get<uint16_t>(b, k);
+		s.desktop.keys[i].state = b[k + 2];
+	}
+	{
+		size_t ms = fd_off::mouse;
+		auto & dst = s.desktop.mouse;
+		dst.active = b[ms] != 0;
+		dst.left = b[ms + 1] != 0;
+		dst.middle = b[ms + 2] != 0;
+		dst.right = b[ms + 3] != 0;
+		dst.x1 = b[ms + 4] != 0;
+		dst.x2 = b[ms + 5] != 0;
+		dst.x = get<float>(b, ms + 8);
+		dst.y = get<float>(b, ms + 12);
+		dst.scroll_x = int8_t(b[ms + 16]);
+		dst.scroll_y = int8_t(b[ms + 17]);
+	}
 	size_t c = fd_off::controller;
 	s.input.buttons = get<uint16_t>(b, c);
 	s.input.touches = get<uint16_t>(b, c + 2);
@@ -225,6 +282,7 @@ std::optional<TrackingSample> decode_tracking(std::span<const uint8_t> b)
 	s.input.thumb_x[1] = get<int16_t>(b, c + 12);
 	s.input.thumb_y[1] = get<int16_t>(b, c + 14);
 	s.lock_states = b[fd_off::lock_states];
+	s.desktop.lock_states = s.lock_states;
 	size_t h = fd_off::head;
 	s.head.orientation = get_quat(b, h);
 	s.head.position = get_vec(b, h + 16);
@@ -254,6 +312,38 @@ std::vector<uint8_t> encode_tracking(const TrackingSample & s, size_t size)
 	put(b, fd_off::frame_index, s.frame_index);
 	put(b, fd_off::latency, s.latency_s);
 	put(b, fd_off::floor_height, s.floor_height);
+	for (int i = 0; i < 2; ++i)
+	{
+		size_t p = i ? fd_off::right_pointer : fd_off::left_pointer;
+		const auto & src = s.desktop.pointer[size_t(i)];
+		b[p] = src.active ? 1 : 0;
+		b[p + 1] = src.overlay_active ? 1 : 0;
+		b[p + 2] = src.left_down ? 1 : 0;
+		b[p + 3] = src.right_down ? 1 : 0;
+		b[p + 4] = src.middle_down ? 1 : 0;
+		put(b, p + 6, src.x);
+		put(b, p + 8, src.y);
+	}
+	for (size_t i = 0; i < 8; ++i)
+	{
+		size_t k = fd_off::keyboard + i * 3;
+		put(b, k, s.desktop.keys[i].scan_code);
+		b[k + 2] = s.desktop.keys[i].state;
+	}
+	{
+		size_t ms = fd_off::mouse;
+		const auto & src = s.desktop.mouse;
+		b[ms] = src.active ? 1 : 0;
+		b[ms + 1] = src.left ? 1 : 0;
+		b[ms + 2] = src.middle ? 1 : 0;
+		b[ms + 3] = src.right ? 1 : 0;
+		b[ms + 4] = src.x1 ? 1 : 0;
+		b[ms + 5] = src.x2 ? 1 : 0;
+		put(b, ms + 8, src.x);
+		put(b, ms + 12, src.y);
+		b[ms + 16] = uint8_t(src.scroll_x);
+		b[ms + 17] = uint8_t(src.scroll_y);
+	}
 	size_t c = fd_off::controller;
 	put(b, c, s.input.buttons);
 	put(b, c + 2, s.input.touches);
@@ -265,7 +355,7 @@ std::vector<uint8_t> encode_tracking(const TrackingSample & s, size_t size)
 	put(b, c + 10, s.input.thumb_y[0]);
 	put(b, c + 12, s.input.thumb_x[1]);
 	put(b, c + 14, s.input.thumb_y[1]);
-	b[fd_off::lock_states] = s.lock_states;
+	b[fd_off::lock_states] = s.lock_states ? s.lock_states : s.desktop.lock_states;
 	size_t h = fd_off::head;
 	put_quat(b, h, s.head.orientation);
 	put_vec(b, h + 16, s.head.position);
@@ -488,6 +578,17 @@ void append_u32(std::string & s, uint32_t v)
 	s.append(p, size_t((buf + sizeof(buf)) - p));
 }
 
+void append_i32(std::string & s, int32_t v)
+{
+	if (v < 0)
+	{
+		s.push_back('-');
+		append_u32(s, uint32_t(-(int64_t(v))));
+		return;
+	}
+	append_u32(s, uint32_t(v));
+}
+
 bool fov_equal(const std::array<FovRad, 2> & a, const std::array<FovRad, 2> & b)
 {
 	for (int i = 0; i < 2; ++i)
@@ -661,6 +762,89 @@ void build_pose_json(uint32_t seq, const TrackingSample & t, float ipd, const st
 		append_bit(h == 0 and (in.buttons & button_enter) != 0);
 	}
 	scratch.append("]}");
+}
+
+bool build_desktop_input_json(const DesktopInputState & cur, const DesktopInputState & prev, std::string & out)
+{
+	bool p_emit[2] = {not(cur.pointer[0] == prev.pointer[0]), not(cur.pointer[1] == prev.pointer[1])};
+	bool m_motion = cur.mouse.active and ((std::isfinite(cur.mouse.x) and cur.mouse.x != 0.0f) or
+	                                      (std::isfinite(cur.mouse.y) and cur.mouse.y != 0.0f) or
+	                                      cur.mouse.scroll_x != 0 or cur.mouse.scroll_y != 0);
+	bool m_emit = m_motion or not(cur.mouse == prev.mouse);
+	bool k_pressed = false;
+	for (const auto & k: cur.keys)
+	{
+		if (k.scan_code != 0 and (k.state & key_pressed) != 0)
+		{
+			k_pressed = true;
+			break;
+		}
+	}
+	bool k_emit = k_pressed or not(cur.keys == prev.keys);
+	bool locks_emit = (cur.lock_states != prev.lock_states);
+	if (not p_emit[0] and not p_emit[1] and not m_emit and not k_emit and not locks_emit)
+		return false;
+
+	out.clear();
+	out.reserve(256);
+	out.append("{\"type\":\"vd_input\"");
+	for (int i = 0; i < 2; ++i)
+	{
+		if (not p_emit[size_t(i)])
+			continue;
+		const auto & p = cur.pointer[size_t(i)];
+		out.append(i == 0 ? ",\"p0\":[" : ",\"p1\":[");
+		out.push_back(p.active ? '1' : '0');
+		out.push_back(','); out.push_back(p.overlay_active ? '1' : '0');
+		out.push_back(','); out.push_back(p.left_down ? '1' : '0');
+		out.push_back(','); out.push_back(p.right_down ? '1' : '0');
+		out.push_back(','); out.push_back(p.middle_down ? '1' : '0');
+		out.push_back(','); append_i32(out, int32_t(p.x));
+		out.push_back(','); append_i32(out, int32_t(p.y));
+		out.push_back(']');
+	}
+	if (m_emit)
+	{
+		const auto & m = cur.mouse;
+		out.append(",\"m\":[");
+		out.push_back(m.active ? '1' : '0');
+		out.push_back(','); out.push_back(m.left ? '1' : '0');
+		out.push_back(','); out.push_back(m.middle ? '1' : '0');
+		out.push_back(','); out.push_back(m.right ? '1' : '0');
+		out.push_back(','); out.push_back(m.x1 ? '1' : '0');
+		out.push_back(','); out.push_back(m.x2 ? '1' : '0');
+		out.push_back(','); append_f32(out, std::isfinite(m.x) ? m.x : 0.0f);
+		out.push_back(','); append_f32(out, std::isfinite(m.y) ? m.y : 0.0f);
+		out.push_back(','); append_i32(out, int32_t(m.scroll_x));
+		out.push_back(','); append_i32(out, int32_t(m.scroll_y));
+		out.push_back(']');
+	}
+	if (k_emit)
+	{
+		out.append(",\"k\":[");
+		bool first = true;
+		for (const auto & k: cur.keys)
+		{
+			if (k.scan_code == 0 or k.state == 0)
+				continue;
+			if (not first)
+				out.push_back(',');
+			first = false;
+			out.push_back('[');
+			append_u32(out, uint32_t(k.scan_code));
+			out.push_back(',');
+			append_u32(out, uint32_t(k.state));
+			out.push_back(']');
+		}
+		out.push_back(']');
+	}
+	if (locks_emit)
+	{
+		out.append(",\"locks\":");
+		append_u32(out, uint32_t(cur.lock_states));
+	}
+	out.push_back('}');
+	return true;
 }
 
 void annexb_to_avcc(std::span<const uint8_t> annexb, std::vector<uint8_t> & out)

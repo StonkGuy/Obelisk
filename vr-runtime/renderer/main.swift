@@ -3765,8 +3765,12 @@ final class Encoder {
     func encode(_ pb: CVPixelBuffer, frameNo: Int64, poseId: UInt32, forceKey: Bool, start: UInt64, headsetSgsr: Bool = false) {
         // Never sleep in encodeQueue after a game has already rendered its frame — that only adds
         // dead latency and throttles game submission rate. Encode & transmit immediately.
-        let vdActive = vd.isConnected
+        let vdActive = vd.isConnected && vd.isVRMode
         let otherActive = native.isConnected || alvr.isConnected || link.isConnected
+        if !vdActive && !otherActive {
+            shared.endFrame()
+            return
+        }
         if vdActive && !otherActive, let vdEnc = vdEncoder {
             let shared = self.shared
             vdEnc.encode(pb, frameNo: frameNo, poseId: poseId, forceKey: forceKey, start: start, onlyVD: true) {
@@ -4935,6 +4939,8 @@ final class GameLink {
     /// Mensajes para la app del Quest (la vibración de los controles)
     var sendNative: (Data) -> Void = { _ in }
     var sendHaptic: ((Data) -> Void)?
+    var onClientChange: ((Bool) -> Void)?
+    var hasConnectedClients: Bool { lock.lock(); defer { lock.unlock() }; return !clients.isEmpty }
     /// La conexión del driver de SteamVR (-1: no hay): con SteamVR real el Quest muestra tus manos reales en el juego
     private var steamVRFd: Int32 = -1
     var steamVROn: Bool { lock.lock(); defer { lock.unlock() }; return steamVRFd >= 0 }
@@ -5089,6 +5095,7 @@ final class GameLink {
                 // programa con VR mientras sigue abierto: The Lab abre Robot Repair)
                 setAcceptStage("anotando la conexión")
                 lock.lock(); clients[c] = 0; let total = clients.count; lock.unlock()
+                if total == 1 { onClientChange?(true) }
                 setAcceptStage("abriendo su hilo")
                 Thread.detachNewThread { [self] in
                     Thread.current.qualityOfService = .userInteractive   // (la GPU de Apple atiende antes el trabajo de hilos con más prioridad)
@@ -5102,7 +5109,10 @@ final class GameLink {
                     if wasSteamVR { sendSteamVR() }
                     Darwin.close(c)
                     print("[juego] Conexión con un juego cerrada (quedan: \(left))")
-                    if left == 0 { AdaptiveRelease.shared.reset(); HostFrameGen.shared?.resetHistory(); GameProfiles.shared.end(); hideSteamSoon() }
+                    if left == 0 {
+                        AdaptiveRelease.shared.reset(); HostFrameGen.shared?.resetHistory(); GameProfiles.shared.end(); hideSteamSoon()
+                        onClientChange?(false)
+                    }
                 }
             }
         }
@@ -6186,6 +6196,7 @@ final class AudioTap {
     private var muteMac: Bool
     private var global = false
     var deskActive: () -> Bool = { false }   // hay una ventana del Quest conectada mirando la Mac
+    var vdDesktopAudio: () -> Bool = { false }
     var gameActive: () -> Bool = { false }
     var questConnected: () -> Bool = { false }
     private let ioQueue = DispatchQueue(label: "audio-io", qos: .userInteractive)
@@ -6334,12 +6345,13 @@ final class AudioTap {
                     // Only tap/mute Wine audio when a VR game is actually active and a Quest is connected
                     // (never hijack/mute desktop-mode games while the VR server idles in the background!).
                     let inVRGame = gameActive() && questConnected()
-                    let wantGlobal = (!inVRGame && DESK_AUDIO != 0 && deskActive()) || (inVRGame && DESK_AUDIO != 0 && !Vigia.shared.on)
+                    let wantVdDesktop = !inVRGame && vdDesktopAudio()
+                    let wantGlobal = wantVdDesktop || (!inVRGame && DESK_AUDIO != 0 && deskActive()) || (inVRGame && DESK_AUDIO != 0 && !Vigia.shared.on)
                     let wantVRGameAudio = inVRGame && gameEnabled && !Vigia.shared.on
                     let wantRecAudio = inVRGame && VRRecorder.shared.wantsGameAudio && !Vigia.shared.on
                     let procs = wantGlobal ? [] : ((wantVRGameAudio || wantRecAudio) ? cachedWineProcesses() : [])   // (Modo Centinela: el sonido queda en la Mac)
                     let exclude = wantGlobal ? cachedSelfAudioProcesses() : []
-                    let mute = wantGlobal ? DESK_AUDIO == 1 : (wantVRGameAudio ? gameMute : false)
+                    let mute = wantGlobal ? (wantVdDesktop ? (DESK_AUDIO == 0 ? gameMute : DESK_AUDIO == 1) : DESK_AUDIO == 1) : (wantVRGameAudio ? gameMute : false)
                     let key = "\(wantGlobal)|\(mute)|\(procs)|\(exclude)"
                     if key != lastKey {
                         lastKey = key
@@ -6823,7 +6835,7 @@ final class VirtualMonitor {
     }
 
     /// Devuelve un mensaje de error, o nil si quedó creado
-    func create(aspect: Double) -> String? {
+    func create(aspect: Double, serialNum: UInt32 = 0x0001) -> String? {
         if display != nil { return nil }
         guard let descCls = NSClassFromString("CGVirtualDisplayDescriptor") as? NSObject.Type,
               let dispCls = NSClassFromString("CGVirtualDisplay") as? NSObject.Type else {
@@ -6837,7 +6849,7 @@ final class VirtualMonitor {
         _ = Self.set(desc, "sizeInMillimeters", NSValue(size: NSSize(width: 600, height: 375)))
         _ = Self.set(desc, "vendorID", NSNumber(value: UInt32(0x5156)))
         _ = Self.set(desc, "productID", NSNumber(value: UInt32(0x0002)))
-        _ = Self.set(desc, "serialNum", NSNumber(value: UInt32(0x0001)))
+        _ = Self.set(desc, "serialNum", NSNumber(value: serialNum))
         let initSel = NSSelectorFromString("initWithDescriptor:")
         guard let raw = (dispCls as AnyObject).perform(NSSelectorFromString("alloc"))?.takeUnretainedValue(),
               (raw as AnyObject).responds(to: initSel),
@@ -13186,6 +13198,9 @@ private nonisolated(unsafe) var poseXRScratch: [Float] = {
     }
 }
 
+var vdInputSink: ((Data) -> Void)? = nil
+private let vdInputTypePrefix = Data("{\"type\":\"vd_input\"".utf8)
+
 func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
     if line.first == 0x0B {
         if !fromWeb {
@@ -13196,6 +13211,10 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
         return
     }   // micrófono del visor (PCM)
     if line.first == 0x0C { if !fromWeb { VRCFaceTrackingOSC.shared.ingest(line.dropFirst()) }; return }   // Quest Pro Eye & Face Tracking → VRCFT OSC
+    if !fromWeb && line.count >= vdInputTypePrefix.count && line.prefix(vdInputTypePrefix.count) == vdInputTypePrefix {
+        vdInputSink?(line)
+        return
+    }
     // Zero-parse pose fast path: forward 90 Hz Quest poses straight to the VR game runtime BEFORE
     // acquiring questLock or decoding JSON, and skip full InMsg/mat4 work while a VR game is active.
     if line.count >= poseTypePrefix.count && line.prefix(poseTypePrefix.count) == poseTypePrefix {
@@ -13698,6 +13717,7 @@ final class VDLink {
     private var _displayName = ""
     private var _peerIP = ""
     private var _negotiatedHevc = CODEC_HEVC
+    private var _sourceMode = (env["VR_VD_START_MODE"] == "vr") ? "vr" : "desktop"
     private var stopping = false
     private var ipcAccepted = false
     private var reportedError = false
@@ -13705,13 +13725,30 @@ final class VDLink {
     private var inFlightVideo = 0
     private var needKeyAfterDrop = false
     private var idrRequested = false
+    private var desktopInFlight: [UInt8: Bool] = [:]
+    private var desktopNeedKey: [UInt8: Bool] = [:]
+    private var desktopIdrRequested = false
     private var spacewarpMode = env["VR_VD_SSW"] ?? "headset"
 
     var isConnected: Bool { lock.lock(); defer { lock.unlock() }; return _connected }
     var negotiatedHevc: Bool { lock.lock(); defer { lock.unlock() }; return _negotiatedHevc }
+    var sourceMode: String { lock.lock(); defer { lock.unlock() }; return _sourceMode }
+    var isDesktopMode: Bool { lock.lock(); defer { lock.unlock() }; return _sourceMode == "desktop" }
+    var isVRMode: Bool { lock.lock(); defer { lock.unlock() }; return _sourceMode == "vr" }
     var onConnect: (() -> Void)?
     var onDisconnect: (() -> Void)?
     var onRequestIDR: (() -> Void)?
+    var onRequestDesktopIDR: (() -> Void)?
+    var onSourceChange: ((String) -> Void)?
+    var onDesktopPrefs: ((Int, Int, Bool) -> Void)?
+    var onSwitchMonitor: (() -> Void)?
+    var onAddMonitor: (() -> Void)?
+    var onRemoveMonitor: (() -> Void)?
+    var onShowDesktop: (() -> Void)?
+    var onLaunchSteamVR: (() -> Void)?
+    var onExitSteamVR: (() -> Void)?
+    var onLaunchGame: ((UInt64) -> Void)?
+    var onExitGame: ((UInt64) -> Void)?
 
     func start(handler: @escaping (Data) -> Void) {
         guard env["VR_VD"] == "1" else { return }
@@ -13745,12 +13782,17 @@ final class VDLink {
             }
         }
         let port = UInt16(bigEndian: bound.sin_port)
+        let startMode = (env["VR_VD_START_MODE"] == "vr") ? "vr" : "desktop"
         lock.lock()
         listenFD = s
         stopping = false
         ipcAccepted = false
         reportedError = false
         _negotiatedHevc = CODEC_HEVC
+        _sourceMode = startMode
+        desktopInFlight.removeAll()
+        desktopNeedKey.removeAll()
+        desktopIdrRequested = false
         lock.unlock()
 
         let p = Process()
@@ -13762,7 +13804,8 @@ final class VDLink {
             "--fps", "\(FPS)",
             "--mbps", "\(BITRATE / 1_000_000)",
             "--codec", (CODEC_HEVC ? "hevc" : "h264"),
-            "--ssw", (env["VR_VD_SSW"] ?? "headset")
+            "--ssw", (env["VR_VD_SSW"] ?? "headset"),
+            "--start-mode", startMode
         ]
         if env["VR_VD_PAIR"] == "1" { args.append("--pair") }
         p.arguments = args
@@ -13781,6 +13824,9 @@ final class VDLink {
                 self.inFlightVideo = 0
                 self.needKeyAfterDrop = false
                 self.idrRequested = false
+                self.desktopInFlight.removeAll()
+                self.desktopNeedKey.removeAll()
+                self.desktopIdrRequested = false
             }
             self.lock.unlock()
             if lfd >= 0 { Darwin.close(lfd) }
@@ -13800,7 +13846,7 @@ final class VDLink {
         do {
             try p.run()
             lock.lock(); proc = p; lock.unlock()
-            print("[vd] Started ObeliskVDBridge (PID \(p.processIdentifier), IPC 127.0.0.1:\(port))")
+            print("[vd] Started ObeliskVDBridge (PID \(p.processIdentifier), IPC 127.0.0.1:\(port), startMode=\(startMode))")
         } catch {
             print("[vd] Failed to spawn ObeliskVDBridge: \(error.localizedDescription)")
             Darwin.close(s)
@@ -13841,6 +13887,9 @@ final class VDLink {
             self.inFlightVideo = 0
             self.needKeyAfterDrop = false
             self.idrRequested = false
+            self.desktopInFlight.removeAll()
+            self.desktopNeedKey.removeAll()
+            self.desktopIdrRequested = false
             self.lock.unlock()
             Darwin.close(cfd)
             if was {
@@ -13863,6 +13912,9 @@ final class VDLink {
         inFlightVideo = 0
         needKeyAfterDrop = false
         idrRequested = false
+        desktopInFlight.removeAll()
+        desktopNeedKey.removeAll()
+        desktopIdrRequested = false
         lock.unlock()
         if cfd >= 0 { Darwin.close(cfd) }
         if lfd >= 0 { Darwin.close(lfd) }
@@ -13872,34 +13924,102 @@ final class VDLink {
     private func handleStatus(_ body: Data) {
         guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let ev = obj["event"] as? String else { return }
-        if ev == "request_idr" || ev == "idr" {
+        switch ev {
+        case "request_idr", "idr":
             onRequestIDR?()
             return
-        }
-        if ev == "error" {
+        case "request_desktop_idr":
+            onRequestDesktopIDR?()
+            return
+        case "error":
             lock.lock(); reportedError = true; lock.unlock()
             print("[vd] Error: \((obj["message"] as? String) ?? "unknown")")
-        } else if ev == "connected" {
+        case "connected":
             let name = (obj["displayName"] as? String) ?? "Virtual Desktop Headset"
             let ip = (obj["ip"] as? String) ?? ""
             let codecStr = (obj["codec"] as? String) ?? (CODEC_HEVC ? "hevc" : "h264")
             let hevc = codecStr != "h264"
+            let src = ((obj["source"] as? String) == "vr") ? "vr" : "desktop"
             lock.lock()
             _connected = true
             _displayName = name
             _peerIP = ip
             _negotiatedHevc = hevc
+            _sourceMode = src
             inFlightVideo = 0
             needKeyAfterDrop = false
             idrRequested = false
+            desktopInFlight.removeAll()
+            desktopNeedKey.removeAll()
+            desktopIdrRequested = false
             lock.unlock()
-            print("[vd] Connected: \(name) (\(ip)) · \(codecStr.uppercased())")
+            print("[vd] Connected: \(name) (\(ip)) · \(codecStr.uppercased()) · \(src) mode")
             onConnect?()
-        } else if ev == "disconnected" {
-            lock.lock(); _connected = false; inFlightVideo = 0; needKeyAfterDrop = false; idrRequested = false; lock.unlock()
+        case "disconnected":
+            lock.lock()
+            _connected = false
+            inFlightVideo = 0
+            needKeyAfterDrop = false
+            idrRequested = false
+            desktopInFlight.removeAll()
+            desktopNeedKey.removeAll()
+            desktopIdrRequested = false
+            lock.unlock()
             print("[vd] Disconnected")
             onDisconnect?()
-        } else if ev == "stats" {
+        case "source":
+            let mode = ((obj["mode"] as? String) == "vr") ? "vr" : "desktop"
+            let changed: Bool
+            lock.lock()
+            changed = (_sourceMode != mode)
+            _sourceMode = mode
+            inFlightVideo = 0
+            needKeyAfterDrop = false
+            idrRequested = false
+            desktopInFlight.removeAll()
+            desktopNeedKey.removeAll()
+            desktopIdrRequested = false
+            lock.unlock()
+            if changed {
+                print("[vd] Source mode -> \(mode)")
+            }
+            onSourceChange?(mode)
+        case "desktop_prefs":
+            let fps = (obj["fps"] as? NSNumber)?.intValue ?? 60
+            let mbps = (obj["bitrateMbps"] as? NSNumber)?.intValue ?? 35
+            let extra = (obj["extraDisplay"] as? Bool) ?? false
+            onDesktopPrefs?(fps, mbps, extra)
+            return
+        case "switch_monitor":
+            onSwitchMonitor?()
+            return
+        case "add_monitor":
+            onAddMonitor?()
+            return
+        case "remove_monitor":
+            onRemoveMonitor?()
+            return
+        case "show_desktop":
+            onShowDesktop?()
+            return
+        case "launch_steamvr":
+            onLaunchSteamVR?()
+            return
+        case "exit_steamvr":
+            onExitSteamVR?()
+            return
+        case "launch_game":
+            if let appId = (obj["appId"] as? NSNumber)?.uint64Value, appId > 0 {
+                onLaunchGame?(appId)
+            }
+            return
+        case "exit_game":
+            if let appId = (obj["appId"] as? NSNumber)?.uint64Value, appId > 0 {
+                onExitGame?(appId)
+            }
+            return
+        case "stats":
+            let src = (obj["source"] as? String) ?? "vr"
             let sent = (obj["sent"] as? NSNumber)?.intValue ?? 0
             let dropped = (obj["dropped"] as? NSNumber)?.intValue ?? 0
             let mbps = (obj["mbps"] as? NSNumber)?.doubleValue ?? 0
@@ -13908,7 +14028,9 @@ final class VDLink {
             let trkHz = (obj["trackingHz"] as? NSNumber)?.doubleValue ?? 0
             let audPkts = (obj["audioPkts"] as? NSNumber)?.intValue ?? 0
             let audHz = (obj["audioSrcHz"] as? NSNumber)?.intValue ?? 48000
-            print("[vd] \(sent) sent · \(dropped) drop · \(String(format: "%.1f", mbps)) Mbps · send \(String(format: "%.2f", avgMs))/\(String(format: "%.2f", maxMs)) ms · trk \(Int(trkHz.rounded())) Hz · aud \(audPkts) (\(audHz) Hz)")
+            print("[vd] [\(src)] \(sent) sent · \(dropped) drop · \(String(format: "%.1f", mbps)) Mbps · send \(String(format: "%.2f", avgMs))/\(String(format: "%.2f", maxMs)) ms · trk \(Int(trkHz.rounded())) Hz · aud \(audPkts) (\(audHz) Hz)")
+        default:
+            break
         }
         var msg = obj
         msg["qvb"] = "vd"
@@ -13930,7 +14052,7 @@ final class VDLink {
     private func beginVideoSend(isKey: Bool) -> Bool {
         var triggerIDR = false
         lock.lock()
-        guard _connected else { lock.unlock(); return false }
+        guard _connected, _sourceMode == "vr" else { lock.unlock(); return false }
         if inFlightVideo > 0 {
             needKeyAfterDrop = true
             lock.unlock()
@@ -13958,12 +14080,51 @@ final class VDLink {
         var askIDR = false
         lock.lock()
         inFlightVideo = max(0, inFlightVideo - 1)
-        if _connected && inFlightVideo == 0 && needKeyAfterDrop && !idrRequested {
+        if _connected && _sourceMode == "vr" && inFlightVideo == 0 && needKeyAfterDrop && !idrRequested {
             idrRequested = true
             askIDR = true
         }
         lock.unlock()
         if askIDR { onRequestIDR?() }
+    }
+
+    private func beginDesktopSend(streamIndex: UInt8, isKey: Bool) -> Bool {
+        var triggerIDR = false
+        lock.lock()
+        guard _connected, _sourceMode == "desktop" else { lock.unlock(); return false }
+        if desktopInFlight[streamIndex] == true {
+            desktopNeedKey[streamIndex] = true
+            lock.unlock()
+            return false
+        }
+        if !isKey && desktopNeedKey[streamIndex] == true {
+            if !desktopIdrRequested {
+                desktopIdrRequested = true
+                triggerIDR = true
+            }
+            lock.unlock()
+            if triggerIDR { onRequestDesktopIDR?() }
+            return false
+        }
+        if isKey {
+            desktopNeedKey[streamIndex] = false
+            desktopIdrRequested = false
+        }
+        desktopInFlight[streamIndex] = true
+        lock.unlock()
+        return true
+    }
+
+    private func endDesktopSend(streamIndex: UInt8) {
+        var askIDR = false
+        lock.lock()
+        desktopInFlight[streamIndex] = false
+        if _connected && _sourceMode == "desktop" && desktopNeedKey[streamIndex] == true && !desktopIdrRequested {
+            desktopIdrRequested = true
+            askIDR = true
+        }
+        lock.unlock()
+        if askIDR { onRequestDesktopIDR?() }
     }
 
     func sendVideo(_ annexB: Data, poseId: UInt32, isKey: Bool, elapsedTenths: UInt16) {
@@ -14011,6 +14172,28 @@ final class VDLink {
         }
     }
 
+    func sendDesktopVideo(_ annexB: Data, streamIndex: UInt8, isKey: Bool, elapsedTenths: UInt16, width: UInt16, height: UInt16) {
+        guard !annexB.isEmpty, beginDesktopSend(streamIndex: streamIndex, isKey: isKey) else { return }
+        sendQ.async { [weak self] in
+            guard let self else { return }
+            defer { self.endDesktopSend(streamIndex: streamIndex) }
+            let totalLen = UInt32(9 + annexB.count)
+            var hdr = (
+                UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+                UInt8(0x05),
+                streamIndex,
+                UInt8(isKey ? 1 : 0),
+                UInt8((elapsedTenths >> 8) & 0xFF), UInt8(elapsedTenths & 0xFF),
+                UInt8((width >> 8) & 0xFF), UInt8(width & 0xFF),
+                UInt8((height >> 8) & 0xFF), UInt8(height & 0xFF)
+            )
+            withUnsafeBytes(of: &hdr) { raw in
+                _ = self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 13, payload: annexB)
+            }
+        }
+    }
+
     func sendAudio(_ audioPayload: Data) {
         guard isConnected, audioPayload.count > 8, audioPayload.first == 2 else { return }
         let body = audioPayload[audioPayload.startIndex + 4 ..< audioPayload.endIndex] // [rateBE: 4][raw stereo i16 PCM]
@@ -14042,6 +14225,31 @@ final class VDLink {
                 _ = self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 5, payload: jsonData)
             }
         }
+    }
+
+    func sendControlObject(_ obj: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        sendControlJSON(data)
+    }
+
+    func sendSetSource(_ mode: String) {
+        sendControlObject(["type": "set_source", "mode": mode == "vr" ? "vr" : "desktop"])
+    }
+
+    func sendDesktopConfig(monitors: [[String: Any]], canSwitch: Bool, canAdd: Bool, canRemove: Bool, fps: Int, hevc: Bool) {
+        sendControlObject([
+            "type": "desktop_config",
+            "monitors": monitors,
+            "canSwitch": canSwitch,
+            "canAdd": canAdd,
+            "canRemove": canRemove,
+            "fps": fps,
+            "codec": hevc ? "hevc" : "h264"
+        ])
+    }
+
+    func sendGamesList(_ games: [[String: Any]]) {
+        sendControlObject(["type": "games", "list": games])
     }
 
     func sendReconfigure(eyeW: Int, eyeH: Int, hevc: Bool) {
@@ -14078,10 +14286,693 @@ final class VDLink {
     }
 }
 
+// MARK: - Virtual Desktop Desktop Encoder, Multi-Monitor Streamer & Input Injector
+final class VDDesktopEncoder {
+    private let scaler = VTScaler()
+    private let lock = NSLock()
+    private var session: VTCompressionSession?
+    private var w = 0
+    private var h = 0
+    private var sessionHevc = false
+    private var preferHevc: Bool
+    private var targetFps: Int
+    private var bitrateBps: Int
+    private var maxWidth: Int
+    private var forceKey = true
+    private var latestPB: CVPixelBuffer?
+    private let send: (_ annexB: Data, _ isKey: Bool, _ elapsedTenths: UInt16, _ w: Int, _ h: Int) -> Void
+
+    init(hevc: Bool, fps: Int = 60, bitrateBps: Int = 35_000_000, maxWidth: Int = 2560,
+         send: @escaping (_ annexB: Data, _ isKey: Bool, _ elapsedTenths: UInt16, _ w: Int, _ h: Int) -> Void) {
+        self.preferHevc = hevc
+        self.targetFps = max(10, min(60, fps))
+        self.bitrateBps = max(8_000_000, min(100_000_000, bitrateBps))
+        self.maxWidth = max(640, maxWidth)
+        self.send = send
+    }
+
+    deinit {
+        invalidate()
+    }
+
+    var currentSize: (Int, Int) { lock.lock(); defer { lock.unlock() }; return (w, h) }
+
+    func update(hevc: Bool, fps: Int, bitrateBps: Int) {
+        let clampedFps = max(10, min(60, fps))
+        let clampedBr = max(8_000_000, min(100_000_000, bitrateBps))
+        var needReset = false
+        var applyBr: Int?
+        var applyFps: Int?
+        lock.lock()
+        if preferHevc != hevc {
+            preferHevc = hevc
+            needReset = true
+        }
+        if targetFps != clampedFps {
+            targetFps = clampedFps
+            applyFps = clampedFps
+        }
+        if self.bitrateBps != clampedBr {
+            self.bitrateBps = clampedBr
+            applyBr = clampedBr
+        }
+        let s = session
+        if needReset {
+            session = nil
+            forceKey = true
+        }
+        lock.unlock()
+        if needReset, let s { VTCompressionSessionInvalidate(s); return }
+        if let s {
+            if let br = applyBr { VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: br)) }
+            if let fp = applyFps { VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fp)) }
+        }
+    }
+
+    func requestKey() {
+        lock.lock()
+        forceKey = true
+        let cached = latestPB
+        lock.unlock()
+        if let cached {
+            encode(cached)
+        }
+    }
+
+    func invalidate() {
+        lock.lock()
+        let s = session
+        session = nil
+        latestPB = nil
+        w = 0
+        h = 0
+        lock.unlock()
+        if let s { VTCompressionSessionInvalidate(s) }
+    }
+
+    private func makeSessionLocked(width: Int, height: Int, hevc: Bool) -> VTCompressionSession? {
+        var s: VTCompressionSession?
+        let spec = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: true] as CFDictionary
+        let codec: CMVideoCodecType = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+        guard VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height),
+                                         codecType: codec, encoderSpecification: spec,
+                                         imageBufferAttributes: nil, compressedDataAllocator: nil,
+                                         outputCallback: nil, refcon: nil, compressionSessionOut: &s) == noErr,
+              let s else { return nil }
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        configureRec709(s)
+        if hevc {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+        } else if VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_ConstrainedHigh_AutoLevel) != noErr {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        }
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: targetFps))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: targetFps * 2))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: NSNumber(value: 20))
+        VTCompressionSessionPrepareToEncodeFrames(s)
+        return s
+    }
+
+    func encode(_ rawPb: CVPixelBuffer) {
+        let srcW = CVPixelBufferGetWidth(rawPb), srcH = CVPixelBufferGetHeight(rawPb)
+        guard srcW > 0, srcH > 0 else { return }
+        var pb = rawPb
+        var pw = srcW, ph = srcH
+        if max(srcW, srcH) > maxWidth || srcW < 128 || srcH < 128 || (srcW & 1) != 0 || (srcH & 1) != 0 {
+            let k = max(srcW, srcH) > maxWidth ? Double(maxWidth) / Double(max(srcW, srcH)) : 1.0
+            let tw = max(128, Int(Double(srcW) * k) & ~1)
+            let th = max(128, Int(Double(srcH) * k) & ~1)
+            if let scaled = scaler.scale(rawPb, to: tw, height: th) {
+                pb = scaled; pw = tw; ph = th
+            }
+        }
+        tagRec709(pb)
+
+        lock.lock()
+        latestPB = rawPb
+        if session == nil || pw != w || ph != h || sessionHevc != preferHevc {
+            let old = session
+            session = makeSessionLocked(width: pw, height: ph, hevc: preferHevc)
+            if session == nil && preferHevc {
+                session = makeSessionLocked(width: pw, height: ph, hevc: false)
+                sessionHevc = false
+            } else {
+                sessionHevc = preferHevc
+            }
+            w = pw
+            h = ph
+            forceKey = true
+            lock.unlock()
+            if let old { VTCompressionSessionInvalidate(old) }
+            lock.lock()
+        }
+        guard let s = session else { lock.unlock(); return }
+        let key = forceKey
+        forceKey = false
+        lock.unlock()
+
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        let props: CFDictionary? = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary : nil
+        let outW = pw, outH = ph, sendFn = self.send
+        VTCompressionSessionEncodeFrame(s, imageBuffer: pb, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+                                        duration: .invalid, frameProperties: props, infoFlagsOut: nil) { st, _, sb in
+            guard st == noErr, let sb, let r = Encoder.toAnnexB(sb) else { return }
+            let encNs = DispatchTime.now().uptimeNanoseconds &- startNs
+            let tenths = UInt16(min(65535, encNs / 100_000))
+            sendFn(r.0, r.1, tenths, outW, outH)
+        }
+    }
+}
+
+@available(macOS 13.0, *)
+final class VDDesktopStreamer {
+    private struct Slot {
+        let displayID: CGDirectDisplayID
+        let capture: DesktopCapture
+        let encoder: VDDesktopEncoder
+    }
+
+    private unowned let vd: VDLink
+    private let q = DispatchQueue(label: "vd.desktop.mgr")
+    private var running = false
+    private var activePrimaryID: CGDirectDisplayID = CGMainDisplayID()
+    private var virtualMonitors: [VirtualMonitor] = []
+    private var slots: [Slot] = []
+    private var keepaliveTimer: DispatchSourceTimer?
+    private var permissionNotified = false
+    private var targetFps = 60
+    private var targetBitrateBps = 35_000_000
+    private var targetHevc = CODEC_HEVC
+    private var sentFrameCount = 0
+    private var lastReportedSizes: [Int: (Int, Int)] = [:]
+
+    init(vd: VDLink) {
+        self.vd = vd
+    }
+
+    func updatePrefs(fps: Int, bitrateMbps: Int, hevc: Bool) {
+        q.async {
+            self.targetFps = max(10, min(60, fps))
+            self.targetBitrateBps = max(8, min(100, bitrateMbps)) * 1_000_000
+            self.targetHevc = hevc
+            for sl in self.slots {
+                sl.capture.setFps(self.targetFps)
+                sl.encoder.update(hevc: hevc, fps: self.targetFps, bitrateBps: self.targetBitrateBps)
+            }
+            if self.running {
+                self.pushConfigLocked()
+            }
+        }
+    }
+
+    func start(hevc: Bool) {
+        q.async {
+            self.targetHevc = hevc
+            if self.running {
+                self.slots.forEach { $0.encoder.requestKey() }
+                return
+            }
+            if !CGPreflightScreenCaptureAccess() {
+                _ = CGRequestScreenCaptureAccess()
+                if !self.permissionNotified {
+                    self.permissionNotified = true
+                    print("[vd-desktop] Screen Recording permission is required to stream macOS desktop.")
+                    toHost(["qvb": "vd", "event": "permission", "permission": "screen_recording"])
+                }
+            }
+            self.running = true
+            self.sentFrameCount = 0
+            self.rebuildSlotsLocked()
+            self.startKeepaliveLocked()
+        }
+    }
+
+    func stop() {
+        q.async {
+            self.running = false
+            self.keepaliveTimer?.cancel()
+            self.keepaliveTimer = nil
+            for sl in self.slots {
+                sl.capture.stop()
+                sl.encoder.invalidate()
+            }
+            self.slots.removeAll()
+        }
+    }
+
+    func destroyAllVirtualMonitors() {
+        q.async {
+            let vms = self.virtualMonitors
+            self.virtualMonitors.removeAll()
+            DispatchQueue.main.async {
+                for vm in vms { vm.destroy() }
+            }
+        }
+    }
+
+    func requestIDR() {
+        q.async {
+            self.slots.forEach { $0.encoder.requestKey() }
+        }
+    }
+
+    func switchMonitor() {
+        q.async {
+            let ids = Self.allActiveDisplayIDs()
+            guard ids.count > 1 else { return }
+            let idx = ids.firstIndex(of: self.activePrimaryID) ?? -1
+            self.activePrimaryID = ids[(idx + 1) % ids.count]
+            print("[vd-desktop] Switching active display -> \(self.activePrimaryID)")
+            if self.running {
+                self.rebuildSlotsLocked()
+            }
+        }
+    }
+
+    func addMonitor() {
+        q.async {
+            guard self.virtualMonitors.count < 3 else { return }
+            let serial = UInt32(0x0101 + self.virtualMonitors.count)
+            let vm = VirtualMonitor()
+            DispatchQueue.main.async {
+                if let err = vm.create(aspect: 16.0 / 9.0, serialNum: serial) {
+                    print("[vd-desktop] AddMonitor failed: \(err)")
+                    return
+                }
+                self.q.async {
+                    self.virtualMonitors.append(vm)
+                    self.q.asyncAfter(deadline: .now() + 0.45) {
+                        if self.running {
+                            self.rebuildSlotsLocked()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func removeMonitor() {
+        q.async {
+            guard let vm = self.virtualMonitors.popLast() else { return }
+            DispatchQueue.main.async { vm.destroy() }
+            self.q.asyncAfter(deadline: .now() + 0.2) {
+                if self.running {
+                    self.rebuildSlotsLocked()
+                }
+            }
+        }
+    }
+
+    private static func allActiveDisplayIDs() -> [CGDirectDisplayID] {
+        var cnt: UInt32 = 0
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        guard CGGetActiveDisplayList(16, &ids, &cnt) == .success else { return [CGMainDisplayID()] }
+        let list = Array(ids.prefix(Int(cnt)))
+        return list.isEmpty ? [CGMainDisplayID()] : list
+    }
+
+    private static func displayEncodeSize(_ did: CGDirectDisplayID, maxWidth: Int = 2560) -> (Int, Int) {
+        let b = CGDisplayBounds(did)
+        let mode = CGDisplayCopyDisplayMode(did)
+        let pxW = Double(mode?.pixelWidth ?? max(1, Int(b.width)))
+        let aspectH = b.width > 0 ? pxW * Double(b.height) / Double(b.width) : Double(mode?.pixelHeight ?? 1080)
+        let k = min(1.0, Double(maxWidth) / max(pxW, 1.0))
+        let w = max(128, Int((pxW * k).rounded()) & ~1)
+        let h = max(128, Int((aspectH * k).rounded()) & ~1)
+        return (w, h)
+    }
+
+    private func startKeepaliveLocked() {
+        keepaliveTimer?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: q)
+        var ticks = 0
+        t.schedule(deadline: .now() + 0.5, repeating: .milliseconds(750))
+        t.setEventHandler { [weak self] in
+            guard let self, self.running else { return }
+            ticks += 1
+            if self.sentFrameCount >= 3 || ticks > 6 {
+                self.keepaliveTimer?.cancel()
+                self.keepaliveTimer = nil
+                return
+            }
+            self.slots.forEach { $0.encoder.requestKey() }
+        }
+        keepaliveTimer = t
+        t.resume()
+    }
+
+    private func pushConfigLocked() {
+        let allIDs = Self.allActiveDisplayIDs()
+        var mons: [[String: Any]] = []
+        for sl in slots.prefix(4) {
+            let b = CGDisplayBounds(sl.displayID)
+            let cur = sl.encoder.currentSize
+            let fallback = Self.displayEncodeSize(sl.displayID)
+            let w = cur.0 > 0 ? cur.0 : fallback.0
+            let h = cur.1 > 0 ? cur.1 : fallback.1
+            mons.append([
+                "w": w, "h": h,
+                "bx": Int(b.minX.rounded()), "by": Int(b.minY.rounded()),
+                "bw": max(1, Int(b.width.rounded())), "bh": max(1, Int(b.height.rounded()))
+            ])
+        }
+        if mons.isEmpty {
+            let did = CGMainDisplayID()
+            let b = CGDisplayBounds(did)
+            let sz = Self.displayEncodeSize(did)
+            mons.append(["w": sz.0, "h": sz.1, "bx": Int(b.minX.rounded()), "by": Int(b.minY.rounded()),
+                         "bw": max(1, Int(b.width.rounded())), "bh": max(1, Int(b.height.rounded()))])
+        }
+        vd.sendDesktopConfig(
+            monitors: mons,
+            canSwitch: allIDs.count > 1,
+            canAdd: virtualMonitors.count < 3,
+            canRemove: !virtualMonitors.isEmpty,
+            fps: targetFps,
+            hevc: targetHevc
+        )
+    }
+
+    private func rebuildSlotsLocked() {
+        for sl in slots {
+            sl.capture.stop()
+            sl.encoder.invalidate()
+        }
+        slots.removeAll()
+        let activeIDs = Self.allActiveDisplayIDs()
+        if !activeIDs.contains(activePrimaryID) {
+            activePrimaryID = CGMainDisplayID()
+        }
+        var targetIDs: [CGDirectDisplayID] = [activePrimaryID]
+        for vm in virtualMonitors where vm.displayID != 0 && !targetIDs.contains(vm.displayID) && targetIDs.count < 4 {
+            targetIDs.append(vm.displayID)
+        }
+        for (idx, did) in targetIDs.enumerated() {
+            let sIdx = UInt8(idx)
+            let enc = VDDesktopEncoder(hevc: targetHevc, fps: targetFps, bitrateBps: targetBitrateBps) { [weak self] data, isKey, tenths, outW, outH in
+                guard let self else { return }
+                self.q.async {
+                    if sIdx == 0 { self.sentFrameCount += 1 }
+                    if self.running, self.lastReportedSizes[idx].map({ $0.0 != outW || $0.1 != outH }) ?? true {
+                        self.lastReportedSizes[idx] = (outW, outH)
+                        self.pushConfigLocked()
+                    }
+                }
+                let ew = UInt16(truncatingIfNeeded: max(128, min(4096, outW)))
+                let eh = UInt16(truncatingIfNeeded: max(128, min(4096, outH)))
+                self.vd.sendDesktopVideo(data, streamIndex: sIdx, isKey: isKey, elapsedTenths: tenths, width: ew, height: eh)
+            }
+            let cap = DesktopCapture()
+            cap.displayID = did
+            cap.setFps(targetFps)
+            cap.onFrame = { pb in enc.encode(pb) }
+            cap.start()
+            slots.append(Slot(displayID: did, capture: cap, encoder: enc))
+        }
+        pushConfigLocked()
+    }
+}
+
+final class VDDesktopInputInjector {
+    private let q = DispatchQueue(label: "vd.input", qos: .userInteractive)
+    private var axChecked = false
+    private var pointerActive = [false, false]
+    private var pointerBtns = [(false, false, false), (false, false, false)]
+    private var mouseBtns = (l: false, m: false, r: false, x1: false, x2: false)
+    private var heldKeys = Set<CGKeyCode>()
+    private var modFlags: CGEventFlags = []
+    private var lastClickAt: UInt64 = 0
+    private var lastClickPos = CGPoint.zero
+    private var clickCount: Int64 = 1
+
+    private static let scanToCG: [UInt16: CGKeyCode] = [
+        0x0001: 0x35, 0x0002: 0x12, 0x0003: 0x13, 0x0004: 0x14, 0x0005: 0x15, 0x0006: 0x17, 0x0007: 0x16, 0x0008: 0x1A,
+        0x0009: 0x1C, 0x000A: 0x19, 0x000B: 0x1D, 0x000C: 0x1B, 0x000D: 0x18, 0x000E: 0x33, 0x000F: 0x30,
+        0x0010: 0x0C, 0x0011: 0x0D, 0x0012: 0x0E, 0x0013: 0x0F, 0x0014: 0x11, 0x0015: 0x10, 0x0016: 0x20, 0x0017: 0x22,
+        0x0018: 0x1F, 0x0019: 0x23, 0x001A: 0x21, 0x001B: 0x1E, 0x001C: 0x24, 0x001D: 0x3B,
+        0x001E: 0x00, 0x001F: 0x01, 0x0020: 0x02, 0x0021: 0x03, 0x0022: 0x05, 0x0023: 0x04, 0x0024: 0x26, 0x0025: 0x28,
+        0x0026: 0x25, 0x0027: 0x29, 0x0028: 0x27, 0x0029: 0x32, 0x002A: 0x38, 0x002B: 0x2A,
+        0x002C: 0x06, 0x002D: 0x07, 0x002E: 0x08, 0x002F: 0x09, 0x0030: 0x0B, 0x0031: 0x2D, 0x0032: 0x2E, 0x0033: 0x2B,
+        0x0034: 0x2F, 0x0035: 0x2C, 0x0036: 0x3C, 0x0037: 0x43, 0x0038: 0x3A, 0x0039: 0x31, 0x003A: 0x39,
+        0x003B: 0x7A, 0x003C: 0x78, 0x003D: 0x63, 0x003E: 0x76, 0x003F: 0x60, 0x0040: 0x61, 0x0041: 0x62, 0x0042: 0x64,
+        0x0043: 0x65, 0x0044: 0x6D, 0x0045: 0x47, 0x0047: 0x59, 0x0048: 0x5B, 0x0049: 0x5C, 0x004A: 0x4E, 0x004B: 0x56,
+        0x004C: 0x57, 0x004D: 0x58, 0x004E: 0x45, 0x004F: 0x53, 0x0050: 0x54, 0x0051: 0x55, 0x0052: 0x52, 0x0053: 0x41,
+        0x0057: 0x67, 0x0058: 0x6F,
+        0xE01C: 0x4C, 0xE01D: 0x3E, 0xE035: 0x4B, 0xE038: 0x3D,
+        0xE047: 0x73, 0xE048: 0x7E, 0xE049: 0x74, 0xE04B: 0x7B, 0xE04D: 0x7C,
+        0xE04F: 0x77, 0xE050: 0x7D, 0xE051: 0x79, 0xE053: 0x75,
+        0xE05B: 0x37, 0xE05C: 0x36
+    ]
+
+    private static func modFlag(for code: CGKeyCode) -> CGEventFlags? {
+        switch code {
+        case 0x38, 0x3C: return .maskShift
+        case 0x3B, 0x3E: return .maskControl
+        case 0x3A, 0x3D: return .maskAlternate
+        case 0x37, 0x36: return .maskCommand
+        default: return nil
+        }
+    }
+
+    private func ensureAX() {
+        guard !axChecked else { return }
+        axChecked = true
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        if !AXIsProcessTrustedWithOptions(opts) {
+            print("[vd-desktop] Accessibility permission required for remote pointer/keyboard input.")
+            toHost(["qvb": "vd", "event": "permission", "permission": "accessibility"])
+        }
+    }
+
+    private static func desktopUnionRect() -> CGRect {
+        var cnt: UInt32 = 0
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        guard CGGetActiveDisplayList(16, &ids, &cnt) == .success, cnt > 0 else { return CGDisplayBounds(CGMainDisplayID()) }
+        var u = CGDisplayBounds(ids[0])
+        for d in ids[1..<Int(cnt)] { u = u.union(CGDisplayBounds(d)) }
+        return u
+    }
+
+    func releaseAll() {
+        q.async {
+            for code in self.heldKeys {
+                CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)?.post(tap: .cghidEventTap)
+            }
+            self.heldKeys.removeAll()
+            self.modFlags = []
+            let loc = CGEvent(source: nil)?.location ?? CGPoint(x: 100, y: 100)
+            if self.pointerBtns[0].0 || self.pointerBtns[1].0 || self.mouseBtns.l {
+                CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: loc, mouseButton: .left)?.post(tap: .cghidEventTap)
+            }
+            if self.pointerBtns[0].1 || self.pointerBtns[1].1 || self.mouseBtns.r {
+                CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp, mouseCursorPosition: loc, mouseButton: .right)?.post(tap: .cghidEventTap)
+            }
+            if self.pointerBtns[0].2 || self.pointerBtns[1].2 || self.mouseBtns.m {
+                CGEvent(mouseEventSource: nil, mouseType: .otherMouseUp, mouseCursorPosition: loc, mouseButton: .center)?.post(tap: .cghidEventTap)
+            }
+            self.pointerActive = [false, false]
+            self.pointerBtns = [(false, false, false), (false, false, false)]
+            self.mouseBtns = (false, false, false, false, false)
+        }
+    }
+
+    func handle(_ jsonData: Data) {
+        q.async {
+            guard let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else { return }
+            self.ensureAX()
+            let union = Self.desktopUnionRect()
+            for (idx, key) in [(0, "p0"), (1, "p1")] {
+                if let arr = obj[key] as? [NSNumber], arr.count >= 7 {
+                    self.applyPointer(idx: idx, arr: arr, union: union)
+                }
+            }
+            if let arr = obj["m"] as? [NSNumber], arr.count >= 10 {
+                self.applyMouse(arr: arr, union: union)
+            }
+            if let karr = obj["k"] as? [[NSNumber]] {
+                self.applyKeys(karr)
+            }
+        }
+    }
+
+    private func clampPoint(_ p: CGPoint, to r: CGRect) -> CGPoint {
+        CGPoint(x: max(r.minX, min(r.maxX - 1, p.x)), y: max(r.minY, min(r.maxY - 1, p.y)))
+    }
+
+    private func postMouseEvent(_ type: CGEventType, pos: CGPoint, button: CGMouseButton, clickState: Int64 = 1, buttonNumber: Int64? = nil) {
+        guard let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pos, mouseButton: button) else { return }
+        if type == .leftMouseDown || type == .leftMouseUp || type == .rightMouseDown || type == .rightMouseUp || type == .otherMouseDown || type == .otherMouseUp {
+            ev.setIntegerValueField(.mouseEventClickState, value: clickState)
+        }
+        if let bn = buttonNumber {
+            ev.setIntegerValueField(.mouseEventButtonNumber, value: bn)
+        }
+        ev.flags = modFlags
+        ev.post(tap: .cghidEventTap)
+    }
+
+    private func applyPointer(idx: Int, arr: [NSNumber], union: CGRect) {
+        let active = arr[0].intValue != 0
+        let left = arr[2].intValue != 0
+        let right = arr[3].intValue != 0
+        let mid = arr[4].intValue != 0
+        let pt = clampPoint(CGPoint(x: arr[5].doubleValue, y: arr[6].doubleValue), to: union)
+        let prev = pointerBtns[idx]
+        if active {
+            if !left && !right && !mid {
+                postMouseEvent(.mouseMoved, pos: pt, button: .left)
+            } else if prev.0 && left {
+                postMouseEvent(.leftMouseDragged, pos: pt, button: .left)
+            } else if prev.1 && right {
+                postMouseEvent(.rightMouseDragged, pos: pt, button: .right)
+            } else if prev.2 && mid {
+                postMouseEvent(.otherMouseDragged, pos: pt, button: .center, buttonNumber: 2)
+            }
+        }
+        if left != prev.0 {
+            if left {
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now &- lastClickAt < 450_000_000 && hypot(pt.x - lastClickPos.x, pt.y - lastClickPos.y) <= 6 {
+                    clickCount = min(clickCount + 1, 3)
+                } else {
+                    clickCount = 1
+                }
+                lastClickAt = now; lastClickPos = pt
+                postMouseEvent(.leftMouseDown, pos: pt, button: .left, clickState: clickCount)
+            } else {
+                postMouseEvent(.leftMouseUp, pos: pt, button: .left, clickState: clickCount)
+            }
+        }
+        if right != prev.1 {
+            postMouseEvent(right ? .rightMouseDown : .rightMouseUp, pos: pt, button: .right)
+        }
+        if mid != prev.2 {
+            postMouseEvent(mid ? .otherMouseDown : .otherMouseUp, pos: pt, button: .center, buttonNumber: 2)
+        }
+        pointerActive[idx] = active
+        pointerBtns[idx] = (left, right, mid)
+    }
+
+    private func applyMouse(arr: [NSNumber], union: CGRect) {
+        let active = arr[0].intValue != 0
+        let l = arr[1].intValue != 0, m = arr[2].intValue != 0, r = arr[3].intValue != 0
+        let x1 = arr[4].intValue != 0, x2 = arr[5].intValue != 0
+        let dx = arr[6].doubleValue, dy = arr[7].doubleValue
+        let sx = arr[8].intValue, sy = arr[9].intValue
+
+        var pos = CGEvent(source: nil)?.location ?? CGPoint(x: union.midX, y: union.midY)
+        if active && (dx != 0 || dy != 0) {
+            pos = clampPoint(CGPoint(x: pos.x + dx, y: pos.y + dy), to: union)
+            if l { postMouseEvent(.leftMouseDragged, pos: pos, button: .left) }
+            else if r { postMouseEvent(.rightMouseDragged, pos: pos, button: .right) }
+            else if m { postMouseEvent(.otherMouseDragged, pos: pos, button: .center, buttonNumber: 2) }
+            else { postMouseEvent(.mouseMoved, pos: pos, button: .left) }
+        }
+        if l != mouseBtns.l { postMouseEvent(l ? .leftMouseDown : .leftMouseUp, pos: pos, button: .left) }
+        if m != mouseBtns.m { postMouseEvent(m ? .otherMouseDown : .otherMouseUp, pos: pos, button: .center, buttonNumber: 2) }
+        if r != mouseBtns.r { postMouseEvent(r ? .rightMouseDown : .rightMouseUp, pos: pos, button: .right) }
+        if x1 != mouseBtns.x1 { postMouseEvent(x1 ? .otherMouseDown : .otherMouseUp, pos: pos, button: .center, buttonNumber: 3) }
+        if x2 != mouseBtns.x2 { postMouseEvent(x2 ? .otherMouseDown : .otherMouseUp, pos: pos, button: .center, buttonNumber: 4) }
+        mouseBtns = (l, m, r, x1, x2)
+        if active && (sy != 0 || sx != 0) {
+            CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
+                    wheel1: Int32(sy * 3), wheel2: Int32(sx * 3), wheel3: 0)?.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func applyKeys(_ entries: [[NSNumber]]) {
+        var nextDown = Set<CGKeyCode>()
+        var pressedTaps = Set<CGKeyCode>()
+        for e in entries where e.count >= 2 {
+            let scan = UInt16(truncatingIfNeeded: e[0].intValue)
+            let state = UInt8(truncatingIfNeeded: e[1].intValue)
+            guard let code = Self.scanToCG[scan] else { continue }
+            if (state & 1) != 0 {
+                nextDown.insert(code)
+            } else if (state & 2) != 0 {
+                pressedTaps.insert(code)
+            }
+        }
+        for code in heldKeys where !nextDown.contains(code) {
+            if let f = Self.modFlag(for: code) { modFlags.remove(f) }
+            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) {
+                ev.flags = modFlags
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+        for code in nextDown where !heldKeys.contains(code) {
+            if let f = Self.modFlag(for: code) { modFlags.insert(f) }
+            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true) {
+                ev.flags = modFlags
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+        for code in pressedTaps where !nextDown.contains(code) && !heldKeys.contains(code) {
+            if let d = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true) {
+                d.flags = modFlags
+                d.post(tap: .cghidEventTap)
+            }
+            if let u = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) {
+                u.flags = modFlags
+                u.post(tap: .cghidEventTap)
+            }
+        }
+        heldKeys = nextDown
+    }
+}
+
 let native = NativeLink(shared: shared)
 let alvr = ALVRLink()
 let vd = VDLink()
 let vdEncoder = VDEyePairEncoder(vd: vd)
+let vdDesktopInput = VDDesktopInputInjector()
+vdInputSink = { vdDesktopInput.handle($0) }
+let vdDesktopStreamer: AnyObject? = {
+    if #available(macOS 13.0, *) { return VDDesktopStreamer(vd: vd) }
+    return nil
+}()
+let vdStateLock = NSLock()
+var vdUserPinnedDesktop = false
+var vdActiveGameAppId: UInt64 = 0
+var vdWasGameRunning = false
+
+func loadVDGamesList(running: Bool, activeAppId: UInt64) -> [[String: Any]] {
+    var out: [[String: Any]] = []
+    let dataPath = (env["QVB_DATA"] ?? "") + "/obelisk-games.json"
+    if let data = try? Data(contentsOf: URL(fileURLWithPath: dataPath)),
+       let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+        for item in arr {
+            guard (item["vr"] as? Bool) ?? true,
+                  let idStr = item["id"] as? String,
+                  idStr.hasPrefix("steam:"),
+                  let appId = UInt64(idStr.dropFirst(6)),
+                  appId > 0 else { continue }
+            let isRun = running && (activeAppId == 0 || activeAppId == appId)
+            out.append(["platform": 1, "appId": appId, "running": isRun])
+        }
+    }
+    if out.isEmpty {
+        out.append(["platform": 1, "appId": 438100, "running": running])
+    }
+    return out
+}
+
+@Sendable func startVDDesktopIfAvailable() {
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer {
+        ds.start(hevc: vd.negotiatedHevc)
+    }
+}
+
+@Sendable func stopVDDesktopIfAvailable() {
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer {
+        ds.stop()
+    }
+}
+
 encoder.vdEncoder = vdEncoder
 Link.mirror = {
     native.send($0)
@@ -14092,9 +14983,9 @@ Link.mirror = {
 }
 Link.videoSink = { annexB, poseId, isKey, isLtrRefresh, ltrToken, elapsed in
     if alvr.isConnected { alvr.sendVideo(annexB, poseId: poseId, isKey: isKey) }
-    if vd.isConnected && vdEncoder == nil { vd.sendVideo(annexB, poseId: poseId, isKey: isKey, elapsedTenths: elapsed) }
+    if vd.isConnected && vd.isVRMode && vdEncoder == nil { vd.sendVideo(annexB, poseId: poseId, isKey: isKey, elapsedTenths: elapsed) }
     let sentQuest = native.isConnected ? native.sendVideoUDP(annexB, poseId: poseId, isKey: isKey, isLtrRefresh: isLtrRefresh, ltrToken: ltrToken, elapsedTenths: elapsed) : false
-    return sentQuest || alvr.isConnected || (vd.isConnected && vdEncoder == nil)
+    return sentQuest || alvr.isConnected || (vd.isConnected && vd.isVRMode && vdEncoder == nil)
 }
 alvr.onConnect = {
     AdaptiveRelease.shared.reset()
@@ -14108,15 +14999,34 @@ HostFrameGen.shared?.onModeChange = { fgMode in
     if fgMode == 0 || fgMode == 3 { game.halfRate = false }
 }
 vd.onConnect = {
-    Foveator.vdFoveationActive = !native.isConnected
-    AdaptiveRelease.shared.reset()
+    let gameRunning = shared.gameActive || game.hasConnectedClients
+    vdStateLock.lock()
+    vdUserPinnedDesktop = false
+    vdWasGameRunning = gameRunning
+    let activeApp = vdActiveGameAppId
+    vdStateLock.unlock()
+    vd.sendGamesList(loadVDGamesList(running: gameRunning, activeAppId: activeApp))
     if HostFrameGen.shared?.isEnabled == true {
         vd.setSpacewarpMode("off")
     } else {
         vd.resendSpacewarpMode()
     }
-    vdEncoder?.updateNegotiatedCodec(hevc: vd.negotiatedHevc)
-    vdEncoder?.requestRecovery()
+    if gameRunning {
+        stopVDDesktopIfAvailable()
+        Foveator.vdFoveationActive = !native.isConnected
+        vd.sendSetSource("vr")
+        vdEncoder?.updateNegotiatedCodec(hevc: vd.negotiatedHevc)
+        vdEncoder?.requestRecovery()
+    } else if vd.isVRMode {
+        stopVDDesktopIfAvailable()
+        Foveator.vdFoveationActive = !native.isConnected
+        vdEncoder?.updateNegotiatedCodec(hevc: vd.negotiatedHevc)
+        vdEncoder?.requestRecovery()
+    } else {
+        Foveator.vdFoveationActive = false
+        startVDDesktopIfAvailable()
+    }
+    AdaptiveRelease.shared.reset()
     if native.isConnected || alvr.isConnected || link.isConnected {
         encoder.requestRecovery(preferLtr: false)
     }
@@ -14124,11 +15034,110 @@ vd.onConnect = {
 vd.onDisconnect = {
     Foveator.vdFoveationActive = false
     vdEncoder?.clearTextureCaches()
+    vdDesktopInput.releaseAll()
+    stopVDDesktopIfAvailable()
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer {
+        ds.destroyAllVirtualMonitors()
+    }
+    vdStateLock.lock()
+    vdUserPinnedDesktop = false
+    vdStateLock.unlock()
 }
 vd.onRequestIDR = {
     vdEncoder?.requestRecovery()
     if native.isConnected || alvr.isConnected || link.isConnected {
         encoder.requestRecovery(preferLtr: false)
+    }
+}
+vd.onRequestDesktopIDR = {
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer {
+        ds.requestIDR()
+    }
+}
+vd.onSourceChange = { mode in
+    if mode == "vr" {
+        vdDesktopInput.releaseAll()
+        stopVDDesktopIfAvailable()
+        Foveator.vdFoveationActive = !native.isConnected
+        vdEncoder?.updateNegotiatedCodec(hevc: vd.negotiatedHevc)
+        vdEncoder?.requestRecovery()
+        if game.hasConnectedClients {
+            game.sendLine(Data("{\"resetimg\":1}".utf8))
+            shared.requestKey()
+        }
+    } else {
+        Foveator.vdFoveationActive = false
+        startVDDesktopIfAvailable()
+        if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer {
+            ds.requestIDR()
+        }
+    }
+}
+vd.onDesktopPrefs = { fps, mbps, _ in
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer {
+        ds.updatePrefs(fps: fps, bitrateMbps: mbps, hevc: vd.negotiatedHevc)
+    }
+}
+vd.onSwitchMonitor = {
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer {
+        ds.switchMonitor()
+    }
+}
+vd.onAddMonitor = {
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer {
+        ds.addMonitor()
+    }
+}
+vd.onRemoveMonitor = {
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer {
+        ds.removeMonitor()
+    }
+}
+vd.onShowDesktop = {
+    vdStateLock.lock()
+    vdUserPinnedDesktop = true
+    vdStateLock.unlock()
+}
+vd.onLaunchSteamVR = {
+    vdStateLock.lock()
+    vdUserPinnedDesktop = false
+    vdStateLock.unlock()
+}
+vd.onExitSteamVR = {
+    vdStateLock.lock()
+    vdUserPinnedDesktop = false
+    vdStateLock.unlock()
+    if shared.gameActive || game.hasConnectedClients {
+        toHost(["qvb": "obelisk_quit"])
+    }
+}
+vd.onLaunchGame = { appId in
+    vdStateLock.lock()
+    vdUserPinnedDesktop = false
+    vdActiveGameAppId = appId
+    vdStateLock.unlock()
+    toHost(["qvb": "obelisk_launch", "id": "steam:\(appId)"])
+}
+vd.onExitGame = { _ in
+    vdStateLock.lock()
+    vdUserPinnedDesktop = false
+    vdStateLock.unlock()
+    toHost(["qvb": "obelisk_quit"])
+}
+game.onClientChange = { active in
+    vdStateLock.lock()
+    vdWasGameRunning = active
+    let pinned = vdUserPinnedDesktop
+    let activeApp = vdActiveGameAppId
+    if !active { vdUserPinnedDesktop = false; vdActiveGameAppId = 0 }
+    vdStateLock.unlock()
+    if vd.isConnected {
+        vd.sendGamesList(loadVDGamesList(running: active, activeAppId: activeApp))
+        if active && vd.isDesktopMode && !pinned {
+            vd.sendSetSource("vr")
+        } else if !active && vd.isVRMode {
+            vd.sendSetSource("desktop")
+        }
     }
 }
 native.onUdpAck = { tok, reqRec in
@@ -14158,6 +15167,7 @@ if #available(macOS 14.2, *), let a = audioTap as? AudioTap {
     a.gameActive = { shared.gameActive }
     a.questConnected = { native.isConnected || alvr.isConnected || vd.isConnected }
     a.deskActive = { native.isConnected && (renderer.lobby?.mode2D == true || renderer.lobby?.uiInHeadset == true) }
+    a.vdDesktopAudio = { vd.isConnected && vd.isDesktopMode && !native.isConnected }
 }
 native.onDisconnect = { renderQueue.async { renderer.lobby?.stopWindows(); renderer.lobby?.stopMonitor() } }
 native.onDeskDrop = { p in
@@ -14177,7 +15187,12 @@ vd.start(handler: { handleQuestMessage($0) })
 let micQueue = DispatchQueue(label: "mic.estado")
 var micSent: Bool? = nil
 native.onConnect = { [prev = native.onConnect] in AdaptiveRelease.shared.reset(); prev?(); micQueue.async { micSent = nil } }
-atexit { alvr.stop(); vd.stop(); VRRecorder.shared.stopSync(); MicOut.shared.restoreDefaultInput() }
+atexit {
+    stopVDDesktopIfAvailable()
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer { ds.destroyAllVirtualMonitors() }
+    vdDesktopInput.releaseAll()
+    alvr.stop(); vd.stop(); VRRecorder.shared.stopSync(); MicOut.shared.restoreDefaultInput()
+}
 signal(SIGTERM, SIG_IGN)
 signal(SIGINT, SIG_IGN)
 let shutdownQueue = DispatchQueue(label: "vr.shutdown", qos: .userInitiated)
@@ -14186,6 +15201,9 @@ let handleShutdownSignal: @Sendable () -> Void = {
     guard !shuttingDown else { return }
     shuttingDown = true
     MicOut.shared.restoreDefaultInput()
+    stopVDDesktopIfAvailable()
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer { ds.destroyAllVirtualMonitors() }
+    vdDesktopInput.releaseAll()
     alvr.stop()
     vd.stop()
     VRRecorder.shared.stopSync()
@@ -14209,7 +15227,25 @@ micTimer.setEventHandler {
     }
     alvr.pollCommandFile()
     vd.pollCommandFile()
-    Foveator.vdFoveationActive = vd.isConnected && !native.isConnected
+    Foveator.vdFoveationActive = vd.isConnected && vd.isVRMode && !native.isConnected
+    let gameNow = shared.gameActive || game.hasConnectedClients
+    vdStateLock.lock()
+    let prevGame = vdWasGameRunning
+    if gameNow != prevGame {
+        vdWasGameRunning = gameNow
+        if !gameNow { vdUserPinnedDesktop = false; vdActiveGameAppId = 0 }
+    }
+    let pinnedNow = vdUserPinnedDesktop
+    let activeAppNow = vdActiveGameAppId
+    vdStateLock.unlock()
+    if gameNow != prevGame && vd.isConnected {
+        vd.sendGamesList(loadVDGamesList(running: gameNow, activeAppId: activeAppNow))
+        if gameNow && vd.isDesktopMode && !pinnedNow {
+            vd.sendSetSource("vr")
+        } else if !gameNow && vd.isVRMode {
+            vd.sendSetSource("desktop")
+        }
+    }
     let in2D = renderer.lobby?.mode2D == true
     let anyHeadset = native.isConnected || alvr.isConnected || vd.isConnected
     let wantGameMic = MicOut.isEnabled && anyHeadset && shared.gameActive && !in2D
@@ -14258,6 +15294,7 @@ let timer = DispatchSource.makeTimerSource(flags: .strict, queue: renderQueue)
 timer.schedule(deadline: .now(), repeating: .nanoseconds(1_000_000_000 / FPS), leeway: .microseconds(500))
 timer.setEventHandler {
     guard link.isConnected || native.isConnected || alvr.isConnected || vd.isConnected else { return }
+    if vd.isConnected && vd.isDesktopMode && !native.isConnected && !alvr.isConnected && !link.isConnected { return }
     // Ventana 2D del Quest: no hay visor que dibujar, solo la lista y el escritorio
     if native.isConnected, let l = renderer.lobby, l.mode2D || l.uiInHeadset {
         l.tick2D(gameActive: shared.gameActive)

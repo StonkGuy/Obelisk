@@ -47,6 +47,7 @@ enum class Msg : uint8_t
 	restart_stream = 23,
 	force_key_frame = 24,
 	switch_monitor = 25,
+	toggle_dictation = 26,
 	launch_steamvr = 27,
 	exit_steamvr = 28,
 	recenter = 29,
@@ -57,6 +58,11 @@ enum class Msg : uint8_t
 	launch_game = 34,
 	exit_game = 35,
 	game_exited = 36,
+	show_desktop = 40,
+	dispose_gamepad_emulation = 41,
+	add_monitor = 42,
+	remove_monitor = 43,
+	set_monitor_portrait = 44,
 	exit = 71,
 	enable_vr_passthrough = 72,
 	disable_vr_passthrough = 73,
@@ -67,9 +73,26 @@ enum class Msg : uint8_t
 	toggle_foveated_streaming = 79,
 	disconnect = 81,
 	request_cursor = 82,
+	cursor = 83,
 	wake_up_computer = 90,
 	computer_awaken = 91,
 	log = 100,
+};
+
+enum KeyStateFlags : uint8_t
+{
+	key_none = 0,
+	key_down = 1,
+	key_pressed = 2,
+};
+
+enum class ActiveRuntime : int32_t
+{
+	oculus = 0,
+	steamvr = 1,
+	vdxr = 2,
+	opencomposite = 3,
+	steamxr = 4,
 };
 
 enum class GamePlatform : uint8_t
@@ -91,17 +114,32 @@ inline constexpr const char * key_foveated = "FoveatedStreaming";
 inline constexpr const char * key_features = "Features";
 inline constexpr const char * key_measured_bandwidth = "MeasuredBandwidth";
 inline constexpr const char * key_refresh_rate = "RefreshRate";
+inline constexpr const char * key_desktop_framerate = "DesktopFramerate";
+inline constexpr const char * key_desktop_bitrate = "DesktopBitrate";
+inline constexpr const char * key_resolution = "Resolution";
+inline constexpr const char * key_is_portrait = "IsPortrait";
 // User settings (headset-owned)
 inline constexpr const char * key_framerate = "VRFramerate";
 inline constexpr const char * key_quality = "VRGraphicsQuality";
 inline constexpr const char * key_mic_passthrough = "MicPassthrough";
+inline constexpr const char * key_desktop_bitrate_limit = "DesktopBitrateLimit";
+inline constexpr const char * key_vr_bitrate_limit = "VRBitrateLimit";
+inline constexpr const char * key_use_optimal_resolution = "UseOptimalResolution";
+inline constexpr const char * key_extra_display = "ExtraDisplay";
 // Streamer settings (ours)
 inline constexpr const char * key_has_vr = "HasVR";
 inline constexpr const char * key_streaming_source = "StreamingSource";
 inline constexpr const char * key_active_codec = "ActiveCodec";
 inline constexpr const char * key_allow_extrapolation = "AllowMotionExtrapolation";
 inline constexpr const char * key_auto_bitrate = "AutoAdjustBitrate";
+inline constexpr const char * key_can_switch_monitor = "CanSwitchMonitor";
 inline constexpr const char * key_can_launch_steamvr = "CanLaunchSteamVR";
+inline constexpr const char * key_active_runtime = "ActiveRuntime";
+inline constexpr const char * key_adapter_name = "AdapterName";
+inline constexpr const char * key_adapter_is_amd = "AdapterIsAMD";
+inline constexpr const char * key_input_language = "InputLanguage";
+inline constexpr const char * key_can_add_monitor = "CanAddMonitor";
+inline constexpr const char * key_can_remove_monitor = "CanRemoveMonitor";
 
 enum class HmdType : int32_t
 {

@@ -378,6 +378,16 @@ size_t send_video_frame(Channel & c, const FrameMetadata & md, std::span<const u
 	return 1 + sizeof md + eye0.size() + 1 + sizeof sh + eye1.size();
 }
 
+size_t send_video_slice(Channel & c, const SliceHeader & sh, std::span<const uint8_t> data)
+{
+	static constexpr uint8_t slice_tag = tag_slice;
+	std::span<const uint8_t> slice[] = {{&slice_tag, 1}, bytes_of(sh), data};
+	Channel::Parts messages[] = {slice};
+	if (not c.send_messages(messages))
+		return 0;
+	return 1 + sizeof sh + data.size();
+}
+
 void tune_socket(int fd, bool keepalive, int service_type)
 {
 	int one = 1;

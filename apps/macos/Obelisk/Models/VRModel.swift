@@ -380,6 +380,8 @@ struct VRVDStatusEvent: Sendable {
     let displayName: String?
     let ip: String?
     let codec: String?
+    let source: String?
+    let permission: String?
     let encrypted: Bool?
     let pairing: Bool?
     let message: String?
@@ -919,6 +921,8 @@ private final class VRNetworkBridge: @unchecked Sendable {
                             displayName: obj["displayName"] as? String,
                             ip: obj["ip"] as? String,
                             codec: obj["codec"] as? String,
+                            source: (obj["source"] as? String) ?? (obj["mode"] as? String),
+                            permission: obj["permission"] as? String,
                             encrypted: obj["encrypted"] as? Bool,
                             pairing: obj["pairing"] as? Bool,
                             message: obj["message"] as? String,
@@ -1551,6 +1555,8 @@ final class VRModel {
                 vdDisplayName = ""
                 vdPeerIP = ""
                 vdCodec = ""
+                vdSourceMode = ""
+                vdPermissionHint = nil
                 vdPairing = false
                 vdError = nil
                 vdPendingPair = false
@@ -1563,6 +1569,8 @@ final class VRModel {
     var vdDisplayName = ""
     var vdPeerIP = ""
     var vdCodec = ""
+    var vdSourceMode = ""
+    var vdPermissionHint: String?
     var vdEncrypted = true
     var vdPairing = false
     var vdError: String?
@@ -2278,6 +2286,8 @@ final class VRModel {
                 self.vdDisplayName = ""
                 self.vdPeerIP = ""
                 self.vdCodec = ""
+                self.vdSourceMode = ""
+                self.vdPermissionHint = nil
                 self.vdPairing = false
                 self.vdError = nil
                 self.liveWiFiQuestDevice = nil
@@ -3352,6 +3362,10 @@ final class VRModel {
         writeVDCommand(["type": "disconnect"])
     }
 
+    func vdSwitchSource(_ mode: String) {
+        writeVDCommand(["type": "set_source", "mode": mode == "vr" ? "vr" : "desktop"])
+    }
+
     private func writeVDCommand(_ obj: [String: Any]) {
         guard !AppIdentity.isTestHost else { return }
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
@@ -3888,13 +3902,32 @@ final class VRModel {
                         self.vdDisplayName = ev.displayName ?? "Virtual Desktop Headset"
                         self.vdPeerIP = ev.ip ?? ""
                         self.vdCodec = ev.codec ?? ""
+                        self.vdSourceMode = ev.source ?? "desktop"
+                        self.vdPermissionHint = nil
                         if let enc = ev.encrypted { self.vdEncrypted = enc }
                         self.vdPairing = false
                         self.vdError = nil
                         let codecLabel = self.vdCodec.isEmpty ? self.codec.rawValue.uppercased() : self.vdCodec.uppercased()
-                        self.appendLog("[vd] Connected: \(self.vdDisplayName) (\(self.vdPeerIP)) · \(codecLabel)")
+                        let modeLabel = self.vdSourceMode == "vr" ? "VR" : "Desktop"
+                        self.appendLog("[vd] Connected: \(self.vdDisplayName) (\(self.vdPeerIP)) · \(codecLabel) · \(modeLabel) mode")
+                    case "source":
+                        if let src = ev.source, !src.isEmpty {
+                            self.vdSourceMode = src
+                            self.appendLog("[vd] Streaming mode -> \(src == "vr" ? "VR" : "Desktop")")
+                        }
+                    case "permission":
+                        if ev.permission == "screen_recording" {
+                            self.vdPermissionHint = "Grant Screen Recording access in System Settings > Privacy & Security > Screen & System Audio Recording so Obelisk can stream your macOS desktop."
+                        } else if ev.permission == "accessibility" {
+                            self.vdPermissionHint = "Grant Accessibility access in System Settings > Privacy & Security > Accessibility so Quest pointer and keyboard input control macOS."
+                        }
+                        if let hint = self.vdPermissionHint {
+                            self.appendLog("[vd] \(hint)")
+                        }
                     case "disconnected":
                         self.vdConnected = false
+                        self.vdSourceMode = ""
+                        self.vdPermissionHint = nil
                         if !self.questConnected {
                             self.statsLine = ""
                         }
@@ -3906,6 +3939,9 @@ final class VRModel {
                             self.appendLog("[vd] Error: \(msg)")
                         }
                     case "stats":
+                        if let src = ev.source, !src.isEmpty {
+                            self.vdSourceMode = src
+                        }
                         if self.vdConnected && !self.questConnected {
                             let codecLabel = (ev.codec ?? (self.vdCodec.isEmpty ? self.codec.rawValue : self.vdCodec)).uppercased()
                             let streams = ev.streams ?? 2
@@ -3913,10 +3949,17 @@ final class VRModel {
                             let trkHz = Int((ev.trackingHz ?? 0).rounded())
                             let avgMs = ev.sendMsAvg ?? 0
                             let dropped = ev.dropped ?? 0
-                            self.statsLine = String(
-                                format: "VD %@ %dx · %d poses/s · %.1f Mbps · send %.1f ms · %d drop",
-                                codecLabel, streams, trkHz, mbps, avgMs, dropped
-                            )
+                            if self.vdSourceMode == "desktop" {
+                                self.statsLine = String(
+                                    format: "VD Desktop %@ %dx · %.1f Mbps · send %.1f ms · %d drop",
+                                    codecLabel, streams, mbps, avgMs, dropped
+                                )
+                            } else {
+                                self.statsLine = String(
+                                    format: "VD VR %@ %dx · %d poses/s · %.1f Mbps · send %.1f ms · %d drop",
+                                    codecLabel, streams, trkHz, mbps, avgMs, dropped
+                                )
+                            }
                             self.audioOK = (ev.audioPkts ?? 0) > 0 && (ev.audioDrops ?? 0) == 0
                         }
                     default:

@@ -99,6 +99,33 @@ struct ControllerState
 	uint8_t trigger[2]{}, grip[2]{};
 	int16_t thumb_x[2]{}, thumb_y[2]{};
 };
+struct PointerState
+{
+	bool active = false, overlay_active = false, left_down = false, right_down = false, middle_down = false;
+	int16_t x = 0, y = 0;
+	bool operator==(const PointerState &) const = default;
+};
+struct KeyInput
+{
+	uint16_t scan_code = 0;
+	uint8_t state = 0;
+	bool operator==(const KeyInput &) const = default;
+};
+struct MouseState
+{
+	bool active = false, left = false, middle = false, right = false, x1 = false, x2 = false;
+	float x = 0, y = 0;
+	int8_t scroll_x = 0, scroll_y = 0;
+	bool operator==(const MouseState &) const = default;
+};
+struct DesktopInputState
+{
+	std::array<PointerState, 2> pointer{};
+	std::array<KeyInput, 8> keys{};
+	MouseState mouse{};
+	uint8_t lock_states = 0;
+	bool operator==(const DesktopInputState &) const = default;
+};
 struct HeadPose
 {
 	Quat orientation;
@@ -122,6 +149,7 @@ struct TrackingSample
 {
 	int32_t frame_index = 0;
 	float latency_s = 0, floor_height = 0;
+	DesktopInputState desktop;
 	ControllerState input;
 	uint8_t lock_states = 0;
 	HeadPose head;
@@ -131,9 +159,15 @@ struct TrackingSample
 
 namespace fd_off
 {
-inline constexpr size_t frame_index = 0, latency = 4, floor_height = 8, controller = 94, gamepad_model = 112,
+inline constexpr size_t frame_index = 0, latency = 4, floor_height = 8, left_pointer = 12, right_pointer = 22,
+                        keyboard = 32, mouse = 60, gamepad = 80, controller = 94, gamepad_model = 112,
                         lock_states = 116, head = 120, left_controller = 176, right_controller = 244;
-}
+static_assert(left_pointer + 10 == right_pointer);
+static_assert(right_pointer + 10 == keyboard);
+static_assert(keyboard + 28 == mouse);
+static_assert(mouse + 20 == gamepad);
+static_assert(gamepad + 14 == controller);
+} // namespace fd_off
 
 std::optional<TrackingSample> decode_tracking(std::span<const uint8_t> raw);
 std::vector<uint8_t> encode_tracking(const TrackingSample &, size_t size = frame_data_base);
@@ -200,9 +234,16 @@ std::optional<std::vector<GameEntry>> parse_games(std::span<const uint8_t>);
 std::optional<GameEntry> parse_game_id(std::span<const uint8_t>);
 std::vector<uint8_t> game_id_payload(GamePlatform, uint64_t);
 std::string setting_changed_payload(const std::string & name, const std::string & json_value);
+struct MonitorFormat
+{
+	Size2 frame_size{1920, 1080};
+	Rect bounds{0, 0, 1920, 1080};
+};
+VideoFormat make_desktop_video_format(VideoCodec codec, int32_t fps, std::span<const MonitorFormat> monitors);
 std::vector<uint8_t> video_format_message(const VideoFormat &);
 std::vector<uint8_t> frame_message(const FrameMetadata &, std::span<const uint8_t> data);
 std::vector<uint8_t> slice_message(const SliceHeader &, std::span<const uint8_t> data);
+bool build_desktop_input_json(const DesktopInputState & cur, const DesktopInputState & prev, std::string & scratch);
 struct FovRad
 {
 	float left = -0.85f, right = 0.85f, up = 0.85f, down = -0.85f;

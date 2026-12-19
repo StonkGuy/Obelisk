@@ -65,7 +65,9 @@ private:
 };
 
 struct FrameMetadata;
+struct SliceHeader;
 size_t send_video_frame(Channel &, const FrameMetadata & md, std::span<const uint8_t> eye0, std::span<const uint8_t> eye1);
+size_t send_video_slice(Channel &, const SliceHeader & sh, std::span<const uint8_t> data);
 
 int listen_tcp(uint16_t port, uint16_t & bound_port);
 int bind_udp(uint16_t port, uint16_t & bound_port);
