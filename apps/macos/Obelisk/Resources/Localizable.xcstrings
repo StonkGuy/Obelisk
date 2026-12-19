@@ -47500,49 +47500,49 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Weniger Bilder pro Sekunde schonen Akku und Temperatur. Das Limit wird an die Bildwiederholrate des Bildschirms angepasst."
+            "value" : "Begrenzt die Desktop-Bildrate für mehr Akku und weniger Wärme (an die Bildschirmfrequenz angepasst). Wähle Aus für unbegrenzte FPS ohne Frame-Generierung."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Fewer frames save battery and keep the Mac cooler. The limit is fitted to the display's refresh rate."
+            "value" : "Caps desktop frame rate to save battery and reduce heat (fitted to your display's refresh rate). Choose Off for uncapped FPS when Frame Generation is off."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Menos fotogramas ahorran batería y mantienen el Mac más fresco. El límite se ajusta a la frecuencia de la pantalla."
+            "value" : "Limita la tasa de cuadros en escritorio para ahorrar batería y reducir el calor (ajustada a los Hz de la pantalla). Elige Desactivado para FPS sin límite sin Frame Generation."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Moins d'images par seconde économisent la batterie et gardent le Mac plus frais. La limite s'adapte à la fréquence de l'écran."
+            "value" : "Limite les images par seconde sur le bureau pour préserver la batterie et limiter la chauffe (adaptée au rafraîchissement). Choisissez Désactivé pour des FPS illimités sans génération d'images."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Meno fotogrammi risparmiano batteria e tengono il Mac più fresco. Il limite si adatta alla frequenza dello schermo."
+            "value" : "Limita il frame rate su desktop per risparmiare batteria e calore (adattato alla frequenza dello schermo). Scegli Off per FPS illimitati senza Frame Generation."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "フレーム数を抑えるとバッテリーが長持ちし、Mac の発熱も減ります。上限はディスプレイのリフレッシュレートに合わせて調整されます。"
+            "value" : "デスクトップのフレームレートを制限してバッテリーと発熱を抑えます（画面のリフレッシュレートに調整）。フレーム生成オフで無制限 FPS にするにはオフを選択してください。"
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Menos quadros economizam bateria e deixam o Mac mais frio. O limite se ajusta à taxa de atualização da tela."
+            "value" : "Limita a taxa de quadros na área de trabalho para economizar bateria e reduzir aquecimento (ajustada aos Hz da tela). Escolha Desativado para FPS livres sem Geração de Quadros."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "减少帧数可以省电，并让 Mac 更凉爽。上限会根据显示器的刷新率调整。"
+            "value" : "限制桌面帧率以节省电量并降低发热（会匹配显示器刷新率）。关闭帧生成时选择“关闭”即可不限帧率。"
           }
         }
       }
@@ -70282,49 +70282,49 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Quest-Frame-Generierung"
+            "value" : "Frame-Generierung & SpaceWarp"
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Quest Frame Generation"
+            "value" : "Frame Generation & SpaceWarp"
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Generación de cuadros en Quest"
+            "value" : "Generación de cuadros y SpaceWarp"
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Génération d'images Quest"
+            "value" : "Génération d'images et SpaceWarp"
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Generazione fotogrammi Quest"
+            "value" : "Generazione fotogrammi e SpaceWarp"
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Quest フレーム生成"
+            "value" : "フレーム生成と SpaceWarp"
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Geração de quadros no Quest"
+            "value" : "Geração de quadros e SpaceWarp"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Quest 帧生成"
+            "value" : "帧生成与 SpaceWarp"
           }
         }
       }
@@ -70971,49 +70971,49 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Spiele OpenXR-, OpenComposite- und SteamVR-Spiele auf Apple Silicon und streame sie an dein Meta Quest."
+            "value" : "Spiele OpenXR-, OpenComposite- und SteamVR-Spiele auf Apple Silicon und streame über VRmin, Virtual Desktop oder ALVR."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Run OpenXR, OpenComposite, and SteamVR games natively on Apple Silicon and stream to your Meta Quest."
+            "value" : "Run OpenXR, OpenComposite, and SteamVR games natively on Apple Silicon and stream via VRmin, Virtual Desktop, or ALVR."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ejecuta juegos de OpenXR, OpenComposite y SteamVR en Apple Silicon y transmítelos a tu Meta Quest."
+            "value" : "Ejecuta juegos OpenXR, OpenComposite y SteamVR en Apple Silicon y transmítelos mediante VRmin, Virtual Desktop o ALVR."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Lancez vos jeux OpenXR, OpenComposite et SteamVR sur Apple Silicon et diffusez-les sur Meta Quest."
+            "value" : "Lancez vos jeux OpenXR, OpenComposite et SteamVR sur Apple Silicon et diffusez via VRmin, Virtual Desktop ou ALVR."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Esegui giochi OpenXR, OpenComposite e SteamVR su Apple Silicon e trasmettili al tuo Meta Quest."
+            "value" : "Esegui giochi OpenXR, OpenComposite e SteamVR su Apple Silicon e trasmettili tramite VRmin, Virtual Desktop o ALVR."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Apple Silicon上でOpenXR・OpenComposite・SteamVRゲームを実行し、Meta Questへ配信します。"
+            "value" : "Apple Silicon 上で OpenXR・OpenComposite・SteamVR ゲームを実行し、VRmin・Virtual Desktop・ALVR で配信します。"
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Execute jogos OpenXR, OpenComposite e SteamVR no Apple Silicon e transmita para seu Meta Quest."
+            "value" : "Execute jogos OpenXR, OpenComposite e SteamVR no Apple Silicon e transmita via VRmin, Virtual Desktop ou ALVR."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在 Apple Silicon 上运行 OpenXR、OpenComposite 与 SteamVR 游戏并串流至 Meta Quest。"
+            "value" : "在 Apple Silicon 上原生运行 OpenXR、OpenComposite 与 SteamVR 游戏，并通过 VRmin、Virtual Desktop 或 ALVR 串流。"
           }
         }
       }
@@ -73813,6 +73813,430 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "安装"
+          }
+        }
+      }
+    },
+    "ui.vr.framegen.off_detail" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sendet jedes Bild nativ ohne Frame-Generierung oder SpaceWarp (geringste Latenz; deaktiviert auch Virtual Desktop SSW)."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sends every frame natively with frame generation and SpaceWarp off (lowest latency; also disables Virtual Desktop SSW)."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envía cada cuadro de forma nativa sin generación de cuadros ni SpaceWarp (menor latencia; también desactiva Virtual Desktop SSW)."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envoie chaque image nativement sans génération d'images ni SpaceWarp (latence minimale ; désactive aussi Virtual Desktop SSW)."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invia ogni fotogramma in modo nativo senza generazione fotogrammi né SpaceWarp (latenza minima; disattiva anche Virtual Desktop SSW)."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "フレーム生成や SpaceWarp を使わずに全フレームをネイティブ送信します（最小遅延。Virtual Desktop の SSW も無効化）。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envia cada quadro nativamente sem geração de quadros nem SpaceWarp (menor latência; também desativa o Virtual Desktop SSW)."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭帧生成与 SpaceWarp，原生发送每一帧（延迟最低；同时禁用 Virtual Desktop SSW）。"
+          }
+        }
+      }
+    },
+    "ui.vr.framegen.auto_fill_detail" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Headset füllt verlorene Bilder automatisch (VRmin Auto Fill oder Virtual Desktop Auto SSW), wenn der Mac unter der Bildrate bleibt."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Headset fills dropped frames automatically (VRmin Auto Fill or Virtual Desktop Auto SSW) when your Mac dips below refresh rate."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El visor rellena los cuadros perdidos automáticamente (VRmin Auto Fill o Virtual Desktop Auto SSW) cuando el Mac baja de la frecuencia."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le casque comble automatiquement les images manquées (VRmin Auto Fill ou Virtual Desktop Auto SSW) lorsque le Mac passe sous la fréquence."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il visore compensa automaticamente i fotogrammi persi (VRmin Auto Fill o Virtual Desktop Auto SSW) quando il Mac scende sotto gli Hz."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mac のフレームレートがリフレッシュレートを下回った際、ヘッドセット側で自動的にフレームを補間します（VRmin Auto Fill または Virtual Desktop Auto SSW）。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O headset preenche automaticamente quadros perdidos (VRmin Auto Fill ou Virtual Desktop Auto SSW) quando o Mac cai abaixo da taxa."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当 Mac 低于刷新率时，由头显自动补齐丢帧（VRmin 自动补帧或 Virtual Desktop 自动 SSW）。"
+          }
+        }
+      }
+    },
+    "ui.vr.framegen.spacewarp_detail" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Begrenzt das Spiel auf die halbe Bildwiederholrate, damit VRmin oder Virtual Desktop SpaceWarp (SSW) jedes zweite Bild berechnet. Ideal für schwere Welten auf Base-Apple-Silicon."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Locks the game to half refresh rate so VRmin or Virtual Desktop SpaceWarp (SSW) synthesizes every other frame. Best for heavy worlds on base Apple Silicon."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bloquea el juego a la mitad de los Hz para que VRmin o Virtual Desktop SpaceWarp (SSW) genere un cuadro de cada dos. Ideal para mundos pesados en Apple Silicon base."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verrouille le jeu à la demi-fréquence pour que VRmin ou Virtual Desktop SpaceWarp (SSW) synthétise une image sur deux. Idéal pour les mondes lourds sur Apple Silicon standard."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Blocca il gioco a metà frequenza così VRmin o Virtual Desktop SpaceWarp (SSW) sintetizza un fotogramma ogni due. Ideale per mondi pesanti su Apple Silicon base."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ゲームを半分のリフレッシュレートに固定し、VRmin または Virtual Desktop SpaceWarp (SSW) で1フレームおきに補間します。無印 Apple Silicon の重いワールドに最適です。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Trava o jogo na metade da taxa de atualização para o VRmin ou Virtual Desktop SpaceWarp (SSW) sintetizar quadros alternados. Melhor opção para mundos pesados no Apple Silicon padrão."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将游戏锁定为半刷新率，由 VRmin 或 Virtual Desktop SpaceWarp (SSW) 隔帧合成。最适合基础款 Apple Silicon 芯片的高负载场景。"
+          }
+        }
+      }
+    },
+    "ui.vr.advanced.msaa_discard" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MSAA nach Resolve verwerfen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Discard MSAA After Resolve"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Descartar MSAA tras resolver"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ignorer le MSAA après résolution"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scarta MSAA dopo il resolve"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resolve 後に MSAA を破棄"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Descartar MSAA após resolve"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resolve 后丢弃 MSAA"
+          }
+        }
+      }
+    },
+    "ui.vr.advanced.msaa_discard_detail" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nur DXMT: Verwirft aufgelöste MSAA-Farb- und Tiefenpuffer auf Apple Silicon GPUs ohne RAM-Rückschreiben für höhere VR-Bildraten und geringere Latenz. Wirkt beim nächsten Spielstart."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DXMT only: skips writing resolved MSAA color and depth buffers back to RAM on Apple Silicon GPUs for higher VR frame rates and lower latency. Takes effect on next game launch."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solo DXMT: omite escribir de vuelta a RAM los búferes MSAA de color y profundidad tras resolverlos en Apple Silicon para lograr más FPS en VR y menor latencia. Aplica al próximo inicio."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DXMT uniquement : évite de réécrire en RAM les tampons MSAA couleur et profondeur résolus sur Apple Silicon pour plus de FPS en VR et moins de latence. Actif au prochain lancement."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solo DXMT: evita di riscrivere in RAM i buffer MSAA colore e profondità dopo il resolve su GPU Apple Silicon per più FPS in VR e minor latenza. Attivo al prossimo avvio."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "DXMT 専用: Apple Silicon GPU 上で Resolve 済みの MSAA カラー／深度バッファを RAM へ書き戻さず、VR のフレームレート向上と低遅延化を図ります。次回ゲーム起動時に有効になります。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Somente DXMT: ignora a gravação dos buffers MSAA de cor e profundidade resolvidos na RAM em GPUs Apple Silicon para maior FPS em VR e menor latência. Entra em vigor no próximo início."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅限 DXMT：在 Apple Silicon GPU 上跳过将已解析的 MSAA 颜色与深度缓冲写回内存，以提升 VR 帧率并降低延迟。下次启动游戏生效。"
+          }
+        }
+      }
+    },
+    "ui.vr.vd.conflict_title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual-Desktop-Streamer-Konflikt"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Desktop Streamer Conflict"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conflicto con Virtual Desktop Streamer"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conflit avec Virtual Desktop Streamer"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conflitto con Virtual Desktop Streamer"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Desktop Streamer との競合"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conflito com Virtual Desktop Streamer"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Desktop Streamer 端口冲突"
+          }
+        }
+      }
+    },
+    "ui.vr.vd.conflict_detail" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der offizielle Virtual Desktop Streamer läuft und belegt die Ports 38810–38850. Beende ihn, damit sich die Virtual-Desktop-Bridge von Obelisk verbinden kann."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Official Virtual Desktop Streamer is running and holds ports 38810–38850. Quit it so Obelisk's Virtual Desktop Bridge can connect."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El Virtual Desktop Streamer oficial está en ejecución y ocupa los puertos 38810–38850. Ciérralo para que pueda conectarse el puente Virtual Desktop de Obelisk."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Desktop Streamer officiel est actif et occupe les ports 38810–38850. Quittez-le pour permettre la connexion du pont Virtual Desktop d'Obelisk."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Virtual Desktop Streamer ufficiale è in esecuzione e occupa le porte 38810–38850. Chiudilo per far connettere il bridge Virtual Desktop di Obelisk."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "公式 Virtual Desktop Streamer が起動中でポート 38810–38850 を占有しています。Obelisk の Virtual Desktop Bridge を接続するには終了してください。"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O Virtual Desktop Streamer oficial está em execução usando as portas 38810–38850. Feche-o para que a ponte Virtual Desktop do Obelisk conecte."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "官方 Virtual Desktop Streamer 正在运行并占用了 38810–38850 端口。请退出它以让 Obelisk 的 Virtual Desktop Bridge 正常连接。"
+          }
+        }
+      }
+    },
+    "ui.vr.vd.quit_streamer" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Streamer beenden"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quit Streamer"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cerrar Streamer"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quitter Streamer"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chiudi Streamer"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Streamer を終了"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fechar Streamer"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "退出 Streamer"
           }
         }
       }

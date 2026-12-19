@@ -147,6 +147,15 @@ enum VRFrameGenMode: Int, CaseIterable, Identifiable, Sendable {
         case .macOpticalFlow: L10n.string("ui.vr.framegen.mac_optical_flow")
         }
     }
+
+    var detail: String {
+        switch self {
+        case .off: L10n.string("ui.vr.framegen.off_detail")
+        case .autoFill: L10n.string("ui.vr.framegen.auto_fill_detail")
+        case .spaceWarp: L10n.string("ui.vr.framegen.spacewarp_detail")
+        case .macOpticalFlow: L10n.string("ui.vr.framegen.mac_optical_flow_detail")
+        }
+    }
 }
 
 enum VRSpaceDragMode: Int, CaseIterable, Identifiable, Sendable {

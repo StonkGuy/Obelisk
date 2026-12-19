@@ -139,6 +139,24 @@ struct VRView: View {
                 }
             }
 
+            if vr.vdEnabled && vr.officialVDStreamerRunning && !vr.vdConnected {
+                ObeliskCardDivider()
+                ObeliskRow(title: L10n.string("ui.vr.vd.conflict_title")) {
+                    SymbolTile(name: "exclamationmark.triangle.fill", colors: TileColors.gold)
+                } detail: {
+                    Text(L10n.string("ui.vr.vd.conflict_detail"))
+                        .foregroundStyle(.orange)
+                } accessory: {
+                    GlassCapsuleButton(
+                        title: L10n.string("ui.vr.vd.quit_streamer"),
+                        systemImage: "xmark.octagon",
+                        identifier: "vr-status-quit-vd-streamer"
+                    ) {
+                        vr.quitOfficialVDStreamer()
+                    }
+                }
+            }
+
             if !vr.statsLine.isEmpty {
                 ObeliskCardDivider()
                 HStack(spacing: 10) {
@@ -167,6 +185,224 @@ struct VRView: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 12)
+            }
+        }
+    }
+
+    // MARK: Headset Transport Bridges (Virtual Desktop & ALVR)
+
+    @ViewBuilder
+    private var virtualDesktopRows: some View {
+        ObeliskRow(title: "Virtual Desktop Bridge") {
+            SymbolTile(
+                name: "desktopcomputer.and.arrow.down",
+                colors: vr.vdConnected ? TileColors.green : (vr.vdEnabled ? TileColors.blue : TileColors.graphite)
+            )
+        } detail: {
+            Text(vr.vdConnected
+                 ? "Connected: \(vr.vdDisplayName) (\(vr.vdPeerIP))"
+                 : "Stream to the official Virtual Desktop app (1.34.25+) on Quest, Pico, or Vive XR over LAN. Sign into Virtual Desktop Streamer once, quit it, then enable this and start the VR server.")
+        } accessory: {
+            Toggle("Virtual Desktop Bridge",
+                   isOn: Binding(get: { vr.vdEnabled }, set: { vr.vdEnabled = $0 }))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .pointerCursor()
+                .accessibilityIdentifier("vr-vd-toggle")
+        }
+
+        if vr.vdEnabled {
+            ObeliskCardDivider()
+
+            ObeliskRow(title: "Virtual Desktop Status") {
+                SymbolTile(
+                    name: vr.vdConnected ? "checkmark.circle.fill" : ((vr.vdError != nil || vr.officialVDStreamerRunning) ? "exclamationmark.triangle.fill" : "waveform.path.ecg"),
+                    colors: vr.vdConnected ? TileColors.green : ((vr.vdError != nil || vr.officialVDStreamerRunning) ? TileColors.gold : TileColors.blue)
+                )
+            } detail: {
+                if vr.vdConnected {
+                    let encLabel = vr.vdEncrypted ? "AES-256" : "LAN"
+                    let codecLabel = vr.vdCodec.isEmpty ? "HEVC" : vr.vdCodec.uppercased()
+                    Text("Streaming \(vr.eye)×\(vr.eyeH) per eye @ \(vr.fps) Hz (\(codecLabel), \(encLabel), VD Foveation) to \(vr.vdPeerIP). Launch VRChat above whenever you're ready.")
+                } else if let err = vr.vdError, !err.isEmpty {
+                    Text(err)
+                        .foregroundStyle(.orange)
+                } else if vr.officialVDStreamerRunning {
+                    Text(L10n.string("ui.vr.vd.conflict_detail"))
+                        .foregroundStyle(.orange)
+                } else if !vr.vdStreamerInstalled {
+                    Text("Install Virtual Desktop Streamer.app in Applications once (for discovery protocol data), then keep it closed while Obelisk's bridge is active on UDP 38850.")
+                } else if vr.vdPairing {
+                    Text("Pairing armed — select this Mac from the Virtual Desktop Computers tab on your headset.")
+                } else {
+                    Text("Listening on your local network (UDP 38850). Open Virtual Desktop on your headset and pick this Mac, or click Pair New Headset.")
+                }
+            } accessory: {
+                HStack(spacing: 8) {
+                    if !vr.vdConnected && vr.officialVDStreamerRunning {
+                        GlassCapsuleButton(
+                            title: L10n.string("ui.vr.vd.quit_streamer"),
+                            systemImage: "xmark.octagon",
+                            identifier: "vr-vd-quit-official"
+                        ) {
+                            vr.quitOfficialVDStreamer()
+                        }
+                    }
+                    if vr.vdConnected {
+                        GlassCapsuleButton(
+                            title: "Disconnect",
+                            systemImage: "xmark.circle",
+                            identifier: "vr-vd-disconnect"
+                        ) {
+                            vr.vdDisconnect()
+                        }
+                    } else if !vr.isRunning {
+                        AccentCapsuleButton(
+                            title: "Start Server",
+                            identifier: "vr-vd-start-server"
+                        ) {
+                            vr.startServer()
+                        }
+                    } else if !vr.vdPairing {
+                        GlassCapsuleButton(
+                            title: "Pair New Headset",
+                            systemImage: "link.badge.plus",
+                            identifier: "vr-vd-pair"
+                        ) {
+                            vr.vdStartPairing()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var alvrRows: some View {
+        ObeliskRow(title: "ALVR Bridge") {
+            SymbolTile(
+                name: "visionpro",
+                colors: vr.alvrConnected ? TileColors.green : (vr.alvrEnabled ? TileColors.violet : TileColors.graphite)
+            )
+        } detail: {
+            Text("Stream PCVR games like VRChat directly to the official ALVR app (v20.14.x) on Apple Vision Pro, Pico, Vive Focus, or Quest — no sideloading or extra app required. Supports PSVR2 Sense & standard VR controllers, 26-joint hand tracking, eye/face tracking → VRCFT OSC, and stereo audio.")
+        } accessory: {
+            Toggle("ALVR Bridge",
+                   isOn: Binding(get: { vr.alvrEnabled }, set: { vr.alvrEnabled = $0 }))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .pointerCursor()
+                .accessibilityIdentifier("vr-alvr-enabled")
+        }
+
+        if vr.alvrEnabled {
+            ObeliskCardDivider()
+
+            ObeliskRow(title: vr.alvrConnected ? "Connected: \(vr.alvrDisplayName.isEmpty ? "ALVR Headset" : vr.alvrDisplayName)" : "ALVR Discovery") {
+                SymbolTile(
+                    name: vr.alvrConnected ? "checkmark.circle.fill" : "dot.radiowaves.left.and.right",
+                    colors: vr.alvrConnected ? TileColors.green : TileColors.blue
+                )
+            } detail: {
+                if vr.alvrConnected {
+                    let batText = vr.alvrBatteryPct.map { " · \(vr.alvrBatteryPlugged ? "⚡" : "Battery ")\($0)%" } ?? ""
+                    Text("Streaming over ALVR v20.14 to \(vr.alvrPeerIP)\(batText). Launch VRChat above whenever you're ready.")
+                } else if let err = vr.alvrError, !err.isEmpty {
+                    Text(err).foregroundStyle(.orange)
+                } else if !vr.isRunning {
+                    Text("Start the VR Server above, then open ALVR (v20.14.x) on your headset to connect automatically.")
+                } else if vr.alvrDiscoveredDevices.isEmpty {
+                    Text("Listening via Bonjour (_alvr._tcp) and UDP 9943 for Vision Pro or any ALVR v20.14.x headset on your Wi-Fi…")
+                } else {
+                    Text("Found \(vr.alvrDiscoveredDevices.count) ALVR headset(s) on your local network.")
+                }
+            } accessory: {
+                if vr.alvrConnected {
+                    GlassCapsuleButton(
+                        title: "Disconnect",
+                        systemImage: "xmark.circle",
+                        identifier: "vr-alvr-disconnect"
+                    ) {
+                        vr.alvrDisconnect()
+                    }
+                } else if !vr.isRunning {
+                    AccentCapsuleButton(
+                        title: "Start Server",
+                        identifier: "vr-alvr-start-server"
+                    ) {
+                        vr.startServer()
+                    }
+                }
+            }
+
+            ForEach(vr.alvrDiscoveredDevices) { dev in
+                ObeliskCardDivider()
+                ObeliskRow(title: dev.name) {
+                    SymbolTile(name: "visionpro.fill", colors: TileColors.blue)
+                } detail: {
+                    Text("\(dev.ip) · \(dev.hostname)")
+                } accessory: {
+                    if vr.alvrConnected && vr.alvrPeerIP == dev.ip {
+                        Text("Connected")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.green)
+                    } else {
+                        AccentCapsuleButton(
+                            title: "Connect",
+                            identifier: "vr-alvr-connect-\(dev.ip)"
+                        ) {
+                            vr.alvrConnect(ip: dev.ip, hostname: dev.hostname)
+                        }
+                    }
+                }
+            }
+
+            ObeliskCardDivider()
+
+            ObeliskRow(title: "Auto-Connect ALVR Headsets") {
+                SymbolTile(name: "bolt.horizontal.fill", colors: vr.alvrAutoConnect ? TileColors.green : TileColors.graphite)
+            } detail: {
+                Text("Automatically trusts and connects when you open ALVR on your headset on the same Wi-Fi network.")
+            } accessory: {
+                Toggle("Auto-Connect ALVR Headsets",
+                       isOn: Binding(get: { vr.alvrAutoConnect }, set: { vr.alvrAutoConnect = $0 }))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .pointerCursor()
+                    .accessibilityIdentifier("vr-alvr-autoconnect")
+            }
+
+            ObeliskCardDivider()
+
+            ObeliskRow(title: "Manual Headset IP") {
+                SymbolTile(name: "network", colors: TileColors.graphite)
+            } detail: {
+                Text("Optional fallback if Bonjour/UDP discovery is blocked by your router. Check the IP shown in ALVR on your headset.")
+            } accessory: {
+                HStack(spacing: 8) {
+                    TextField("192.168.1.50", text: Binding(get: { vr.alvrManualIP }, set: { vr.alvrManualIP = $0 }))
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 145)
+                        .accessibilityIdentifier("vr-alvr-manual-ip")
+                    GlassCapsuleButton(
+                        title: "Connect",
+                        systemImage: "arrow.right.circle",
+                        identifier: "vr-alvr-manual-connect"
+                    ) {
+                        vr.alvrConnect(ip: vr.alvrManualIP)
+                    }
+                    .disabled(vr.alvrManualIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+
+            ObeliskCardDivider()
+
+            ObeliskRow(title: "ALVR Quick Setup") {
+                SymbolTile(name: "list.number", colors: TileColors.gold)
+            } detail: {
+                Text("1. Install ALVR v20.14.x on your headset (free on the Apple Vision Pro App Store).  2. Pair controllers (e.g. PSVR2 Sense on Vision Pro) or use hand tracking.  3. Start VR Server above, open ALVR, and launch VRChat.")
+            } accessory: {
+                EmptyView()
             }
         }
     }
@@ -658,9 +894,7 @@ struct VRView: View {
                 ObeliskRow(title: L10n.string("ui.vr.streaming.framegen")) {
                     SymbolTile(name: "bolt.horizontal.fill", colors: TileColors.gold)
                 } detail: {
-                    Text(vr.frameGenMode == .macOpticalFlow
-                         ? L10n.string("ui.vr.framegen.mac_optical_flow_detail")
-                         : L10n.string("ui.vr.streaming.framegen_detail"))
+                    Text(vr.frameGenMode.detail)
                 } accessory: {
                     GlassMenuPicker(
                         title: L10n.string("ui.vr.streaming.framegen"),
@@ -921,6 +1155,14 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
+                virtualDesktopRows
+
+                ObeliskCardDivider()
+
+                alvrRows
+
+                ObeliskCardDivider()
+
                 ObeliskRow(title: L10n.string("ui.vr.streaming.headset_hud")) {
                     SymbolTile(name: "chart.bar.xaxis", colors: TileColors.blue)
                 } detail: {
@@ -942,20 +1184,6 @@ struct VRView: View {
                 } accessory: {
                     Toggle("Hide Desktop Window in VR",
                            isOn: Binding(get: { vr.hideDesktopWindowInVR }, set: { vr.hideDesktopWindowInVR = $0 }))
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                        .pointerCursor()
-                }
-
-                ObeliskCardDivider()
-
-                ObeliskRow(title: "Discard MSAA After Resolve") {
-                    SymbolTile(name: "square.stack.3d.down.right", colors: vr.dxmtMsaaDiscardInVR ? TileColors.violet : TileColors.graphite)
-                } detail: {
-                    Text("DXMT only: skips storing resolved MSAA color and depth buffers back to RAM on Apple Silicon GPUs for higher VR frame rates.")
-                } accessory: {
-                    Toggle("Discard MSAA After Resolve",
-                           isOn: Binding(get: { vr.dxmtMsaaDiscardInVR }, set: { vr.dxmtMsaaDiscardInVR = $0 }))
                         .toggleStyle(.switch)
                         .labelsHidden()
                         .pointerCursor()
@@ -1559,6 +1787,21 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
+                ObeliskRow(title: L10n.string("ui.vr.advanced.msaa_discard")) {
+                    SymbolTile(name: "square.stack.3d.down.right", colors: vr.dxmtMsaaDiscardInVR ? TileColors.violet : TileColors.graphite)
+                } detail: {
+                    Text(L10n.string("ui.vr.advanced.msaa_discard_detail"))
+                } accessory: {
+                    Toggle(L10n.string("ui.vr.advanced.msaa_discard"),
+                           isOn: Binding(get: { vr.dxmtMsaaDiscardInVR }, set: { vr.dxmtMsaaDiscardInVR = $0 }))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .pointerCursor()
+                        .accessibilityIdentifier("vr-dxmt-msaa-discard")
+                }
+
+                ObeliskCardDivider()
+
                 ObeliskRow(title: "Auto-Fix USB-C Connection") {
                     SymbolTile(
                         name: "cable.connector",
@@ -1573,220 +1816,6 @@ struct VRView: View {
                         .labelsHidden()
                         .pointerCursor()
                         .accessibilityIdentifier("vr-auto-fix-usb-ncm")
-                }
-
-                ObeliskCardDivider()
-
-                ObeliskRow(title: "ALVR Bridge") {
-                    SymbolTile(
-                        name: "visionpro",
-                        colors: vr.alvrConnected ? TileColors.green : (vr.alvrEnabled ? TileColors.violet : TileColors.graphite)
-                    )
-                } detail: {
-                    Text("Stream PCVR games like VRChat directly to the official ALVR app (v20.14.x) on Apple Vision Pro, Pico, Vive Focus, or Quest — no sideloading or extra app required. Supports PSVR2 Sense & standard VR controllers, 26-joint hand tracking, eye/face tracking → VRCFT OSC, and stereo audio.")
-                } accessory: {
-                    Toggle("ALVR Bridge",
-                           isOn: Binding(get: { vr.alvrEnabled }, set: { vr.alvrEnabled = $0 }))
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                        .pointerCursor()
-                        .accessibilityIdentifier("vr-alvr-enabled")
-                }
-
-                if vr.alvrEnabled {
-                    ObeliskCardDivider()
-
-                    ObeliskRow(title: vr.alvrConnected ? "Connected: \(vr.alvrDisplayName.isEmpty ? "ALVR Headset" : vr.alvrDisplayName)" : "ALVR Discovery") {
-                        SymbolTile(
-                            name: vr.alvrConnected ? "checkmark.circle.fill" : "dot.radiowaves.left.and.right",
-                            colors: vr.alvrConnected ? TileColors.green : TileColors.blue
-                        )
-                    } detail: {
-                        if vr.alvrConnected {
-                            let batText = vr.alvrBatteryPct.map { " · \(vr.alvrBatteryPlugged ? "⚡" : "Battery ")\($0)%" } ?? ""
-                            Text("Streaming over ALVR v20.14 to \(vr.alvrPeerIP)\(batText). Launch VRChat above whenever you're ready.")
-                        } else if let err = vr.alvrError, !err.isEmpty {
-                            Text(err).foregroundStyle(.orange)
-                        } else if !vr.isRunning {
-                            Text("Start the VR Server above, then open ALVR (v20.14.x) on your headset to connect automatically.")
-                        } else if vr.alvrDiscoveredDevices.isEmpty {
-                            Text("Listening via Bonjour (_alvr._tcp) and UDP 9943 for Vision Pro or any ALVR v20.14.x headset on your Wi-Fi…")
-                        } else {
-                            Text("Found \(vr.alvrDiscoveredDevices.count) ALVR headset(s) on your local network.")
-                        }
-                    } accessory: {
-                        if vr.alvrConnected {
-                            GlassCapsuleButton(
-                                title: "Disconnect",
-                                systemImage: "xmark.circle",
-                                identifier: "vr-alvr-disconnect"
-                            ) {
-                                vr.alvrDisconnect()
-                            }
-                        } else if !vr.isRunning {
-                            AccentCapsuleButton(
-                                title: "Start Server",
-                                identifier: "vr-alvr-start-server"
-                            ) {
-                                vr.startServer()
-                            }
-                        }
-                    }
-
-                    ForEach(vr.alvrDiscoveredDevices) { dev in
-                        ObeliskCardDivider()
-                        ObeliskRow(title: dev.name) {
-                            SymbolTile(name: "visionpro.fill", colors: TileColors.blue)
-                        } detail: {
-                            Text("\(dev.ip) · \(dev.hostname)")
-                        } accessory: {
-                            if vr.alvrConnected && vr.alvrPeerIP == dev.ip {
-                                Text("Connected")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(.green)
-                            } else {
-                                AccentCapsuleButton(
-                                    title: "Connect",
-                                    identifier: "vr-alvr-connect-\(dev.ip)"
-                                ) {
-                                    vr.alvrConnect(ip: dev.ip, hostname: dev.hostname)
-                                }
-                            }
-                        }
-                    }
-
-                    ObeliskCardDivider()
-
-                    ObeliskRow(title: "Auto-Connect ALVR Headsets") {
-                        SymbolTile(name: "bolt.horizontal.fill", colors: vr.alvrAutoConnect ? TileColors.green : TileColors.graphite)
-                    } detail: {
-                        Text("Automatically trusts and connects when you open ALVR on your headset on the same Wi-Fi network.")
-                    } accessory: {
-                        Toggle("Auto-Connect ALVR Headsets",
-                               isOn: Binding(get: { vr.alvrAutoConnect }, set: { vr.alvrAutoConnect = $0 }))
-                            .toggleStyle(.switch)
-                            .labelsHidden()
-                            .pointerCursor()
-                            .accessibilityIdentifier("vr-alvr-autoconnect")
-                    }
-
-                    ObeliskCardDivider()
-
-                    ObeliskRow(title: "Manual Headset IP") {
-                        SymbolTile(name: "network", colors: TileColors.graphite)
-                    } detail: {
-                        Text("Optional fallback if Bonjour/UDP discovery is blocked by your router. Check the IP shown in ALVR on your headset.")
-                    } accessory: {
-                        HStack(spacing: 8) {
-                            TextField("192.168.1.50", text: Binding(get: { vr.alvrManualIP }, set: { vr.alvrManualIP = $0 }))
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 145)
-                                .accessibilityIdentifier("vr-alvr-manual-ip")
-                            GlassCapsuleButton(
-                                title: "Connect",
-                                systemImage: "arrow.right.circle",
-                                identifier: "vr-alvr-manual-connect"
-                            ) {
-                                vr.alvrConnect(ip: vr.alvrManualIP)
-                            }
-                            .disabled(vr.alvrManualIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-                    }
-
-                    ObeliskCardDivider()
-
-                    ObeliskRow(title: "ALVR Quick Setup") {
-                        SymbolTile(name: "list.number", colors: TileColors.gold)
-                    } detail: {
-                        Text("1. Install ALVR v20.14.x on your headset (free on the Apple Vision Pro App Store).  2. Pair controllers (e.g. PSVR2 Sense on Vision Pro) or use hand tracking.  3. Start VR Server above, open ALVR, and launch VRChat.")
-                    } accessory: {
-                        EmptyView()
-                    }
-                }
-
-                ObeliskCardDivider()
-
-                ObeliskRow(title: "Virtual Desktop Bridge") {
-                    SymbolTile(
-                        name: "desktopcomputer.and.arrow.down",
-                        colors: vr.vdConnected ? TileColors.green : (vr.vdEnabled ? TileColors.blue : TileColors.graphite)
-                    )
-                } detail: {
-                    Text(vr.vdConnected
-                         ? "Connected: \(vr.vdDisplayName) (\(vr.vdPeerIP))"
-                         : "Native zero-OpenSSL LAN host for Quest, Pico, and Vive XR via the official Virtual Desktop headset app.")
-                } accessory: {
-                    Toggle("Virtual Desktop Bridge",
-                           isOn: Binding(get: { vr.vdEnabled }, set: { vr.vdEnabled = $0 }))
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                        .pointerCursor()
-                        .accessibilityIdentifier("vr-vd-toggle")
-                }
-
-                if vr.vdEnabled {
-                    ObeliskCardDivider()
-
-                    ObeliskRow(title: "Virtual Desktop Status") {
-                        SymbolTile(
-                            name: vr.vdConnected ? "checkmark.circle.fill" : ((vr.vdError != nil || vr.officialVDStreamerRunning) ? "exclamationmark.triangle.fill" : "waveform.path.ecg"),
-                            colors: vr.vdConnected ? TileColors.green : ((vr.vdError != nil || vr.officialVDStreamerRunning) ? TileColors.gold : TileColors.blue)
-                        )
-                    } detail: {
-                        if vr.vdConnected {
-                            let encLabel = vr.vdEncrypted ? "AES-256" : "LAN"
-                            let codecLabel = vr.vdCodec.isEmpty ? "HEVC" : vr.vdCodec.uppercased()
-                            Text("Streaming \(vr.eye)×\(vr.eyeH) per eye @ \(vr.fps) Hz (\(codecLabel), \(encLabel), VD Foveation) to \(vr.vdPeerIP). Launch VRChat above whenever you're ready.")
-                        } else if let err = vr.vdError, !err.isEmpty {
-                            Text(err)
-                                .foregroundStyle(.orange)
-                        } else if vr.officialVDStreamerRunning {
-                            Text("Official Virtual Desktop Streamer is running and holds ports 38810–38850. Quit it to use Obelisk's Virtual Desktop bridge.")
-                                .foregroundStyle(.orange)
-                        } else if !vr.vdStreamerInstalled {
-                            Text("Install Virtual Desktop Streamer.app in Applications once (for discovery protocol data), then keep it closed while Obelisk's bridge is active on UDP 38850.")
-                        } else if vr.vdPairing {
-                            Text("Pairing armed — select this Mac from the Virtual Desktop Computers tab on your headset.")
-                        } else {
-                            Text("Listening on UDP 38850 / TCP 38810, 38820, 38830, 38840 for Virtual Desktop headsets on your LAN…")
-                        }
-                    } accessory: {
-                        HStack(spacing: 8) {
-                            if !vr.vdConnected && vr.officialVDStreamerRunning {
-                                GlassCapsuleButton(
-                                    title: "Quit Official Streamer",
-                                    systemImage: "xmark.octagon",
-                                    identifier: "vr-vd-quit-official"
-                                ) {
-                                    vr.quitOfficialVDStreamer()
-                                }
-                            }
-                            if vr.vdConnected {
-                                GlassCapsuleButton(
-                                    title: "Disconnect",
-                                    systemImage: "xmark.circle",
-                                    identifier: "vr-vd-disconnect"
-                                ) {
-                                    vr.vdDisconnect()
-                                }
-                            } else if !vr.isRunning {
-                                AccentCapsuleButton(
-                                    title: "Start Server",
-                                    identifier: "vr-vd-start-server"
-                                ) {
-                                    vr.startServer()
-                                }
-                            } else if !vr.vdPairing {
-                                GlassCapsuleButton(
-                                    title: "Pair New Headset",
-                                    systemImage: "link.badge.plus",
-                                    identifier: "vr-vd-pair"
-                                ) {
-                                    vr.vdStartPairing()
-                                }
-                            }
-                        }
-                    }
                 }
 
                 ObeliskCardDivider()
