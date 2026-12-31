@@ -13,6 +13,11 @@ struct CustomGame: Identifiable, Codable, Equatable, Sendable {
     var documentPath: String?
     var customCoverPath: String?
     var customBannerPath: String?
+    /// Cached `.ico` icon extracted from a Windows executable.
+    var iconPath: String?
+    /// Whether this entry currently points to an installer (`.exe` setup or `.msi`)
+    /// that will install the real program into its Wine prefix.
+    var isInstaller: Bool
     var winePrefixPath: String?
     var runnerPath: String?
     var engine: LaunchEngine
@@ -34,10 +39,12 @@ struct CustomGame: Identifiable, Codable, Equatable, Sendable {
          documentPath: String? = nil,
          customCoverPath: String? = nil,
          customBannerPath: String? = nil,
+         iconPath: String? = nil,
+         isInstaller: Bool = false,
          winePrefixPath: String? = nil,
          runnerPath: String? = nil,
-         engine: LaunchEngine = .rosetta,
-         graphics: LaunchGraphics = .d3dMetal,
+         engine: LaunchEngine = .linux,
+         graphics: LaunchGraphics = .dxmt,
          rayTracing: Bool = true,
          performanceHud: Bool = false,
          renderPercent: UInt32 = 100,
@@ -54,6 +61,8 @@ struct CustomGame: Identifiable, Codable, Equatable, Sendable {
         self.documentPath = documentPath
         self.customCoverPath = customCoverPath
         self.customBannerPath = customBannerPath
+        self.iconPath = iconPath
+        self.isInstaller = isInstaller
         self.winePrefixPath = winePrefixPath
         self.runnerPath = runnerPath
         self.engine = engine
@@ -78,10 +87,12 @@ struct CustomGame: Identifiable, Codable, Equatable, Sendable {
         documentPath = try c.decodeIfPresent(String.self, forKey: .documentPath)
         customCoverPath = try c.decodeIfPresent(String.self, forKey: .customCoverPath)
         customBannerPath = try c.decodeIfPresent(String.self, forKey: .customBannerPath)
+        iconPath = try c.decodeIfPresent(String.self, forKey: .iconPath)
+        isInstaller = try c.decodeIfPresent(Bool.self, forKey: .isInstaller) ?? false
         winePrefixPath = try c.decodeIfPresent(String.self, forKey: .winePrefixPath)
         runnerPath = try c.decodeIfPresent(String.self, forKey: .runnerPath)
-        engine = try c.decodeIfPresent(LaunchEngine.self, forKey: .engine) ?? .rosetta
-        graphics = try c.decodeIfPresent(LaunchGraphics.self, forKey: .graphics) ?? .d3dMetal
+        engine = try c.decodeIfPresent(LaunchEngine.self, forKey: .engine) ?? .linux
+        graphics = try c.decodeIfPresent(LaunchGraphics.self, forKey: .graphics) ?? .dxmt
         rayTracing = try c.decodeIfPresent(Bool.self, forKey: .rayTracing) ?? true
         performanceHud = try c.decodeIfPresent(Bool.self, forKey: .performanceHud) ?? false
         renderPercent = try c.decodeIfPresent(UInt32.self, forKey: .renderPercent) ?? 100
@@ -105,6 +116,16 @@ struct CustomGame: Identifiable, Codable, Equatable, Sendable {
         } else {
             return "\(max(1, minutes))m"
         }
+    }
+
+    /// Duration form of `playtimeSeconds`, or nil when unplayed.
+    var playtimeDuration: Duration? {
+        playtimeSeconds > 0 ? .seconds(Int64(playtimeSeconds)) : nil
+    }
+
+    /// Whether the path is a Windows Installer package (`.msi`).
+    var isPackage: Bool {
+        URL(fileURLWithPath: executablePath).pathExtension.caseInsensitiveCompare("msi") == .orderedSame
     }
 
     /// Whether macOS opens this game as an app rather than Obelisk running a
@@ -140,6 +161,8 @@ struct CustomGame: Identifiable, Codable, Equatable, Sendable {
         var game = self
         let fresh = CustomGame(title: title, executablePath: executablePath)
         game.winePrefixPath = fresh.winePrefixPath
+        game.iconPath = nil
+        game.isInstaller = false
         game.runnerPath = fresh.runnerPath
         game.engine = fresh.engine
         game.graphics = fresh.graphics
@@ -221,6 +244,7 @@ extension LaunchEngine: Codable {
         case "linux": self = .linux
         case "protonExperimental": self = .protonExperimental
         case "protonGe": self = .protonGe
+        case "arm64": self = .arm64
         default: self = .rosetta
         }
     }
@@ -232,6 +256,7 @@ extension LaunchEngine: Codable {
         case .linux: try container.encode("linux")
         case .protonExperimental: try container.encode("protonExperimental")
         case .protonGe: try container.encode("protonGe")
+        case .arm64: try container.encode("arm64")
         }
     }
 }

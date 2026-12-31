@@ -22,7 +22,7 @@ struct HomeView: View {
     /// An account's game whose page Home opened.
     private enum OpenGame {
         case steam(SteamModel, SteamGame), epic(EpicModel, EpicGame), gog(GogModel, GogGame)
-        case xbox(XboxModel, XboxGame), custom(CustomGame)
+        case xbox(XboxModel, XboxGame), custom(CustomGame), added(AddedProgramsModel, AddedProgram)
 
         var title: String {
             switch self {
@@ -31,6 +31,7 @@ struct HomeView: View {
             case let .gog(_, game): game.title
             case let .xbox(_, game): game.title
             case let .custom(game): game.title
+            case let .added(_, program): program.title
             }
         }
 
@@ -41,6 +42,7 @@ struct HomeView: View {
             case let .gog(account, _): account.slot
             case let .xbox(account, _): account.slot
             case .custom: AccountSlot(.custom)
+            case .added: AddedProgramsModel.slot
             }
         }
     }
@@ -57,6 +59,7 @@ struct HomeView: View {
         case .gog: return model.gog[id.slot].flatMap { account in opened(account.selectedGame).map { .gog(account, $0) } }
         case .xbox: return model.xbox[id.slot].flatMap { account in opened(account.selectedGame).map { .xbox(account, $0) } }
         case .custom: return model.custom.games.first(where: { $0.id == id.game }).map(OpenGame.custom)
+        case .other: return opened(model.added.selectedProgram).map { .added(model.added, $0) }
         default: return nil
         }
     }
@@ -79,6 +82,7 @@ struct HomeView: View {
         .errorAlert(L10n.string("ui.store.xbox"), message: errorMessage(of: .xbox))
         // Home plays and opens games added by hand too.
         .customGamePresentations(model.custom)
+        .errorAlert(LibrarySection.other.title, message: Bindable(model.added).errorMessage)
     }
 
     /// What an account of a storefront failed with, which its alert
@@ -108,7 +112,10 @@ struct HomeView: View {
         // An overlay rather than a safe area bar, as a library's.
         .overlay(alignment: .top) {
             HomeBar(model: model, bar: bar, game: openGame.map { ($0.title, $0.slot) }, back: back,
-                    openLibrary: { slot in model.show(slot.section == .custom ? .custom : .account(slot)) })
+                    openLibrary: { slot in
+                        if slot.section == .custom { model.show(.custom) }
+                        else { model.show(model.libraryTab(of: slot)) }
+                    })
         }
         .environment(\.storefrontBar, bar)
         .environment(\.gameTransition, GameTransition(namespace: namespace, source: source, card: card))
@@ -140,6 +147,9 @@ struct HomeView: View {
         case let .custom(game):
             CustomGameDetailView(model: model.custom, game: game)
                 .id(game.id)
+        case let .added(model, program):
+            AddedProgramPage(model: model, program: program)
+                .id(program.id)
         }
     }
 
@@ -186,18 +196,11 @@ private struct HomeBar: View {
 
     /// The game's storefront, opening its account's library.
     private func storeButton(_ slot: AccountSlot) -> some View {
-        let section = slot.section
         let name = model.storeTitle(of: slot)
         let label = L10n.string("ui.library.store_accessibility", name)
         return Button { openLibrary(slot) } label: {
             HStack(spacing: 8) {
-                if let logo = section.logoAssetName {
-                    Image(logo)
-                        .renderingMode(.template)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 16, height: 16)
-                }
+                LibrarySectionMark(section: slot.section, size: 16)
                 Text(name)
                     .font(.system(size: 13, weight: .semibold))
             }
@@ -225,7 +228,12 @@ private struct HomePage: View {
     let open: (HomeGame, GameOpeningSource, AnyHashable?) -> Void
     @State private var position: ScrollPosition
     @State private var tilesInOneRow = true
+    @State private var searchGridWidth: CGFloat = 0
+    @State private var asking: GameAction?
+    @State private var pickingInstall: GameAction?
+    @State private var actionTitle = ""
     @Environment(\.storefrontBar) private var bar
+    @Environment(GamepadNavigator.self) private var gamepad: GamepadNavigator?
 
     /// A game's card on one shelf: a game may show on more than one.
     private struct Card: Hashable {
@@ -277,7 +285,10 @@ private struct HomePage: View {
             AccountHome(slot: account.slot, library: account.homeLibrary(
                 cover: XboxView.cover, heroArtwork: XboxView.heroArtwork, heroLogo: XboxView.heroLogo))
         }
-        return steam + epic + gog + xbox
+        // Custom games, as the sidebar lists them, once there are any.
+        let custom = model.custom.games.isEmpty ? []
+            : [AccountHome(slot: AccountSlot(.custom), library: model.custom.homeLibrary())]
+        return steam + epic + gog + xbox + custom
     }
 
     /// What every library finds for `query`, by name.
@@ -298,59 +309,195 @@ private struct HomePage: View {
             account.homeResults(matching: query, cover: XboxView.cover, heroArtwork: XboxView.heroArtwork,
                                 heroLogo: XboxView.heroLogo)
         }
-        let custom = [model.custom.homeResults(matching: query)]
-        return LibraryOrder.merge(steam + epic + gog + xbox + custom, title: \.title, rank: { _ in nil }).oncePerStorefront
+        let custom = model.custom.homeResults(matching: query)
+        return LibraryOrder.merge(steam + epic + gog + xbox + [custom], title: \.title, rank: { _ in nil })
+            .oncePerStorefront
     }
 
     var body: some View {
         let query = model.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let libraries = query.isEmpty ? homeLibraries : nil
-        let shelves = libraries.map { HomeShelves($0.map(\.library) + [model.custom.homeLibrary()]) }
+        let shelves = libraries.map { HomeShelves($0.map(\.library)) }
         let heroGame = shelves?.hero
+        let searchGames = query.isEmpty ? [] : homeResults(matching: query)
         let backdropOffset = heroGame == nil ? 0 : ObeliskStyle.libraryHeroHeight
-        return StorefrontScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                if let heroGame {
-                    hero(heroGame)
-                }
-                VStack(alignment: .leading, spacing: 30) {
-                    notices
-                    if let shelves, let libraries {
-                        if !shelves.recent.isEmpty {
-                            CoverShelf(title: L10n.string("ui.home.recent"), items: shelves.recent, id: "recent",
-                                       memory: shelfMemory) { card($0, on: "recent") }
-                        }
-                        if !shelves.installed.isEmpty {
-                            CoverShelf(title: L10n.string("ui.home.installed"), items: shelves.installed, id: "installed",
-                                       memory: shelfMemory) { card($0, on: "installed") }
-                        }
-                        if !shelves.verified.isEmpty {
-                            CoverShelf(title: L10n.string("ui.home.verified", AppIdentity.name),
-                                       items: shelves.verified, id: "verified",
-                                       memory: shelfMemory) { card($0, on: "verified") }
-                        }
-                        self.libraries(libraries)
-                    } else {
-                        results(homeResults(matching: query))
+        return ScrollViewReader { proxy in
+            StorefrontScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    if let heroGame {
+                        hero(heroGame)
+                            .id(AnyHashable(Card(shelf: "hero", game: heroGame.id)))
                     }
+                    VStack(alignment: .leading, spacing: 30) {
+                        notices
+                        if let shelves, let libraries {
+                            if !shelves.recent.isEmpty {
+                                CoverShelf(title: L10n.string("ui.home.recent"), items: shelves.recent, id: "recent",
+                                           memory: shelfMemory,
+                                           focusID: { AnyHashable(Card(shelf: "recent", game: $0.id)) }) { card($0, on: "recent") }
+                                    .id("shelf-recent")
+                            }
+                            if !shelves.installed.isEmpty {
+                                CoverShelf(title: L10n.string("ui.home.installed"), items: shelves.installed, id: "installed",
+                                           memory: shelfMemory,
+                                           focusID: { AnyHashable(Card(shelf: "installed", game: $0.id)) }) { card($0, on: "installed") }
+                                    .id("shelf-installed")
+                            }
+                            if !shelves.verified.isEmpty {
+                                CoverShelf(title: L10n.string("ui.home.verified", AppIdentity.name),
+                                           items: shelves.verified, id: "verified",
+                                           memory: shelfMemory,
+                                           focusID: { AnyHashable(Card(shelf: "verified", game: $0.id)) }) { card($0, on: "verified") }
+                                    .id("shelf-verified")
+                            }
+                            self.libraries(libraries)
+                        } else {
+                            results(searchGames)
+                        }
+                    }
+                    .padding(.top, heroGame == nil ? 12 : 24)
+                    .padding(.bottom, 36)
                 }
-                .padding(.top, heroGame == nil ? 12 : 24)
-                .padding(.bottom, 36)
+            }
+            .scrollPosition($position)
+            // The results, and Home back from them, show from their top.
+            .onChange(of: query.isEmpty) { position.scrollTo(edge: .top) }
+            .onScrollGeometryChange(for: CGFloat.self, of: { $0.contentOffset.y + $0.contentInsets.top }) { _, offset in
+                scrollMemory.offset = offset
+            }
+            // Whether shelves are under the bar, rather than the hero's artwork
+            // or nothing at all.
+            .onScrollGeometryChange(for: Bool.self, of: { $0.contentOffset.y + $0.contentInsets.top > backdropOffset }) { _, under in
+                bar?.showsBackdrop = under
+                bar?.showsGameTitle = false
+            }
+            .ignoresSafeArea(.container, edges: .top)
+            .forceQuitConfirmation(actionTitle, for: asking ?? .none, asking: $asking)
+            .installDestinationPicker(actionTitle, picking: $pickingInstall, gamesFolder: model.gamesFolder)
+            .onGamepadCommand(hints: .library(canAdd: false)) { command in
+                handleGamepad(command, query: query, shelves: shelves, searchGames: searchGames, proxy: proxy)
             }
         }
-        .scrollPosition($position)
-        // The results, and Home back from them, show from their top.
-        .onChange(of: query.isEmpty) { position.scrollTo(edge: .top) }
-        .onScrollGeometryChange(for: CGFloat.self, of: { $0.contentOffset.y + $0.contentInsets.top }) { _, offset in
-            scrollMemory.offset = offset
+    }
+
+    private struct HomeFocusTarget {
+        let id: AnyHashable
+        let scrollTarget: AnyHashable
+        let game: HomeGame
+        let source: GameOpeningSource
+        let card: AnyHashable?
+    }
+
+    private func handleGamepad(_ command: GamepadCommand, query: String, shelves: HomeShelves?,
+                               searchGames: [HomeGame], proxy: ScrollViewProxy) -> Bool {
+        if !query.isEmpty {
+            switch command {
+            case .move(let direction):
+                guard !searchGames.isEmpty else { return false }
+                let current = searchGames.firstIndex { AnyHashable(Card(shelf: "search", game: $0.id)) == gamepad?.focusedID }
+                let cols = GamepadGridMath.columns(containerWidth: searchGridWidth)
+                guard let next = GamepadGridMath.nextIndex(current: current, count: searchGames.count,
+                                                           columns: cols, direction: direction) else { return false }
+                let targetID = AnyHashable(Card(shelf: "search", game: searchGames[next].id))
+                gamepad?.focusedID = targetID
+                withAnimation(.easeOut(duration: 0.16)) { proxy.scrollTo(targetID, anchor: .center) }
+                return true
+            case .confirm:
+                guard !searchGames.isEmpty else { return false }
+                let game = searchGames.first { AnyHashable(Card(shelf: "search", game: $0.id)) == gamepad?.focusedID } ?? searchGames[0]
+                let cardID = AnyHashable(Card(shelf: "search", game: game.id))
+                gamepad?.focusedID = cardID
+                open(game, .cover, cardID)
+                return true
+            case .secondary:
+                guard !searchGames.isEmpty else { return false }
+                let game = searchGames.first { AnyHashable(Card(shelf: "search", game: $0.id)) == gamepad?.focusedID } ?? searchGames[0]
+                guard game.action.isAvailable else { return true }
+                actionTitle = game.title
+                game.action.run(asking: $asking, pickingInstall: $pickingInstall, gamesFolder: model.gamesFolder)
+                return true
+            case .cancel:
+                model.searchText = ""
+                return true
+            default:
+                return false
+            }
         }
-        // Whether shelves are under the bar, rather than the hero's artwork
-        // or nothing at all.
-        .onScrollGeometryChange(for: Bool.self, of: { $0.contentOffset.y + $0.contentInsets.top > backdropOffset }) { _, under in
-            bar?.showsBackdrop = under
-            bar?.showsGameTitle = false
+
+        guard let shelves else { return false }
+        var rows: [[HomeFocusTarget]] = []
+        if let hero = shelves.hero {
+            let id = AnyHashable(Card(shelf: "hero", game: hero.id))
+            rows.append([HomeFocusTarget(id: id, scrollTarget: id, game: hero, source: .hero, card: nil)])
         }
-        .ignoresSafeArea(.container, edges: .top)
+        if !shelves.recent.isEmpty {
+            rows.append(shelves.recent.map {
+                let id = AnyHashable(Card(shelf: "recent", game: $0.id))
+                return HomeFocusTarget(id: id, scrollTarget: AnyHashable("shelf-recent"), game: $0, source: .cover, card: id)
+            })
+        }
+        if !shelves.installed.isEmpty {
+            rows.append(shelves.installed.map {
+                let id = AnyHashable(Card(shelf: "installed", game: $0.id))
+                return HomeFocusTarget(id: id, scrollTarget: AnyHashable("shelf-installed"), game: $0, source: .cover, card: id)
+            })
+        }
+        if !shelves.verified.isEmpty {
+            rows.append(shelves.verified.map {
+                let id = AnyHashable(Card(shelf: "verified", game: $0.id))
+                return HomeFocusTarget(id: id, scrollTarget: AnyHashable("shelf-verified"), game: $0, source: .cover, card: id)
+            })
+        }
+        guard !rows.isEmpty else { return false }
+
+        var located: (row: Int, col: Int)?
+        if let currentID = gamepad?.focusedID {
+            for (r, row) in rows.enumerated() {
+                if let c = row.firstIndex(where: { $0.id == currentID }) {
+                    located = (r, c)
+                    break
+                }
+            }
+        }
+
+        switch command {
+        case .move(let direction):
+            let pos = located ?? (0, 0)
+            var nextRow = pos.row
+            var nextCol = pos.col
+            if located != nil {
+                switch direction {
+                case .left: nextCol = max(0, pos.col - 1)
+                case .right: nextCol = min(rows[pos.row].count - 1, pos.col + 1)
+                case .up:
+                    nextRow = max(0, pos.row - 1)
+                    nextCol = min(pos.col, rows[nextRow].count - 1)
+                case .down:
+                    nextRow = min(rows.count - 1, pos.row + 1)
+                    nextCol = min(pos.col, rows[nextRow].count - 1)
+                }
+            }
+            let target = rows[nextRow][nextCol]
+            gamepad?.focusedID = target.id
+            withAnimation(.easeOut(duration: 0.16)) {
+                proxy.scrollTo(target.scrollTarget, anchor: .center)
+            }
+            return true
+        case .confirm:
+            let target = located.map { rows[$0.row][$0.col] } ?? rows[0][0]
+            gamepad?.focusedID = target.id
+            open(target.game, target.source, target.card)
+            return true
+        case .secondary:
+            let target = located.map { rows[$0.row][$0.col] } ?? rows[0][0]
+            gamepad?.focusedID = target.id
+            guard target.game.action.isAvailable else { return true }
+            actionTitle = target.game.title
+            target.game.action.run(asking: $asking, pickingInstall: $pickingInstall, gamesFolder: model.gamesFolder)
+            return true
+        default:
+            return false
+        }
     }
 
     private var hasNotices: Bool {
@@ -371,21 +518,29 @@ private struct HomePage: View {
     }
 
     private func hero(_ game: HomeGame) -> some View {
-        let section = game.id.section
-        return LibraryHero(
+        LibraryHero(
             title: game.title,
             details: [
-                section.logoAssetName.map { LibraryHeroDetail(logo: $0, text: model.storeTitle(of: game.id.slot)) },
+                storeDetail(game.id.slot),
                 game.lastPlayed.map { LibraryHeroDetail(symbol: "calendar", text: GameFormatting.lastPlayed($0)) },
                 game.playtime.map { LibraryHeroDetail(symbol: "clock", text: GameFormatting.playtime($0)) },
             ].compactMap { $0 },
             action: game.action,
-            open: { open(game, .hero, nil) }
+            open: { open(game, .hero, nil) },
+            focusID: AnyHashable(Card(shelf: "hero", game: game.id))
         ) {
             game.hero.artwork()
         } logo: {
             game.hero.logo()
         }
+    }
+
+    /// The game's library in the hero's details: its storefront's logo, or
+    /// the symbol of the Added programs' section.
+    private func storeDetail(_ slot: AccountSlot) -> LibraryHeroDetail {
+        let text = model.storeTitle(of: slot)
+        return slot.section.logoAssetName.map { LibraryHeroDetail(logo: $0, text: text) }
+            ?? LibraryHeroDetail(symbol: slot.section.symbol, text: text)
     }
 
     private func card(_ game: HomeGame, on shelf: String) -> some View {
@@ -418,7 +573,7 @@ private struct HomePage: View {
                     title: account.slot.section.storeTitle,
                     status: model.standing(of: account.slot),
                     covers: account.library.covers.map { $0.cover() },
-                    open: { model.selection = .account(account.slot) }
+                    open: { model.selection = model.libraryTab(of: account.slot) }
                 )
             }
             .onGeometryChange(for: Bool.self, of: { Self.tilesInOneRow(width: $0.size.width) }) { tilesInOneRow = $0 }
@@ -461,8 +616,12 @@ private struct HomePage: View {
                 StorefrontEmptyLibrary(searchText: $model.searchText, stores: stores, refresh: model.refresh)
             } else {
                 LazyVGrid(columns: Self.columns, alignment: .leading, spacing: 18) {
-                    ForEach(games) { card($0, on: "search") }
+                    ForEach(games) { game in
+                        card(game, on: "search")
+                            .id(AnyHashable(Card(shelf: "search", game: game.id)))
+                    }
                 }
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { searchGridWidth = $0 }
             }
         }
         .padding(.horizontal, ObeliskStyle.contentPadding)

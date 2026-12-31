@@ -30,6 +30,8 @@ import SwiftUI
     func libraryOffer(of game: Game) -> GameOffer?
     /// The messages the account has not read, which its menu tells.
     var unreadCount: Int { get }
+    /// What the storefront calls the current download on the open game's page.
+    func currentVersionName(for platform: GamePlatform) -> String?
     /// The versions of `game`'s `platform` build the account may install, the
     /// current one first, where `Store.offersVersions`.
     func versions(of game: Game, platform: GamePlatform) async throws -> [OfferedVersion]
@@ -39,6 +41,19 @@ extension LibraryStorefront {
     func syncCloud() { installations.syncCloud() }
     var unreadCount: Int { 0 }
     func versions(of game: Game, platform: GamePlatform) async throws -> [OfferedVersion] { [] }
+
+    /// Branches and pinned builds carry their own names. Only the current
+    /// version takes its label from the storefront's live metadata.
+    func versionName(for version: GameVersion, platform: GamePlatform) -> String? {
+        version.isCurrent ? currentVersionName(for: platform) : version.title
+    }
+
+    /// When an update is pending, the storefront's current number identifies
+    /// the download. The installation receipt only identifies its branch.
+    func versionName(for receipt: InstallationReceipt<Store.GameID>) -> String {
+        if receipt.updateAvailable && receipt.version.isCurrent { return L10n.string("ui.game.build_installed") }
+        return versionName(for: receipt.version, platform: receipt.platform) ?? receipt.version.title
+    }
 
     /// Names the game a Cloud question is about.
     func cloudTitle(for game: Store.GameID?) -> String {
@@ -81,7 +96,13 @@ struct StorefrontLibraryPage<Model: LibraryStorefront, HeroArtwork: View, HeroLo
     /// A game's cover.
     @ViewBuilder let artwork: (Model.Game) -> Artwork
     @State private var position: ScrollPosition
+    @State private var gridWidth: CGFloat = 0
+    @State private var asking: GameAction?
+    @State private var pickingInstall: GameAction?
+    @State private var actionTitle = ""
     @Environment(\.storefrontBar) private var bar
+    @Environment(AppModel.self) private var appModel: AppModel?
+    @Environment(GamepadNavigator.self) private var gamepad: GamepadNavigator?
 
     private static var columns: [GridItem] {
         [GridItem(.adaptive(minimum: 160, maximum: 220), spacing: 16, alignment: .top)]
@@ -118,32 +139,83 @@ struct StorefrontLibraryPage<Model: LibraryStorefront, HeroArtwork: View, HeroLo
         let heroGame = model.library.hero
         let actions = GameActions(model.installations, in: .library)
         let backdropOffset = heroGame == nil ? 0 : ObeliskStyle.libraryHeroHeight
-        return StorefrontScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                if let heroGame {
-                    hero(heroGame, action: actions(model.librarySelection(heroGame)))
+        let filtered = model.library.shown
+        return ScrollViewReader { proxy in
+            StorefrontScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    if let heroGame {
+                        hero(heroGame, action: actions(model.librarySelection(heroGame)))
+                    }
+                    VStack(alignment: .leading, spacing: 22) {
+                        StorefrontWarningBanner(message: $model.storageWarning)
+                        library(actions)
+                    }
+                    .padding(.horizontal, ObeliskStyle.contentPadding)
+                    .padding(.top, heroGame == nil ? 12 : 30)
+                    .padding(.bottom, 36)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                VStack(alignment: .leading, spacing: 22) {
-                    StorefrontWarningBanner(message: $model.storageWarning)
-                    library(actions)
-                }
-                .padding(.horizontal, ObeliskStyle.contentPadding)
-                .padding(.top, heroGame == nil ? 12 : 30)
-                .padding(.bottom, 36)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollPosition($position)
+            .onScrollGeometryChange(for: CGFloat.self, of: { $0.contentOffset.y + $0.contentInsets.top }) { _, offset in
+                scrollMemory.offset = offset
+            }
+            // Whether games or the library's header are under the bar, rather
+            // than the hero's artwork or nothing at all.
+            .onScrollGeometryChange(for: Bool.self, of: { $0.contentOffset.y + $0.contentInsets.top > backdropOffset }) { _, under in
+                bar?.showsBackdrop = under
+                bar?.showsGameTitle = false
+            }
+            .ignoresSafeArea(.container, edges: .top)
+            .forceQuitConfirmation(actionTitle, for: asking ?? .none, asking: $asking)
+            .installDestinationPicker(actionTitle, picking: $pickingInstall, gamesFolder: appModel?.gamesFolder)
+            .onGamepadCommand(hints: .library(canAdd: false)) { command in
+                handleGamepad(command, games: filtered, actions: actions, proxy: proxy)
             }
         }
-        .scrollPosition($position)
-        .onScrollGeometryChange(for: CGFloat.self, of: { $0.contentOffset.y + $0.contentInsets.top }) { _, offset in
-            scrollMemory.offset = offset
+    }
+
+    private func handleGamepad(_ command: GamepadCommand, games: [Model.Game],
+                               actions: GameActions<Model.Store>, proxy: ScrollViewProxy) -> Bool {
+        switch command {
+        case .move(let direction):
+            guard !games.isEmpty else { return false }
+            let current = games.firstIndex { AnyHashable($0.id) == gamepad?.focusedID }
+            let cols = GamepadGridMath.columns(containerWidth: gridWidth)
+            guard let next = GamepadGridMath.nextIndex(current: current, count: games.count,
+                                                       columns: cols, direction: direction) else {
+                return false
+            }
+            let targetID = AnyHashable(games[next].id)
+            gamepad?.focusedID = targetID
+            withAnimation(.easeOut(duration: 0.16)) {
+                proxy.scrollTo(targetID, anchor: .center)
+            }
+            return true
+        case .confirm:
+            guard !games.isEmpty else { return false }
+            let target = games.first { AnyHashable($0.id) == gamepad?.focusedID } ?? games[0]
+            gamepad?.focusedID = AnyHashable(target.id)
+            open(target, .cover)
+            return true
+        case .secondary:
+            guard !games.isEmpty else { return false }
+            let target = games.first { AnyHashable($0.id) == gamepad?.focusedID } ?? games[0]
+            gamepad?.focusedID = AnyHashable(target.id)
+            let action = actions(model.librarySelection(target))
+            guard action.isAvailable else { return true }
+            actionTitle = target.title
+            action.run(asking: $asking, pickingInstall: $pickingInstall, gamesFolder: appModel?.gamesFolder)
+            return true
+        case .cancel:
+            if !model.library.searchText.isEmpty {
+                model.library.searchText = ""
+                return true
+            }
+            return false
+        default:
+            return false
         }
-        // Whether games or the library's header are under the bar, rather
-        // than the hero's artwork or nothing at all.
-        .onScrollGeometryChange(for: Bool.self, of: { $0.contentOffset.y + $0.contentInsets.top > backdropOffset }) { _, under in
-            bar?.showsBackdrop = under
-            bar?.showsGameTitle = false
-        }
-        .ignoresSafeArea(.container, edges: .top)
     }
 
     private func hero(_ game: Model.Game, action: GameAction) -> some View {
@@ -231,16 +303,7 @@ struct StorefrontLibraryPage<Model: LibraryStorefront, HeroArtwork: View, HeroLo
     }
 
     private var sortButton: some View {
-        let library = model.library
-        return LibrarySortButton(
-            storeTitle: storeTitle,
-            sortTitle: library.sort.title,
-            options: StorefrontLibrarySort.allCases.map { sort in
-                StorefrontSortOption(id: sort.id, title: sort.menuTitle, isSelected: library.sort == sort) {
-                    library.sort = sort
-                }
-            }
-        )
+        LibrarySortButton(storeTitle: storeTitle, selection: Bindable(model.library).sort)
     }
 
     private func grid(_ games: [Model.Game], actions: GameActions<Model.Store>) -> some View {
@@ -259,10 +322,22 @@ struct StorefrontLibraryPage<Model: LibraryStorefront, HeroArtwork: View, HeroLo
                 ) {
                     artwork(game)
                 }
+                .id(AnyHashable(game.id))
             }
         }
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { gridWidth = $0 }
     }
 }
 
-extension SteamModel: LibraryStorefront {}
-extension WebAccountModel: LibraryStorefront {}
+extension SteamModel: LibraryStorefront {
+    func currentVersionName(for platform: GamePlatform) -> String? {
+        guard let details, details.appId == selectedGame?.appId, let build = details.buildId else { return nil }
+        return L10n.string("ui.game.version_build", String(build))
+    }
+}
+
+extension WebAccountModel: LibraryStorefront {
+    func currentVersionName(for platform: GamePlatform) -> String? {
+        platform == .mac ? selectedGameDetails?.macosVersion : selectedGameDetails?.windowsVersion
+    }
+}

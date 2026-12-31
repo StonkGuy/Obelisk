@@ -39,6 +39,8 @@ enum LibraryTab: Hashable, Sendable {
     case home
     case account(AccountSlot)
     case custom
+    /// The games and applications the player added, from no storefront.
+    case other
     case vr
     case settings
 
@@ -48,6 +50,7 @@ enum LibraryTab: Hashable, Sendable {
         case .home: .home
         case .account(let slot): slot.section
         case .custom: .custom
+        case .other: .other
         case .vr: .vr
         case .settings: .settings
         }

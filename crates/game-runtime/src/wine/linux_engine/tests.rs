@@ -446,7 +446,7 @@ fn low_input_delay_reaches_neptune_s_swapchain_in_the_guest() {
     assert!(options(&on, "--env").contains(&"NPT_MAX_FRAME_LATENCY=1"));
     assert_eq!(options(&on, "--low-latency"), ["on"]);
     assert!(options(&off, "--low-latency").is_empty());
-    assert_eq!(options(&on, "--max-drawables"), ["2"]);
+    assert!(options(&on, "--max-drawables").is_empty());
     assert!(options(&off, "--max-drawables").is_empty());
     config.settings.scroll_percent = 50;
     let slower = wine::target::<Plain>(
@@ -568,9 +568,9 @@ fn the_guest_home_leads_lsteamclient_to_the_runtime_s_linux_steamclient() {
     assert!(link.is_dir());
 }
 
-/// A runtime whose window server and render servers only listen, and whose
-/// engine records what it was asked to run into `engine.txt`. The window
-/// server records its arguments into `wsd.txt` before it listens.
+/// The servers record their arguments in `wsd.txt` and `server.txt` before
+/// listening. The engine checks the render socket in the guest's bind and
+/// records what it was asked to run in `engine.txt`.
 fn recording_runtime(root: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let runtime = root.join("runtime");
@@ -585,8 +585,14 @@ fn recording_runtime(root: &Path) -> PathBuf {
         r#"printf '%s\n' "$@" > "$OBELISK_TEST_ROOT/wsd.txt"
 exec /usr/bin/nc -lU "$2/wsd.sock""#,
     );
-    let server = r#"printf '%s\n' "$NPT_BACKEND $NPT_D3D12_LIBRARY_PATH" "$RENDER_SERVER_EXEC_PATH" "residency set ${DMN_RESIDENCY_SET-default}" "${DXMT_APP_NAME-unset}" "${DXMT_SHADER_CACHE_PATH-unset}" > "$OBELISK_TEST_ROOT/server.txt"
-exec /usr/bin/nc -lU "$4""#;
+    let server = r#"printf '%s\n' "$NPT_BACKEND $NPT_D3D12_LIBRARY_PATH" "$RENDER_SERVER_EXEC_PATH" \
+    "residency set ${DMN_RESIDENCY_SET-default}" "${DXMT_APP_NAME-unset}" "${DXMT_SHADER_CACHE_PATH-unset}" \
+    "$@" > "$OBELISK_TEST_ROOT/server.txt"
+while [ "$#" -gt 1 ]; do
+    [ "$1" = --socket-path ] && exec /usr/bin/nc -lU "$2"
+    shift
+done
+exit 2"#;
     script("graphics/bin/virgl_test_server", server);
     script("graphics/x86_64/bin/virgl_test_server", server);
     script(
@@ -599,7 +605,9 @@ exec /usr/bin/nc -lU "$4""#;
     );
     script(
         "engine/fexdarwin-run",
-        r#"{ printf '%s\n' "$FEXDARWIN_BIND" "files $(ulimit -S -n)"; printf '%s\n' "$@"; } > "$OBELISK_TEST_ROOT/engine.txt""#,
+        r#"sockets=${FEXDARWIN_BIND#*;/run/obelisk=}
+[ -S "${sockets%%;*}/vtest.sock" ] || exit 1
+{ printf '%s\n' "$FEXDARWIN_BIND" "files $(ulimit -S -n)"; printf '%s\n' "$@"; } > "$OBELISK_TEST_ROOT/engine.txt""#,
     );
     runtime
 }
@@ -857,6 +865,19 @@ fn the_guest_speaks_the_locale_its_launch_settings_carry_and_no_other() {
             .iter()
             .any(|name| name == "LC_ALL")
     );
+}
+
+#[test]
+fn the_launcher_enables_multiple_render_clients_on_both_backends() {
+    for backend in ["dxmt", "d3dmetal"] {
+        let (_directory, root) = installation();
+        let (_, server) = run_launcher(&root, &["--graphics", backend], &[]);
+
+        assert!(
+            server.lines().any(|arg| arg == "--multi-clients"),
+            "{backend}: {server}"
+        );
+    }
 }
 
 #[test]
@@ -1257,16 +1278,15 @@ fn ready_runs_storefront_prerequisites_in_the_linux_engine_and_records_successes
     fs::create_dir_all(config.runtime.join("windows")).unwrap();
     fs::create_dir_all(config.runtime.join("wine/lib/wine/x86_64-windows")).unwrap();
     for dll in DIRECT3D {
-        fs::write(config.runtime.join("windows").join(dll), "neptune").unwrap();
+        fs::write(config.runtime.join("windows").join(dll), pe()).unwrap();
     }
-    fs::write(
-        config
-            .runtime
-            .join("wine/lib/wine/x86_64-windows")
-            .join(NEPTUNE),
-        "nptunix",
-    )
-    .unwrap();
+    for dll in [NEPTUNE, "advapi32.dll", "cryptbase.dll"] {
+        fs::write(
+            config.runtime.join("wine/lib/wine/x86_64-windows").join(dll),
+            pe(),
+        )
+        .unwrap();
+    }
     // Pretend prefix is already initialized so ready() skips wineboot and runs prerequisites.
     fs::create_dir_all(config.prefix.join("drive_c/windows/system32")).unwrap();
     fs::write(config.prefix.join("system.reg"), "").unwrap();
@@ -1321,9 +1341,9 @@ fn ready_runs_storefront_prerequisites_in_the_linux_engine_and_records_successes
     assert!(logged.contains("cmd /c Z:\\opt\\game\\_CommonRedist\\vcredist\\2022\\Microsoft Visual C++ 2022 x64.cmd /dir Z:\\opt\\game\\data"), "{logged}");
     assert!(logged.contains("CX_HIDE_BUILTIN_VERSION_RESOURCES=1"), "{logged}");
     assert!(logged.contains("/opt/game/_CommonRedist/vcredist/2022/VC_redist.x64.exe /q /norestart"), "{logged}");
-    assert!(logged.contains(&format!("/opt/game={}", install.canonicalize().unwrap().display())), "{logged}");
+    assert!(logged.contains(&format!("/opt/game={}", install.display())), "{logged}");
     assert_eq!(
-        fs::read_to_string(config.prefix.join(crate::wine::rosetta::PREREQUISITES)).unwrap(),
+        fs::read_to_string(config.prefix.join(crate::wine::prerequisites::RECORD)).unwrap(),
         "openal\nvcredist"
     );
 
@@ -1404,7 +1424,13 @@ exec /usr/bin/nc -lU "$2/wsd.sock"
         &vtest,
         r#"#!/bin/sh
 printf '%s:%s\n' "${MTL_HUD_ENABLED-unset}" "${MTL_HUD_OPACITY-unset}" > "$OBELISK_TEST_ROOT/vtest-hud.txt"
-exec /usr/bin/nc -lU "$4"
+while [ $# -gt 0 ]; do
+    if [ "$1" = --socket-path ]; then
+        exec /usr/bin/nc -lU "$2"
+    fi
+    shift
+done
+exit 2
 "#,
     )
     .unwrap();
@@ -1604,8 +1630,8 @@ fn smart_frame_pacing_matches_display_refresh_for_metalfx_and_respects_overrides
     assert_eq!(options(&host_target, "--frame-rate"), ["72"]);
     assert_eq!(options(&host_target, "--metal-hud"), ["log"]);
 
-    // Low-latency capped Spatial without FrameGen emits --frame-rate + --max-drawables 2
-    // without forcing NPT_WSD_PACING=latch.
+    // Low-latency capped Spatial without FrameGen emits --frame-rate + --low-latency on
+    // without forcing --max-drawables 2 (which halves 120 Hz ProMotion throughput) or NPT_WSD_PACING=latch.
     let mut low_lat_spatial = spatial_60.clone();
     low_lat_spatial.settings.frame_cap = Some(60);
     low_lat_spatial.settings.low_latency = true;
@@ -1619,7 +1645,7 @@ fn smart_frame_pacing_matches_display_refresh_for_metalfx_and_respects_overrides
     .unwrap();
     assert_eq!(options(&low_lat_target, "--frame-rate"), ["60"]);
     assert_eq!(options(&low_lat_target, "--low-latency"), ["on"]);
-    assert_eq!(options(&low_lat_target, "--max-drawables"), ["2"]);
+    assert!(options(&low_lat_target, "--max-drawables").is_empty());
     let low_lat_vars = options(&low_lat_target, "--env");
     assert!(
         !low_lat_vars.iter().any(|v| v.starts_with("NPT_WSD_PACING=")),
@@ -1681,12 +1707,13 @@ fn dxmt_msaa_discard_respects_vr_defaults_overrides_and_backend() {
         choices: vr_choices,
         default_engine: wine::Engine::Linux,
         default_graphics: [wine::Graphics::Dxmt; crate::launch_settings::ENGINES.len()],
+        arm64_available: false,
         minimum_voile: None,
     };
     let vr_inst = wine::Installation::new(
         &locations,
         crate::profile::Game::Steam { app_id: 438100 },
-        &install,
+        wine::Install::new(&install),
         vr_view.clone(),
     )
     .unwrap();
@@ -1707,7 +1734,7 @@ fn dxmt_msaa_discard_respects_vr_defaults_overrides_and_backend() {
     let vr_off_inst = wine::Installation::new(
         &locations,
         crate::profile::Game::Steam { app_id: 438100 },
-        &install,
+        wine::Install::new(&install),
         vr_view,
     )
     .unwrap();
@@ -1755,4 +1782,307 @@ fn dxmt_msaa_discard_respects_vr_defaults_overrides_and_backend() {
     let mut compat = vr_cfg.clone();
     compat.settings.compatibility = true;
     assert_eq!(effective_dxmt_msaa_discard(&compat), None);
+}
+
+#[test]
+fn vrchat_linux_launch_forwards_winencpu_8_and_sets_ipv4_gai_conf() {
+    let (_directory, root) = installation();
+    let install = root.join("install");
+    fs::create_dir_all(&install).unwrap();
+    let executable = install.join("start_protected_game.exe");
+    fs::write(&executable, pe()).unwrap();
+    let launched = launch_target(&executable, &[]);
+
+    let profile = crate::profile::of(crate::profile::Game::Steam { app_id: 438100 }, &install);
+    let mut cfg = linux_config(&root);
+    cfg.settings.variables = profile.variables.clone();
+    let etc = cfg.runtime.join("root/etc");
+    fs::create_dir_all(&etc).unwrap();
+    let gai_conf = etc.join("gai.conf");
+    fs::write(&gai_conf, "#precedence ::ffff:0:0/96  100\n").unwrap();
+
+    let target = wine::target::<Plain>(&cfg, &game(&install), &launched, HashMap::new(), None).unwrap();
+    let env_opts = options(&target, "--env");
+    assert!(
+        env_opts.contains(&"WINENCPU=8"),
+        "expected WINENCPU=8 in guest env: {env_opts:?}"
+    );
+    let after_first = fs::read_to_string(&gai_conf).unwrap();
+    assert!(
+        after_first
+            .lines()
+            .any(|l| l.trim() == "precedence ::ffff:0:0/96  100"),
+        "expected uncommented IPv4 precedence in gai.conf: {after_first:?}"
+    );
+
+    // Idempotent on subsequent launches.
+    let _ = wine::target::<Plain>(&cfg, &game(&install), &launched, HashMap::new(), None).unwrap();
+    let after_second = fs::read_to_string(&gai_conf).unwrap();
+    assert_eq!(after_first, after_second);
+}
+
+#[test]
+fn ensure_guest_ipv4_preference_handles_missing_and_custom_gai_conf() {
+    let tmp = tempfile::tempdir().unwrap();
+    let etc = tmp.path().join("etc");
+    fs::create_dir_all(&etc).unwrap();
+    let gai_conf = etc.join("gai.conf");
+
+    // Creates gai.conf when missing inside an existing etc/ directory.
+    ensure_guest_ipv4_preference(tmp.path());
+    let created = fs::read_to_string(&gai_conf).unwrap();
+    assert!(created.contains("precedence ::ffff:0:0/96  100"));
+
+    // Respects a custom uncommented rule without duplicating it.
+    let custom = "precedence ::ffff:0:0/96 90\n";
+    fs::write(&gai_conf, custom).unwrap();
+    ensure_guest_ipv4_preference(tmp.path());
+    assert_eq!(fs::read_to_string(&gai_conf).unwrap(), custom);
+}
+
+#[test]
+fn extra_logging_disabled_toggle_forwards_quiet_flags_and_filters_periodic_spam() {
+    let (_directory, root) = installation();
+    let install = root.join("install");
+    fs::create_dir_all(&install).unwrap();
+    let executable = install.join("VRChat.exe");
+    fs::write(&executable, pe()).unwrap();
+    let launched = launch_target(&executable, &[]);
+
+    let locations = crate::wine::tests::locations(&root);
+    assert!(wine::extra_logging_disabled(&locations.library));
+    fs::create_dir_all(&locations.library).unwrap();
+    fs::write(locations.library.join(wine::QUIET_LOGGING_FILE), "0\n").unwrap();
+    assert!(!wine::extra_logging_disabled(&locations.library));
+    fs::write(locations.library.join(wine::QUIET_LOGGING_FILE), "1\n").unwrap();
+    assert!(wine::extra_logging_disabled(&locations.library));
+
+    let mut cfg = linux_config(&root);
+    cfg.settings.extra_logging_disabled = wine::extra_logging_disabled(&locations.library);
+    let target = wine::target::<Plain>(&cfg, &game(&install), &launched, HashMap::new(), None).unwrap();
+    assert_eq!(options(&target, "--quiet-logging"), ["on"]);
+    let env_opts = options(&target, "--env");
+    assert!(env_opts.contains(&"DXMT_LOG_LEVEL=err"), "{env_opts:?}");
+    assert!(env_opts.contains(&"NPT_WSI_QUIET=1"), "{env_opts:?}");
+    assert!(env_opts.contains(&"QUESTVRBRIDGE_QUIET_LOG=1"), "{env_opts:?}");
+    assert!(env_opts.contains(&"OBELISK_QUIET_LOGGING=1"), "{env_opts:?}");
+
+    // Verify launch.sh's quiet filter drops periodic healthy present/alive spam
+    // while keeping startup presents, non-zero timeouts, and real errors.
+    let runtime = recording_runtime(&root);
+    let fex = runtime.join("engine/fexdarwin-run");
+    fs::write(
+        &fex,
+        "#!/bin/bash\n\
+         echo 'neptune unixlib wsi (wsd): 1 presents (0 shown events), last 1: interval avg 0.000 ms, fence wait avg 1.000 ms, pacing wait avg 0.000 ms, pacing timeouts 0, presents without fence 0, fence timeouts 0, window 1' >&2\n\
+         echo 'neptune unixlib wsi (wsd): 60 presents (56 shown events), last 57: interval avg 11.100 ms, fence wait avg 2.000 ms, pacing wait avg 0.000 ms, pacing timeouts 0, presents without fence 0, fence timeouts 0, window 1' >&2\n\
+         echo 'neptune unixlib wsi (wsd): 120 presents (116 shown events), last 60: interval avg 11.100 ms, fence wait avg 2.000 ms, pacing wait avg 0.000 ms, pacing timeouts 0, presents without fence 0, fence timeouts 1, window 1' >&2\n\
+         echo 'neptune unixlib wsi (wsd): alive: 300 presents, 300 shown events, 300 drains, in flight 0, window 1' >&2\n\
+         echo '2026-12-21 13:29:35.446 wsd[40183:11781845] [libMTLHud] Metric com.apple.hud-stat.fps already exist' >&2\n\
+         echo 'preloader: Warning: failed to reserve range 00007ffffe000000-00007fffffff0000' >&2\n\
+         echo 'warn:  GetCurrentThread not implemented.' >&2\n\
+         echo '0024:err:module:import_dll Library foo.dll not found' >&2\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fex, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let out = Command::new("/bin/bash")
+        .args([
+            "-c",
+            LAUNCHER,
+            "obelisk-linux-engine",
+            runtime.to_str().unwrap(),
+            home.to_str().unwrap(),
+            install.to_str().unwrap(),
+            "/opt/game",
+            "--quiet-logging",
+            "on",
+            "--",
+            "/opt/game/VRChat.exe",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("1 presents"), "startup present should stay: {stderr}");
+    assert!(!stderr.contains("60 presents"), "healthy periodic present should be dropped: {stderr}");
+    assert!(stderr.contains("fence timeouts 1"), "timeout present should stay: {stderr}");
+    assert!(!stderr.contains("alive:"), "alive heartbeat should be dropped: {stderr}");
+    assert!(!stderr.contains("[libMTLHud]"), "libMTLHud duplicate metric should be dropped: {stderr}");
+    assert!(!stderr.contains("preloader: Warning:"), "preloader warning should be dropped: {stderr}");
+    assert!(!stderr.contains("GetCurrentThread not implemented"), "DXMT stub warning should be dropped: {stderr}");
+    assert!(stderr.contains("Library foo.dll not found"), "real Wine errors must stay: {stderr}");
+}
+
+#[test]
+fn optional_d3d9_and_d3d10core_are_furnished_and_enabled_when_present() {
+    let (_directory, root) = installation();
+    let install = root.join("install");
+    fs::create_dir_all(&install).unwrap();
+    let executable = install.join("Game.exe");
+    fs::write(&executable, pe()).unwrap();
+    let config = linux_config(&root);
+    let launched = launch_target(&executable, &[]);
+
+    // Without d3d9.dll / d3d10core.dll in runtime/windows/, WINEDLLOVERRIDES stays d3d11,dxgi,d3d12=n
+    // and furnish_optional_direct3d is a clean no-op.
+    libraries::furnish_optional_direct3d(&config).unwrap();
+    let target_without =
+        wine::target::<Plain>(&config, &game(&install), &launched, HashMap::new(), None).unwrap();
+    let ov_without = options(&target_without, "--env")
+        .into_iter()
+        .find_map(|entry| entry.strip_prefix("WINEDLLOVERRIDES=").map(str::to_owned))
+        .unwrap();
+    assert_eq!(
+        ov_without,
+        "mscoree,mshtml=;winemenubuilder.exe=d;d3d11,dxgi,d3d12=n"
+    );
+
+    // Place valid x86_64 PE stubs for d3d9.dll and d3d10core.dll in runtime/windows/.
+    fs::create_dir_all(&config.prefix).unwrap();
+    let win_dir = config.runtime.join("windows");
+    fs::create_dir_all(&win_dir).unwrap();
+    fs::write(win_dir.join("d3d9.dll"), pe()).unwrap();
+    fs::write(win_dir.join("d3d10core.dll"), pe()).unwrap();
+
+    libraries::furnish_optional_direct3d(&config).unwrap();
+    let sys32 = config.prefix.join("drive_c/windows/system32");
+    assert!(sys32.join("d3d9.dll").is_file());
+    assert!(sys32.join("d3d10core.dll").is_file());
+
+    let target_with =
+        wine::target::<Plain>(&config, &game(&install), &launched, HashMap::new(), None).unwrap();
+    let ov_with = options(&target_with, "--env")
+        .into_iter()
+        .find_map(|entry| entry.strip_prefix("WINEDLLOVERRIDES=").map(str::to_owned))
+        .unwrap();
+    assert_eq!(
+        ov_with,
+        "mscoree,mshtml=;winemenubuilder.exe=d;d3d11,dxgi,d3d12,d3d9,d3d10core=n"
+    );
+}
+
+#[test]
+fn wow64_32bit_libraries_are_furnished_into_syswow64_when_present() {
+    let (_directory, root) = installation();
+    let config = linux_config(&root);
+    fs::create_dir_all(&config.prefix).unwrap();
+
+    let pe32 = crate::pe::tests::Fixture {
+        machine: crate::pe::tests::I386,
+        ..crate::pe::tests::Fixture::default()
+    }
+    .bytes();
+
+    // Missing windows/i386 is a clean no-op.
+    libraries::furnish_wow64(&config, "wine").unwrap();
+    let syswow64 = config.prefix.join("drive_c/windows/syswow64");
+    assert!(!syswow64.exists());
+
+    // Stage 32-bit Direct3D DLLs and 32-bit Wine bridge DLLs.
+    let win32 = config.runtime.join("windows/i386");
+    let wine32 = config.runtime.join("wine/lib/wine/i386-windows");
+    fs::create_dir_all(&win32).unwrap();
+    fs::create_dir_all(&wine32).unwrap();
+    for dll in ["d3d11.dll", "dxgi.dll", "d3d12.dll", "d3d9.dll", "d3d10core.dll"] {
+        fs::write(win32.join(dll), &pe32).unwrap();
+    }
+    for dll in ["nptunix.dll", "advapi32.dll", "cryptbase.dll"] {
+        fs::write(wine32.join(dll), &pe32).unwrap();
+    }
+
+    libraries::furnish_wow64(&config, "wine").unwrap();
+    for dll in [
+        "d3d11.dll",
+        "dxgi.dll",
+        "d3d12.dll",
+        "d3d9.dll",
+        "d3d10core.dll",
+        "nptunix.dll",
+        "advapi32.dll",
+        "cryptbase.dll",
+    ] {
+        assert!(syswow64.join(dll).is_file(), "missing syswow64/{dll}");
+    }
+}
+
+#[test]
+fn x87_reduced_precision_is_enabled_only_for_32_bit_games() {
+    let (_directory, root) = installation();
+    let install = root.join("install");
+    fs::create_dir_all(&install).unwrap();
+
+    let pe32 = crate::pe::tests::Fixture {
+        machine: crate::pe::tests::I386,
+        ..crate::pe::tests::Fixture::default()
+    }
+    .bytes();
+    let pe64 = pe();
+    let exe32 = install.join("Game32.exe");
+    let exe64 = install.join("Game64.exe");
+    fs::write(&exe32, &pe32).unwrap();
+    fs::write(&exe64, &pe64).unwrap();
+
+    let config = linux_config(&root);
+    let target32 = wine::target::<Plain>(
+        &config,
+        &game(&install),
+        &launch_target(&exe32, &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    let target64 = wine::target::<Plain>(
+        &config,
+        &game(&install),
+        &launch_target(&exe64, &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(options(&target32, "--x87-reduced-precision"), ["on"]);
+    assert!(options(&target64, "--x87-reduced-precision").is_empty());
+}
+
+#[test]
+fn a_prefix_whose_fonts_lead_to_the_mac_s_has_them_bound_in_its_guest() {
+    let (_directory, root) = installation();
+    let install = root.join("install");
+    fs::create_dir_all(&install).unwrap();
+    let executable = install.join("Game.exe");
+    fs::write(&executable, pe()).unwrap();
+    let launched = launch_target(&executable, &[]);
+    let config = linux_config(&root);
+    let bound = format!("{FONTS}={}:ro", wine::fonts::MAC);
+
+    // The guest of a prefix that does not link to the Mac's fonts sees none.
+    assert!(!binds(&config, None).unwrap().contains(FONTS));
+
+    fs::create_dir_all(config.prefix.join("drive_c/windows/Fonts")).unwrap();
+    wine::fonts::furnish(&config.prefix, Path::new(FONTS));
+
+    // The Fonts folder stays a writable directory whose files link into the
+    // guest's folder, which the engine binds to the Mac's for the game, and
+    // for wineboot and the installers before it.
+    let fonts_dir = config.prefix.join("drive_c/windows/Fonts");
+    assert!(fs::symlink_metadata(&fonts_dir).unwrap().is_dir());
+    assert_eq!(
+        fs::read_link(fonts_dir.join("Arial.ttf")).unwrap(),
+        Path::new(FONTS).join("Arial.ttf")
+    );
+    let target =
+        wine::target::<Plain>(&config, &game(&install), &launched, HashMap::new(), None).unwrap();
+    assert_eq!(options(&target, "--bind"), [bound.as_str()]);
+    assert!(
+        binds(&config, None)
+            .unwrap()
+            .split(';')
+            .any(|bind| bind == bound)
+    );
 }

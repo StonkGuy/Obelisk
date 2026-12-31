@@ -23,6 +23,7 @@ use crate::{
             Architecture,
             tests::{ARM64, INTEL, thin},
         },
+        rosetta::Gate,
         session::{
             Opening,
             tests::{HandedOver, handed_over, write_recording_supervisor},
@@ -54,7 +55,7 @@ pub(crate) type Opened<S> = (Opening<S>, Option<wine::Config>);
 /// of its own, and the handoff as the wire spells it. Spelled out here, not
 /// derived from the types under test.
 pub(crate) trait Setup: 'static {
-    type G: Launchable;
+    type G: Launchable + crate::installations::Storefront;
     const SUPERVISE: &'static str;
     /// The key of the storefront's `Unsupported`.
     const UNSUPPORTED: &'static str;
@@ -736,7 +737,7 @@ pub(crate) fn a_private_file_lives_as_long_as_its_game_and_is_placed_where_the_e
             .strip_prefix("-token=")
             .unwrap();
         let read = match wine.settings.engine {
-            wine::Engine::Rosetta => {
+            wine::Engine::Rosetta | wine::Engine::Arm64 => {
                 PathBuf::from(given.strip_prefix("Z:").unwrap().replace('\\', "/"))
             }
             wine::Engine::Linux | wine::Engine::ProtonExperimental | wine::Engine::ProtonGe => wine
@@ -918,7 +919,7 @@ pub(crate) fn folders(bundled: bool) -> (tempfile::TempDir, Locations) {
 
 /// Sessions with every runtime in place, past recovery.
 pub(crate) async fn ready_sessions<L: Library>() -> Sessions<L::G> {
-    let sessions = Sessions::<L::G>::new(Box::new(|| Ok(None)), ready());
+    let sessions = Sessions::<L::G>::with(Box::new(|| Ok(None)), ready(), Gate::installed());
     eventually(|| !sessions.state().recovering).await;
     sessions
 }
@@ -927,7 +928,11 @@ pub(crate) async fn ready_sessions<L: Library>() -> Sessions<L::G> {
 async fn outdated_sessions<L: Library>() -> Sessions<L::G> {
     let runtimes = FakeRuntimes::new(&[], |_| {});
     runtimes.outdate(Runtime::Voile);
-    let sessions = Sessions::<L::G>::new(Box::new(|| Ok(None)), Runtimes::from_source(runtimes));
+    let sessions = Sessions::<L::G>::with(
+        Box::new(|| Ok(None)),
+        Runtimes::from_source(runtimes),
+        Gate::installed(),
+    );
     eventually(|| !sessions.state().recovering).await;
     sessions
 }
@@ -970,6 +975,15 @@ pub(crate) async fn a_windows_launch_readies_its_prefix_before_it_asks_for_a_cre
     let library = L::bundled();
     library.install_voile();
     let receipt = library.receipt(Platform::Windows);
+    receipt
+        .choose_launch_settings(
+            &library.locations().library,
+            crate::launch_settings::Choices {
+                engine: Some(crate::wine::Engine::Rosetta),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let prerequisite = library.complete_windows_build(&pe());
     let sessions = ready_sessions::<L>().await;
     let admission = sessions.admit(L::game(), L::account()).unwrap();
@@ -993,7 +1007,7 @@ pub(crate) async fn a_windows_launch_readies_its_prefix_before_it_asks_for_a_cre
     // launch settings were resolved.
     assert_eq!(
         L::G::build(&library.configuration(&receipt, Some(prefix.clone()))).game,
-        <L::G as installations::Storefront>::profile_game(&receipt.product),
+        <L::G as crate::installations::Storefront>::profile_game(&receipt.product),
     );
     assert_eq!(handed.request["account_id"], L::account());
     for (field, value) in L::credential_json().as_object().unwrap() {
@@ -1006,12 +1020,13 @@ pub(crate) async fn a_windows_launch_readies_its_prefix_before_it_asks_for_a_cre
     let mut settings = crate::launch_settings::of(
         &locations.library,
         L::GAME,
-        Path::new(&receipt.directory),
+        crate::wine::Install::new(Path::new(&receipt.directory)),
         crate::native::player_locale().as_deref(),
         crate::launch_settings::display_rate(),
     )
     .settings;
     settings.capture_host_overrides();
+    settings.extra_logging_disabled = crate::wine::extra_logging_disabled(&locations.library);
     assert_eq!(
         handed.request["wine"],
         json!({
@@ -1028,6 +1043,15 @@ pub(crate) async fn a_windows_launch_stops_at_the_first_thing_its_prefix_lacks_b
 >() {
     let library = L::bundled();
     let receipt = library.receipt(Platform::Windows);
+    receipt
+        .choose_launch_settings(
+            &library.locations().library,
+            crate::launch_settings::Choices {
+                engine: Some(crate::wine::Engine::Rosetta),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let sessions = ready_sessions::<L>().await;
     let launch = || async {
         let admission = sessions.admit(L::game(), L::account()).unwrap();
@@ -1070,6 +1094,15 @@ pub(crate) async fn a_refused_credential_ends_a_windows_launch_after_its_prefix_
     let library = L::bundled();
     library.install_voile();
     let receipt = library.receipt(Platform::Windows);
+    receipt
+        .choose_launch_settings(
+            &library.locations().library,
+            crate::launch_settings::Choices {
+                engine: Some(crate::wine::Engine::Rosetta),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     library.complete_windows_build(&pe());
     let shown = library.refuse_credential();
     let sessions = ready_sessions::<L>().await;
@@ -1090,9 +1123,10 @@ pub(crate) async fn a_windows_launch_gets_voile_before_it_is_prepared_and_a_mac_
     let (events, record) = recorded();
     let runtimes = FakeRuntimes::new(&[], record);
     runtimes.hold();
-    let sessions = Sessions::<L::G>::new(
+    let sessions = Sessions::<L::G>::with(
         Box::new(|| Ok(None)),
         Runtimes::from_source(runtimes.clone()),
+        Gate::installed(),
     );
     eventually(|| !sessions.state().recovering).await;
     let admission = sessions.admit(L::game(), L::account()).unwrap();
@@ -1166,7 +1200,7 @@ pub(crate) async fn hand_off_makes_a_windows_launch_wait_for_the_voile_release_i
     let windows = wine::Installation::new(
         library.locations(),
         L::GAME,
-        Path::new(&receipt.directory),
+        crate::wine::Install::new(Path::new(&receipt.directory)),
         named,
     )
     .unwrap();
@@ -1199,7 +1233,11 @@ pub(crate) async fn a_windows_receipt_whose_launch_settings_cannot_be_resolved_e
     library.install_voile();
     let (events, record) = recorded();
     let runtimes = FakeRuntimes::new(&[], record);
-    let sessions = Sessions::<L::G>::new(Box::new(|| Ok(None)), Runtimes::from_source(runtimes));
+    let sessions = Sessions::<L::G>::with(
+        Box::new(|| Ok(None)),
+        Runtimes::from_source(runtimes),
+        Gate::installed(),
+    );
     eventually(|| !sessions.state().recovering).await;
     let receipt = library.nameless();
     // A folder with no name of its own, such as `..`: no prefix is named after

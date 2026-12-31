@@ -77,7 +77,11 @@ fn each_engine_scopes_the_sweep_to_the_game_and_spares_obelisk() {
         runtime: "/lib/Voile/v1".into(),
         prefix: "/lib/Prefixes/Peak".into(),
         log: "/logs/wine-Peak.log".into(),
-        settings: Settings::default(),
+        settings: Settings {
+            engine: wine::Engine::Rosetta,
+            graphics: wine::Graphics::D3DMetal,
+            ..Settings::default()
+        },
     };
     let windows = Scope::of(&game, Some(&rosetta), Some(7), own);
     assert_eq!(

@@ -84,8 +84,6 @@ struct SettingsView: View {
                             ObeliskCardDivider()
                             overlay
                             ObeliskCardDivider()
-                            sharePerformance
-                            ObeliskCardDivider()
                             protonExperimental
                             ObeliskCardDivider()
                             protonGe
@@ -270,20 +268,6 @@ struct SettingsView: View {
             : DownloadFormatting.speed(Double(downloads.speedLimit), in: downloads.speedUnit)
     }
 
-    private var sharePerformance: some View {
-        ObeliskRow(title: L10n.string("ui.settings.share_performance")) {
-            SymbolTile(name: "chart.bar.fill", colors: TileColors.violet)
-        } detail: {
-            Text(L10n.string("ui.settings.share_performance_description"))
-        } accessory: {
-            Toggle(L10n.string("ui.settings.share_performance"), isOn: $model.sharesGamePerformance)
-                .toggleStyle(.switch)
-                .labelsHidden()
-                .pointerCursor()
-                .accessibilityIdentifier("settings-share-performance")
-        }
-    }
-
     private var protonExperimental: some View {
         optionalProtonRow(
             pe: model.protonExperimental,
@@ -377,20 +361,21 @@ struct SettingsView: View {
             break
         }
         let status = pe.status
+        let stateText: String
         if status.installed {
             let size = ByteCountFormatter.string(fromByteCount: Int64(status.installedBytes), countStyle: .file)
-            return status.enabled
+            stateText = status.enabled
                 ? L10n.string("ui.settings.proton_experimental_installed_size", size)
                 : L10n.string("ui.settings.proton_experimental_installed_opt_out_size", size)
-        }
-        if status.enabled {
-            return L10n.string("ui.settings.proton_experimental_pending")
-        }
-        if status.downloadBytes > 0 {
+        } else if status.enabled {
+            stateText = L10n.string("ui.settings.proton_experimental_pending")
+        } else if status.downloadBytes > 0 {
             let size = ByteCountFormatter.string(fromByteCount: Int64(status.downloadBytes), countStyle: .file)
-            return L10n.string("ui.settings.proton_experimental_download_size", size)
+            stateText = L10n.string("ui.settings.proton_experimental_download_size", size)
+        } else {
+            stateText = L10n.string("ui.settings.proton_not_installed")
         }
-        return L10n.string("ui.settings.proton_not_installed")
+        return "\(pe.buildInfo) • \(stateText)"
     }
 
     private var overlay: some View {
@@ -560,6 +545,8 @@ struct SettingsView: View {
             }
             ObeliskCardDivider()
             libraryFolder
+            ObeliskCardDivider()
+            turnOffExtraLogging
         }
     }
 
@@ -718,6 +705,20 @@ struct SettingsView: View {
                                 identifier: "settings-show-library-folder") {
                 NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: model.libraryDirectory)
             }
+        }
+    }
+
+    private var turnOffExtraLogging: some View {
+        ObeliskRow(title: L10n.string("ui.settings.turn_off_extra_logging")) {
+            SymbolTile(name: "doc.text.fill", colors: TileColors.grey)
+        } detail: {
+            Text(L10n.string("ui.settings.turn_off_extra_logging_description"))
+        } accessory: {
+            Toggle(L10n.string("ui.settings.turn_off_extra_logging"), isOn: $model.turnOffExtraLogging)
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .pointerCursor()
+                .accessibilityIdentifier("settings-turn-off-extra-logging")
         }
     }
 }
@@ -1355,7 +1356,7 @@ private struct SettingsStoreRow: View {
                         .foregroundStyle(.primary)
                     Text(verbatim: "·")
                 }
-                Text([L10n.string("ui.library.game_count", Int64(games)),
+                Text([section.gameCount(games),
                       installed > 0 ? L10n.string("ui.home.installed_count", Int64(installed)) : nil]
                     .compactMap { $0 }
                     .joined(separator: " · "))

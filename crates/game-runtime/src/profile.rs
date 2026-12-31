@@ -10,10 +10,10 @@
 //! keeps the one it was built with. Each entry is checked as it is read, and
 //! one that sets what a profile may not is left out. It names a game by its
 //! storefronts' ids, or by a file of its installation, which finds the game
-//! whatever the storefront. A game it does not name whose installation holds
-//! Easy Anti-Cheat, which refuses Rosetta's Wine, runs on the Linux engine;
-//! every other one runs with the defaults, in Rosetta's Wine with D3DMetal.
-//! The player's launch settings apply over it.
+//! whatever the storefront. A game it does not name runs with the defaults,
+//! on the Linux engine with DXMT (and Easy Anti-Cheat installations
+//! automatically pick up their bootstrapper there as well). The player's
+//! launch settings apply over it.
 use crate::{
     easy_anti_cheat::{self, EasyAntiCheat},
     pe::Program,
@@ -22,6 +22,9 @@ use crate::{
 };
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path, sync::LazyLock};
+
+mod process;
+pub(crate) use process::{Processes, Rendering};
 
 const TABLE: &str = include_str!("../profiles.json");
 /// The table's file, on Obelisk's `main` and kept in the library.
@@ -48,6 +51,11 @@ pub enum Game<'a> {
     Xbox {
         product_id: &'a str,
     },
+    /// An Added program, by its id: no table entry names one by a storefront's
+    /// id, only by a file of its installation.
+    Added {
+        id: &'a str,
+    },
 }
 
 /// The ids a table entry names its game by, one for each storefront that
@@ -73,6 +81,7 @@ impl Game<'_> {
                 .is_some_and(|epic| epic.namespace == namespace && epic.app_name == app_name),
             Game::Gog { product_id } => names.gog == Some(product_id),
             Game::Xbox { product_id } => names.xbox == Some(product_id),
+            Game::Added { .. } => false,
         }
     }
 }
@@ -88,12 +97,20 @@ pub(crate) struct Profile {
     /// The program the game starts with instead of its publisher's, relative
     /// to the installation, when that one cannot run there.
     pub executable: Option<&'static str>,
+    /// Only substitute for this specific storefront target, if present.
+    pub replace_only: Option<&'static str>,
     /// Its installation's Easy Anti-Cheat bootstrapper, relative to it, which
     /// starts instead of a publisher's program the engine cannot run: that
     /// program would start it, and it starts the game.
     pub bootstrapper: Option<String>,
+    /// Rosetta process rules and the Epic parent shared by both Mac engines.
+    pub processes: Option<&'static Processes>,
     /// What it adds to the storefront's arguments, before the player's.
     pub arguments: &'static [String],
+    /// An explicit switch from the player or store takes precedence.
+    pub arguments_unless: &'static [String],
+    /// Leave Rosetta's AVX advertisement off for this game.
+    pub hide_avx: bool,
     /// The environment variables every Wine command of its prefix runs
     /// with, over Obelisk's own.
     pub variables: &'static BTreeMap<String, String>,
@@ -112,15 +129,23 @@ pub(crate) struct Profile {
 
 static NONE: BTreeMap<String, String> = BTreeMap::new();
 
+/// Entries in `profiles.json` that omit `"engine"` were authored for Rosetta's
+/// Wine (including Rosetta-only `hide_avx` and `processes` rules).
+const KNOWN_DEFAULT_ENGINE: Engine = Engine::Rosetta;
+
 impl Default for Profile {
     fn default() -> Self {
         Self {
-            engine: Engine::Rosetta,
-            graphics: Graphics::default_on(Engine::Rosetta),
+            engine: Engine::Linux,
+            graphics: Graphics::default_on(Engine::Linux),
             options: GraphicsOptions::default(),
             executable: None,
+            replace_only: None,
             bootstrapper: None,
+            processes: None,
             arguments: &[],
+            arguments_unless: &[],
+            hide_avx: false,
             variables: &NONE,
             dll_overrides: &NONE,
             minimum_voile: None,
@@ -146,8 +171,14 @@ struct Known {
     engine: Option<Engine>,
     graphics: Option<Graphics>,
     executable: Option<String>,
+    replace_only: Option<String>,
     #[serde(default)]
     arguments: Vec<String>,
+    #[serde(default)]
+    arguments_unless: Vec<String>,
+    #[serde(default)]
+    hide_avx: bool,
+    processes: Option<Processes>,
     #[serde(default)]
     variables: BTreeMap<String, String>,
     #[serde(default)]
@@ -214,19 +245,36 @@ fn inside(path: &str) -> bool {
 
 impl Known {
     fn allowed(&self) -> bool {
-        !self.name.is_empty()
+        // The ARM engine is experimental and always a player choice.
+        self.engine != Some(Engine::Arm64)
+            && !self.name.is_empty()
             && !self.note.is_empty()
             && (self.steam.is_some()
                 || self.epic.is_some()
                 || self.gog.is_some()
                 || self.xbox.is_some()
                 || self.path.is_some())
+            && self
+                .processes
+                .as_ref()
+                .is_none_or(|rules| rules.allowed_for(self))
             && self.variables.keys().all(|name| variable_allowed(name))
             && self
                 .dll_overrides
                 .iter()
                 .all(|(dll, mode)| dll_allowed(dll, mode))
             && self.executable.as_deref().is_none_or(inside)
+            && self
+                .replace_only
+                .as_deref()
+                .is_none_or(|path| self.executable.is_some() && self.path.is_none() && inside(path))
+            && self.arguments_unless.iter().all(|flag| {
+                !self.arguments.is_empty()
+                    && flag.starts_with(['-', '/'])
+                    && flag.len() > 1
+                    && !flag.contains([' ', '\t', '\r', '\n', '='])
+            })
+            && (!self.hide_avx || self.engine.unwrap_or(KNOWN_DEFAULT_ENGINE) == Engine::Rosetta)
             && self.path.as_deref().is_none_or(inside)
             && self
                 .minimum_voile
@@ -245,14 +293,18 @@ impl Known {
     }
 
     fn profile(&'static self) -> Profile {
-        let engine = self.engine.unwrap_or_default();
+        let engine = self.engine.unwrap_or(KNOWN_DEFAULT_ENGINE);
         Profile {
             engine,
             graphics: self.graphics.unwrap_or(Graphics::default_on(engine)),
             options: GraphicsOptions::default(),
             executable: self.executable.as_deref(),
+            replace_only: self.replace_only.as_deref(),
             bootstrapper: None,
+            processes: self.processes.as_ref(),
             arguments: &self.arguments,
+            arguments_unless: &self.arguments_unless,
+            hide_avx: self.hide_avx,
             variables: &self.variables,
             dll_overrides: &self.dll_overrides,
             minimum_voile: self.minimum_voile.as_deref(),

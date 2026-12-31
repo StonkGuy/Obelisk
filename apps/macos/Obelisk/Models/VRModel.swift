@@ -310,8 +310,8 @@ enum VROverlayShortcut: String, CaseIterable, Identifiable, Sendable {
         case .doubleTapX: "Double-tap X to show or hide unpinned windows and the Layout Toolbar."
         case .doubleTapMenu: "Double-tap Left Menu to show or hide unpinned windows and the Layout Toolbar."
         case .watchOnly:
-            watchEnabled ? "Use the wristwatch or VRmin Quick Settings to toggle Layout Mode."
-                : "Hold Left Menu and toggle Layout Mode in VRmin Quick Settings."
+            watchEnabled ? "Use the wristwatch or Obelisk VR Quick Settings to toggle Layout Mode."
+                : "Hold Left Menu and toggle Layout Mode in Obelisk VR Quick Settings."
         }
     }
 }
@@ -2554,7 +2554,7 @@ final class VRModel {
         guard isVRminUpdateAvailable, canUpdateDetectedQuest, let release = latestVRminRelease else { return }
         guard !autoUpdatedTags.contains(release.tagName) else { return }
         autoUpdatedTags.insert(release.tagName)
-        appendLog("[vrmin] Auto-updating VRmin to \(release.versionName) on \(device.modelName)…")
+        appendLog("[vr] Auto-updating Obelisk VR to \(release.versionName) on \(device.modelName)…")
         installLatestVRmin()
     }
 
@@ -2595,7 +2595,7 @@ final class VRModel {
 
         Task {
             let tempAPK = FileManager.default.temporaryDirectory
-                .appendingPathComponent("VRmin-\(release.versionName)-\(UUID().uuidString.prefix(8)).apk")
+                .appendingPathComponent("ObeliskVR-\(release.versionName)-\(UUID().uuidString.prefix(8)).apk")
             defer { try? FileManager.default.removeItem(at: tempAPK) }
 
             do {
@@ -2818,7 +2818,7 @@ final class VRModel {
         return cleaned.localizedCaseInsensitiveContains("meta") ? cleaned : "Meta \(cleaned)"
     }
 
-    nonisolated private static func parseADBDevices(_ output: String) -> [(serial: String, model: String, transport: VRminTransport, isQuest: Bool)] {
+    nonisolated static func parseADBDevices(_ output: String) -> [(serial: String, model: String, transport: VRminTransport, isQuest: Bool)] {
         var out: [(serial: String, model: String, transport: VRminTransport, isQuest: Bool)] = []
         for rawLine in output.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -2829,10 +2829,16 @@ final class VRModel {
             let isWiFi = serial.contains(":") || serial.contains("_adb-tls-")
             let rawModel = tokens.first(where: { $0.hasPrefix("model:") })
                 .map { String($0.dropFirst("model:".count)) } ?? ""
-            let lower = line.lowercased()
-            let isQuest = lower.contains("quest") || lower.contains("oculus") || lower.contains("seacliff")
-                || lower.contains("eureka") || lower.contains("hollywood") || lower.contains("panther")
-            out.append((serial, prettyModelName(rawModel), isWiFi ? .wifiADB : .usb, isQuest))
+            // Never infer permission to change USB functions from a serial number.
+            let isQuest = tokens.dropFirst(2).contains { token in
+                let fields = token.lowercased().split(separator: ":", maxSplits: 1)
+                guard fields.count == 2, ["model", "product", "device"].contains(String(fields[0])) else { return false }
+                let value = String(fields[1])
+                return value.contains("quest") || value.contains("oculus")
+                    || ["seacliff", "eureka", "hollywood", "panther"].contains(value)
+            }
+            let model = isQuest ? prettyModelName(rawModel) : rawModel.replacingOccurrences(of: "_", with: " ")
+            out.append((serial, model, isWiFi ? .wifiADB : .usb, isQuest))
         }
         return out
     }
@@ -2871,7 +2877,7 @@ final class VRModel {
         }
         guard let chosen = sorted.first else { return (nil, hasUnauthorized, nil, nil) }
 
-        let dump = runADB(adbPath, args: ["-s", chosen.serial, "shell", "dumpsys", "package", "com.vrmin.app"], timeoutSeconds: 10.0)
+        let dump = runADB(adbPath, args: ["-s", chosen.serial, "shell", "dumpsys", "package", "com.specialoperations.obeliskvr"], timeoutSeconds: 10.0)
         var versionCode: Int?
         var versionName: String?
         let confirmedNotInstalled = dump.status == 0 && dump.output.contains("Unable to find package")
@@ -2910,7 +2916,7 @@ final class VRModel {
                     detectedWiFiIP = String(candidate)
                 }
             }
-            if autoFixUsbNcm {
+            if autoFixUsbNcm && chosen.isQuest {
                 usbNcmFixedFrom = ensureUsbNcm(adbPath: adbPath, serial: chosen.serial)
             }
         }
@@ -2984,7 +2990,7 @@ final class VRModel {
     }
 
     nonisolated private static func sideloadAPK(adbPath: String, serial: String, apkPath: String) -> (ok: Bool, error: String) {
-        _ = runADB(adbPath, args: ["-s", serial, "shell", "am", "force-stop", "com.vrmin.app"], timeoutSeconds: 5.0)
+        _ = runADB(adbPath, args: ["-s", serial, "shell", "am", "force-stop", "com.specialoperations.obeliskvr"], timeoutSeconds: 5.0)
         var res = runADB(adbPath, args: ["-s", serial, "install", "-r", "-g", "--no-streaming", apkPath], timeoutSeconds: 90.0)
         if res.status != 0 && res.output.localizedCaseInsensitiveContains("unknown option") {
             res = runADB(adbPath, args: ["-s", serial, "install", "-r", "-g", apkPath], timeoutSeconds: 90.0)
@@ -3034,7 +3040,7 @@ final class VRModel {
         return VRminReleaseInfo(
             tagName: tagName,
             versionName: versionName,
-            title: (title?.isEmpty == false) ? title! : "VRmin \(versionName)",
+            title: (title?.isEmpty == false) ? title! : "Obelisk VR \(versionName)",
             releaseNotes: body,
             htmlURL: htmlURL,
             apkName: apkName,
@@ -3467,25 +3473,27 @@ final class VRModel {
         try? "\(on ? 1 : 0)\n".write(to: file, atomically: true, encoding: .utf8)
     }
 
-    static let micDriverInstallPath = "/Library/Audio/Plug-Ins/HAL/VRminMic.driver"
+    static let micDriverInstallPath = "/Library/Audio/Plug-Ins/HAL/ObeliskVRMic.driver"
+    static let legacyMicDriverInstallPath = "/Library/Audio/Plug-Ins/HAL/VRminMic.driver"
 
     var bundledMicDriverPath: String? {
         guard let res = Bundle.main.resourceURL else { return nil }
-        let driver = res.appendingPathComponent("VRRuntime/VRminMic.driver")
+        let driver = res.appendingPathComponent("VRRuntime/ObeliskVRMic.driver")
         return FileManager.default.fileExists(atPath: driver.path) ? driver.path : nil
     }
 
     func refreshMicDriverStatus() {
         micDriverInstalled = FileManager.default.fileExists(atPath: Self.micDriverInstallPath)
+            || FileManager.default.fileExists(atPath: Self.legacyMicDriverInstallPath)
     }
 
-    /// Installs (or removes) the bundled `VRminMic.driver` CoreAudio HAL plugin into
+    /// Installs (or removes) the bundled `ObeliskVRMic.driver` CoreAudio HAL plugin into
     /// `/Library/Audio/Plug-Ins/HAL/` using macOS's native administrator authorization prompt
-    /// and restarts `coreaudiod` so the `VRmin Mic` input device appears immediately.
+    /// and restarts `coreaudiod` so the `Obelisk VR Mic` input device appears immediately.
     func installMicDriver(remove: Bool = false) {
         guard !isInstallingMicDriver else { return }
         if !remove && bundledMicDriverPath == nil {
-            micDriverError = "VRminMic.driver is missing from this Obelisk bundle."
+            micDriverError = "ObeliskVRMic.driver is missing from this Obelisk bundle."
             return
         }
         isInstallingMicDriver = true
@@ -3523,8 +3531,8 @@ final class VRModel {
                 self.persistQuestMicToggle(self.useQuestMic)
             } else {
                 self.micDriverError = remove
-                    ? "Could not remove VRmin Mic driver (authorization cancelled)."
-                    : "Could not install VRmin Mic driver (authorization cancelled)."
+                    ? "Could not remove Obelisk VR Mic driver (authorization cancelled)."
+                    : "Could not install Obelisk VR Mic driver (authorization cancelled)."
             }
             self.isInstallingMicDriver = false
         }

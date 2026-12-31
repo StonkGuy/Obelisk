@@ -110,12 +110,13 @@ fn runtime_for(locations: &Locations, install: &Path, engine: Engine) -> PathBuf
         Engine::Linux | Engine::ProtonExperimental | Engine::ProtonGe => {
             let runtime = engine_runtime(locations);
             let prefix = engine
-                .prefix(&locations.wine_prefixes, install)
+                .prefix(&locations.wine_prefixes, crate::wine::Install::new(install))
                 .unwrap();
             fs::create_dir_all(prefix.join("drive_c/windows/system32")).unwrap();
             fs::write(prefix.join("system.reg"), "registry").unwrap();
             runtime
         }
+        Engine::Arm64 => unreachable!("these tests start no game on it"),
     }
 }
 
@@ -132,15 +133,13 @@ fn installed<S: Storefront>(
     fs::create_dir_all(install).unwrap();
     fs::write(install.join("Game.exe"), pe()).unwrap();
     let runtime = runtime_for(locations, install, engine);
-    if engine == Engine::Linux {
-        let choices = Choices {
-            engine: Some(Engine::Linux),
-            ..Choices::default()
-        };
-        receipt
-            .choose_launch_settings(&locations.library, choices)
-            .unwrap();
-    }
+    let choices = Choices {
+        engine: Some(engine),
+        ..Choices::default()
+    };
+    receipt
+        .choose_launch_settings(&locations.library, choices)
+        .unwrap();
     runtime
 }
 
@@ -343,7 +342,7 @@ fn boot_in_obelisk<L: Library>(folder: &Path) {
     installed(locations, &receipt, Engine::Linux);
     let install = Path::new(&receipt.directory);
     let prefix = Engine::Linux
-        .prefix(&locations.wine_prefixes, install)
+        .prefix(&locations.wine_prefixes, crate::wine::Install::new(install))
         .unwrap();
     fs::remove_file(prefix.join("system.reg")).unwrap();
     let wrapper = locations

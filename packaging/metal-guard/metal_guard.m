@@ -13,6 +13,7 @@
 // Opt out via OBELISK_METAL_GUARD=0.
 
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -40,8 +41,12 @@ typedef NSUInteger MTLRenderStages;
 
 // Dynamic ObjC runtime symbols so this dylib works cleanly in early Wine/Rosetta
 // load order without requiring eager framework initialization.
-static Class *(*fn_objc_copyClassList)(unsigned int *outCount) = NULL;
-static const char *(*fn_class_getName)(Class cls) = NULL;
+// IMPORTANT: Never use objc_copyClassList() — on macOS 27+, it calls
+// realizeAllClasses() across every Swift/ObjC framework in the dyld shared cache
+// (e.g. BiomeStreams) and aborts during early initialization. Instead we inspect
+// only the loaded AGXMetal image via objc_copyClassNamesForImage() + objc_getClass().
+static const char **(*fn_objc_copyClassNamesForImage)(const char *image, unsigned int *outCount) = NULL;
+static Class (*fn_objc_getClass)(const char *name) = NULL;
 static SEL (*fn_sel_registerName)(const char *str) = NULL;
 static Method (*fn_class_getInstanceMethod)(Class cls, SEL name) = NULL;
 static IMP (*fn_method_getImplementation)(Method m) = NULL;
@@ -76,7 +81,7 @@ static size_t g_entry_count = 0;
 static SEL g_sels[SLOT_COUNT] = {0};
 
 static bool resolve_objc_runtime(void) {
-    if (fn_objc_copyClassList != NULL) {
+    if (fn_objc_copyClassNamesForImage != NULL) {
         return true;
     }
     void *h = dlopen_from("/usr/lib/libobjc.A.dylib", RTLD_LAZY | RTLD_NOLOAD,
@@ -84,8 +89,9 @@ static bool resolve_objc_runtime(void) {
     if (h == NULL) {
         return false;
     }
-    fn_objc_copyClassList = (Class *(*)(unsigned int *))dlsym(h, "objc_copyClassList");
-    fn_class_getName = (const char *(*)(Class))dlsym(h, "class_getName");
+    fn_objc_copyClassNamesForImage =
+        (const char **(*)(const char *, unsigned int *))dlsym(h, "objc_copyClassNamesForImage");
+    fn_objc_getClass = (Class (*)(const char *))dlsym(h, "objc_getClass");
     fn_sel_registerName = (SEL (*)(const char *))dlsym(h, "sel_registerName");
     fn_class_getInstanceMethod = (Method (*)(Class, SEL))dlsym(h, "class_getInstanceMethod");
     fn_method_getImplementation = (IMP (*)(Method))dlsym(h, "method_getImplementation");
@@ -93,10 +99,10 @@ static bool resolve_objc_runtime(void) {
     fn_object_getClass = (Class (*)(id))dlsym(h, "object_getClass");
     fn_class_getSuperclass = (Class (*)(Class))dlsym(h, "class_getSuperclass");
 
-    if (!fn_objc_copyClassList || !fn_class_getName || !fn_sel_registerName ||
+    if (!fn_objc_copyClassNamesForImage || !fn_objc_getClass || !fn_sel_registerName ||
         !fn_class_getInstanceMethod || !fn_method_getImplementation ||
         !fn_method_setImplementation || !fn_object_getClass || !fn_class_getSuperclass) {
-        fn_objc_copyClassList = NULL;
+        fn_objc_copyClassNamesForImage = NULL;
         return false;
     }
 
@@ -310,25 +316,20 @@ static bool is_agx_encoder_class_name(const char *name) {
     return strncmp(name, "AGX", 3) == 0 && strstr(name, "CommandEncoder") != NULL;
 }
 
-static void install_agx_guards_locked(void) {
-    if (g_disabled || g_patched) {
-        return;
-    }
-    if (!resolve_objc_runtime()) {
-        return;
-    }
-
+static void patch_agx_image_locked(const char *image_path, bool *any_patched) {
     unsigned int class_count = 0;
-    Class *classes = fn_objc_copyClassList(&class_count);
-    if (classes == NULL) {
+    const char **names = fn_objc_copyClassNamesForImage(image_path, &class_count);
+    if (names == NULL) {
         return;
     }
 
-    bool any_patched = false;
     for (unsigned int i = 0; i < class_count; i++) {
-        Class cls = classes[i];
-        const char *name = fn_class_getName(cls);
+        const char *name = names[i];
         if (!is_agx_encoder_class_name(name)) {
+            continue;
+        }
+        Class cls = fn_objc_getClass(name);
+        if (cls == Nil) {
             continue;
         }
 
@@ -385,10 +386,41 @@ static void install_agx_guards_locked(void) {
                 fn_method_setImplementation(methods[s], replacement_for_slot(s));
             }
         }
-        any_patched = true;
+        *any_patched = true;
     }
 
-    free(classes);
+    free(names);
+}
+
+static void install_agx_guards_locked(void) {
+    if (g_disabled || g_patched) {
+        return;
+    }
+
+    uint32_t image_count = _dyld_image_count();
+    bool has_agx = false;
+    for (uint32_t i = 0; i < image_count; i++) {
+        const char *img = _dyld_get_image_name(i);
+        if (img != NULL && strstr(img, "AGXMetal") != NULL) {
+            has_agx = true;
+            break;
+        }
+    }
+    if (!has_agx) {
+        return;
+    }
+    if (!resolve_objc_runtime()) {
+        return;
+    }
+
+    bool any_patched = false;
+    for (uint32_t i = 0; i < image_count; i++) {
+        const char *img = _dyld_get_image_name(i);
+        if (img != NULL && strstr(img, "AGXMetal") != NULL) {
+            patch_agx_image_locked(img, &any_patched);
+        }
+    }
+
     if (any_patched) {
         g_patched = true;
     }
@@ -415,6 +447,8 @@ static void obelisk_metal_guard_init(void) {
         g_disabled = true;
         return;
     }
+    // Only patch if AGXMetal is already mapped; otherwise obelisk_dlopen()
+    // installs the guards lazily when Metal loads the AGXMetal driver bundle.
     pthread_mutex_lock(&g_lock);
     install_agx_guards_locked();
     pthread_mutex_unlock(&g_lock);

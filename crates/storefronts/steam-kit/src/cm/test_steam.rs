@@ -50,6 +50,8 @@ pub(crate) struct World {
     pub(crate) cdn_host: String,
     /// The hosts it lists after, each for the apps named only, in this order.
     pub(crate) restricted_hosts: Vec<(String, Vec<u32>)>,
+    /// Steam's error for a key requested under a particular (depot, app).
+    pub(crate) key_errors: HashMap<(u32, u32), i32>,
     /// The depots whose manifests Steam refuses a request code for.
     pub(crate) refused_manifests: Vec<u32>,
 }
@@ -61,6 +63,7 @@ impl World {
             packages,
             cdn_host: NO_CDN_ADDRESS.into(),
             restricted_hosts: Vec::new(),
+            key_errors: HashMap::new(),
             refused_manifests: Vec::new(),
         }
     }
@@ -122,6 +125,9 @@ pub(crate) struct AppSpec {
     free_to_download: bool,
     launches: Vec<(String, String)>,
     depots: Vec<DepotSpec>,
+    dlcs: Vec<u32>,
+    install_script: Option<String>,
+    parent: Option<u32>,
     /// Its branches: name, build id, when it was updated, password required.
     branches: Vec<(String, u64, i64, bool)>,
 }
@@ -135,6 +141,9 @@ impl AppSpec {
             free_to_download: false,
             launches: Vec::new(),
             depots: Vec::new(),
+            dlcs: Vec::new(),
+            install_script: None,
+            parent: None,
             branches: Vec::new(),
         }
     }
@@ -174,16 +183,48 @@ impl AppSpec {
         self
     }
 
+    pub(crate) fn depots_in_dlc(mut self, dlcs: &[u32]) -> Self {
+        self.dlcs = dlcs.to_vec();
+        self
+    }
+
+    pub(crate) fn install_script(mut self, name: &str) -> Self {
+        self.install_script = Some(name.into());
+        self
+    }
+
+    pub(crate) fn dlc_of(mut self, parent: u32) -> Self {
+        self.parent = Some(parent);
+        self
+    }
+
     /// The app as PICS sends it, in text KeyValues.
     fn pics(&self) -> String {
         let mut text = format!(
-            r#""appinfo" {{ "appid" "{}" "common" {{ "name" "{}" "oslist" "{}" "freetodownload" "{}" }}"#,
+            r#""appinfo" {{ "appid" "{}" "common" {{ "name" "{}" "oslist" "{}" "freetodownload" "{}""#,
             self.id,
             self.name,
             self.platforms,
             u8::from(self.free_to_download)
         );
-        text.push_str(r#" "config" { "launch" {"#);
+        if let Some(parent) = self.parent {
+            write!(text, r#" "type" "DLC" "parent" "{parent}""#).unwrap();
+        }
+        text.push_str(" }");
+        text.push_str(r#" "extended" {"#);
+        if let Some(script) = &self.install_script {
+            write!(text, r#" "installscript" "{script}""#).unwrap();
+        }
+        if !self.dlcs.is_empty() {
+            let ids = self
+                .dlcs
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            write!(text, r#" "listofdlc" "{ids}""#).unwrap();
+        }
+        text.push_str(r#" } "config" { "launch" {"#);
         for (index, (executable, oslist)) in self.launches.iter().enumerate() {
             write!(
                 text,
@@ -192,6 +233,9 @@ impl AppSpec {
             .unwrap();
         }
         text.push_str(r#" } } "depots" {"#);
+        if !self.dlcs.is_empty() {
+            text.push_str(r#" "hasdepotsindlc" "1""#);
+        }
         for depot in &self.depots {
             text.push_str(&depot.pics());
         }
@@ -356,7 +400,15 @@ impl Steam {
             world,
             requests: Vec::new(),
         };
-        let licenses = steam
+        steam.push_licenses(&connection).await;
+        (Client::with_test_cdn(connection, cdn), steam)
+    }
+
+    /// Wait for the new list to reach the connection before the next content query.
+    pub(crate) async fn push_licenses(&mut self, connection: &SteamConnection) {
+        let mut pushed = connection.licenses.clone();
+        pushed.mark_unchanged();
+        let licenses = self
             .world
             .packages
             .iter()
@@ -369,15 +421,14 @@ impl Steam {
             result: Some(1),
             licenses,
         };
-        steam
-            .server
+        self.server
             .send(
                 LICENSE_LIST,
                 proto::Header::default(),
                 &list.encode_to_vec(),
             )
             .await;
-        (Client::with_test_cdn(connection, cdn), steam)
+        timeout(PATIENCE, pushed.changed()).await.unwrap().unwrap();
     }
 
     /// Runs `work`, which asks Steam, while Steam answers.
@@ -486,8 +537,12 @@ impl Steam {
                         depot: request.depot_id,
                         app: request.app_id,
                     });
+                    let result = self
+                        .world
+                        .key_errors
+                        .get(&(request.depot_id, request.app_id));
                     let response = proto::DepotKeyResponse {
-                        result: Some(1),
+                        result: Some(result.copied().unwrap_or(1)),
                         depot_id: request.depot_id,
                         key: depot_key(request.depot_id, request.app_id).to_vec(),
                     };

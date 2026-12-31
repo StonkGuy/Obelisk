@@ -3,10 +3,10 @@ use std::path::Path;
 
 use obelisk_core::{
     Platform,
-    launch::{LaunchDirectory, LaunchTarget},
+    launch::{LaunchDirectory, LaunchTarget, StoreLaunchOption},
 };
 
-use crate::cm::{AppInfo, LaunchConfig, supports_platform};
+use crate::cm::{AppInfo, ContentLicenses, LaunchConfig, supports_platform};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchPlan {
@@ -23,9 +23,23 @@ pub struct LaunchError(String);
 /// `branch` is the one the installation holds, none for `public`.
 pub fn plan(
     app: &AppInfo,
+    owned: &ContentLicenses,
     platform: Platform,
     branch: Option<&str>,
     directory: &Path,
+) -> Result<LaunchPlan, LaunchError> {
+    plan_option(app, owned, platform, branch, directory, None)
+}
+
+/// Like `plan`, but resolves a specific publisher launch entry when
+/// `option_index` is `Some`.
+pub fn plan_option(
+    app: &AppInfo,
+    owned: &ContentLicenses,
+    platform: Platform,
+    branch: Option<&str>,
+    directory: &Path,
+    option_index: Option<u32>,
 ) -> Result<LaunchPlan, LaunchError> {
     if !supports_platform(&app.os_list, platform) {
         return Err(LaunchError(
@@ -33,12 +47,26 @@ pub fn plan(
         ));
     }
     let root = LaunchDirectory::new(directory).map_err(shared_error)?;
-    let config = configuration_on(app, platform, branch)
-        .or_else(|| fallback_configuration(app, platform, "vr"))
-        .or_else(|| fallback_configuration(app, platform, "config"))
-        .ok_or(LaunchError(
-            "backend.steam.launch.noCompatibleConfiguration".into(),
-        ))?;
+    let config = match option_index {
+        Some(index) => app
+            .launch_configs
+            .get(index as usize)
+            .filter(|config| supports_platform(&config.os_list, platform))
+            .filter(|config| {
+                config
+                    .required_dlc
+                    .is_none_or(|id| owned.apps.contains(&id))
+            })
+            .ok_or_else(|| LaunchError("backend.steam.launch.noCompatibleConfiguration".into()))?,
+        None => default_configuration(app, owned, platform, branch).ok_or_else(|| {
+            LaunchError("backend.steam.launch.noCompatibleConfiguration".into())
+        })?,
+    };
+    // EA publishes a handoff to EA app in place of a local program.
+    // Never pass a store link to a shell or the system URL handler.
+    if is_ea_launcher_link(&config.executable) {
+        return Err(LaunchError("backend.steam.launch.eaAppRequired".into()));
+    }
     let target = root
         .resolve(
             platform,
@@ -54,41 +82,179 @@ pub fn plan(
     })
 }
 
-/// The publisher's launch option a public build for `platform` starts with.
-pub(crate) fn configuration(app: &AppInfo, platform: Platform) -> Option<&LaunchConfig> {
-    configuration_on(app, platform, None)
+/// Publisher-provided launch options available for this installed build,
+/// ordered with the default launch option first. Only entries whose
+/// executable exists inside `directory` are returned.
+pub fn options(
+    app: &AppInfo,
+    owned: &ContentLicenses,
+    platform: Platform,
+    branch: Option<&str>,
+    directory: &Path,
+) -> Vec<StoreLaunchOption> {
+    if !supports_platform(&app.os_list, platform) {
+        return Vec::new();
+    }
+    let Ok(root) = LaunchDirectory::new(directory) else {
+        return Vec::new();
+    };
+    let default_ptr = default_configuration(app, owned, platform, branch)
+        .map(|config| config as *const LaunchConfig);
+    let eligible = |config: &&LaunchConfig| {
+        supports_platform(&config.os_list, platform)
+            && config
+                .required_dlc
+                .is_none_or(|id| owned.apps.contains(&id))
+            && !config.launch_type.eq_ignore_ascii_case("uninstall")
+            && !config.launch_type.eq_ignore_ascii_case("update")
+            && !is_ea_launcher_link(&config.executable)
+    };
+    let branch_matches = |config: &LaunchConfig, target_branch: Option<&str>| {
+        config
+            .beta_key
+            .as_deref()
+            .is_none_or(|branches| names_branch(branches, target_branch))
+    };
+    let matching_branch: Vec<(usize, &LaunchConfig)> = app
+        .launch_configs
+        .iter()
+        .enumerate()
+        .filter(|(_, config)| eligible(config) && branch_matches(config, branch))
+        .collect();
+    let candidates = if !matching_branch.is_empty() {
+        matching_branch
+    } else if branch.is_some() {
+        let public: Vec<(usize, &LaunchConfig)> = app
+            .launch_configs
+            .iter()
+            .enumerate()
+            .filter(|(_, config)| eligible(config) && branch_matches(config, None))
+            .collect();
+        if !public.is_empty() {
+            public
+        } else {
+            app.launch_configs
+                .iter()
+                .enumerate()
+                .filter(|(_, config)| eligible(config))
+                .collect()
+        }
+    } else {
+        app.launch_configs
+            .iter()
+            .enumerate()
+            .filter(|(_, config)| eligible(config))
+            .collect()
+    };
+
+    let mut result = Vec::new();
+    for (idx, config) in candidates {
+        let Ok(index) = u32::try_from(idx) else {
+            continue;
+        };
+        if root
+            .resolve(
+                platform,
+                install_relative(&config.executable),
+                &config.arguments,
+                install_relative(&config.working_directory),
+            )
+            .is_err()
+        {
+            continue;
+        }
+        let is_default = default_ptr == Some(config as *const LaunchConfig);
+        let title = option_title(app, config, is_default);
+        result.push(StoreLaunchOption {
+            index,
+            title,
+            executable: config.executable.clone(),
+            is_default,
+        });
+    }
+    if let Some(pos) = result.iter().position(|opt| opt.is_default)
+        && pos > 0
+    {
+        let default = result.remove(pos);
+        result.insert(0, default);
+    }
+    result
 }
 
-/// The publisher's launch option a build for `platform` of `branch`, none
-/// for `public`, starts with. It prefers the options of that branch or of
-/// none: an option of other branches alone, as a development build's
-/// program, names a file the installation lacks. Another branch's build
-/// whose options none name takes the public branch's, as most of its files
-/// are the same. When no option of the branch can start the game, it would
-/// have none at all, so every option competes as it did before Obelisk read
-/// branches: a publisher may name its public branch in a way not known here,
-/// and a wrong program fails no worse than none.
+fn default_configuration<'a>(
+    app: &'a AppInfo,
+    owned: &ContentLicenses,
+    platform: Platform,
+    branch: Option<&str>,
+) -> Option<&'a LaunchConfig> {
+    configuration_on(app, owned, platform, branch)
+        .or_else(|| fallback_configuration(app, platform, "vr"))
+        .or_else(|| fallback_configuration(app, platform, "config"))
+}
+
+fn is_ea_launcher_link(executable: &str) -> bool {
+    executable
+        .split_once("://")
+        .is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("steam2ea") || scheme.eq_ignore_ascii_case("link2ea")
+        })
+}
+
+fn option_title(app: &AppInfo, config: &LaunchConfig, is_default: bool) -> String {
+    let trimmed = config.description.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    if is_default && !app.name.trim().is_empty() {
+        return app.name.trim().to_owned();
+    }
+    if config.launch_type.eq_ignore_ascii_case("config") {
+        return "Configure".into();
+    }
+    if config.launch_type.eq_ignore_ascii_case("editor") {
+        return "Editor".into();
+    }
+    if config.launch_type.eq_ignore_ascii_case("vr") {
+        return "VR Mode".into();
+    }
+    let normalized = config.executable.replace('\\', "/");
+    normalized
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&config.executable)
+        .to_owned()
+}
+
+/// Pick a program the platform supports and the account can run.
+/// Prefer the installed branch, then the public branch. Some publishers
+/// use a different name for the public branch, so try the remaining
+/// eligible programs if neither branch has one.
 pub(crate) fn configuration_on<'a>(
     app: &'a AppInfo,
+    owned: &ContentLicenses,
     platform: Platform,
     branch: Option<&str>,
 ) -> Option<&'a LaunchConfig> {
     let options = app
         .launch_configs
         .iter()
-        .filter(|config| supports_platform(&config.os_list, platform));
-    let of = |branch: Option<&str>| {
-        let options = options.clone();
-        let branch = branch.map(str::to_owned);
-        options.filter(move |config| {
+        .filter(|config| supports_platform(&config.os_list, platform))
+        .filter(|config| {
+            config
+                .required_dlc
+                .is_none_or(|id| owned.apps.contains(&id))
+        });
+    let on_branch = |branch| {
+        preferred(options.clone().filter(|config| {
             config
                 .beta_key
                 .as_deref()
-                .is_none_or(|branches| names_branch(branches, branch.as_deref()))
-        })
+                .is_none_or(|branches| names_branch(branches, branch))
+        }))
     };
-    preferred(of(branch))
-        .or_else(|| branch.and_then(|_| preferred(of(None))))
+    on_branch(branch)
+        .or_else(|| branch.and_then(|_| on_branch(None)))
         .or_else(|| preferred(options))
 }
 
@@ -172,6 +338,26 @@ fn launch_rank(config: &LaunchConfig) -> Option<u8> {
 mod tests {
     use super::*;
 
+    // Unless a case grants a DLC, only the base game is available.
+    fn plan(
+        app: &AppInfo,
+        platform: Platform,
+        branch: Option<&str>,
+        directory: &Path,
+    ) -> Result<LaunchPlan, LaunchError> {
+        super::plan(
+            app,
+            &ContentLicenses::default(),
+            platform,
+            branch,
+            directory,
+        )
+    }
+
+    fn configuration(app: &AppInfo, platform: Platform) -> Option<&LaunchConfig> {
+        configuration_on(app, &ContentLicenses::default(), platform, None)
+    }
+
     fn app(configs: Vec<LaunchConfig>) -> AppInfo {
         AppInfo {
             app_id: 42,
@@ -190,16 +376,42 @@ mod tests {
             executable: executable.into(),
             arguments: "--title \"My game\"".into(),
             working_directory: String::new(),
+            description: String::new(),
             launch_type: kind.into(),
             os_list: vec![os.into()],
             os_arch: None,
             beta_key: None,
+            required_dlc: None,
         }
     }
     fn file(root: &Path, relative: &str) {
         let path = root.join(relative);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, b"fixture, never executed").unwrap();
+    }
+
+    #[test]
+    fn ea_launcher_links_explain_the_requirement_without_opening_a_url() {
+        let root = tempfile::tempdir().unwrap();
+        for link in [
+            "steam2ea://launchgame/1237970?platform=steam&theme=tf2",
+            "link2ea://launchgame/3405690?platform=steam&theme=fc26",
+        ] {
+            let app = app(vec![config(link, "windows", "")]);
+            assert_eq!(
+                plan(&app, Platform::Windows, None, root.path())
+                    .unwrap_err()
+                    .to_string(),
+                "backend.steam.launch.eaAppRequired"
+            );
+        }
+        let other = app(vec![config("https://example.org", "windows", "")]);
+        assert_eq!(
+            plan(&other, Platform::Windows, None, root.path())
+                .unwrap_err()
+                .to_string(),
+            "backend.steam.launch.invalidPath"
+        );
     }
 
     #[test]
@@ -391,8 +603,9 @@ mod tests {
             on("public", "Game.exe"),
             on("previousbuild, legacy", "Game_old.exe"),
         ]);
+        let owned = ContentLicenses::default();
         let chosen = |branch| {
-            configuration_on(&game, Platform::Windows, branch)
+            configuration_on(&game, &owned, Platform::Windows, branch)
                 .unwrap()
                 .executable
                 .clone()
@@ -405,7 +618,7 @@ mod tests {
             on("previousbuild", "Game_old.exe"),
             on("public", "Game.exe"),
         ]);
-        let beta = configuration_on(&game, Platform::Windows, Some("beta")).unwrap();
+        let beta = configuration_on(&game, &owned, Platform::Windows, Some("beta")).unwrap();
         assert_eq!(beta.executable, "Game.exe");
     }
 
@@ -443,6 +656,16 @@ mod tests {
                 ..on("live", "Game", "default")
             },
         ]);
+        assert!(configuration(&game, Platform::Windows).is_none());
+    }
+
+    #[test]
+    fn falling_back_to_another_branch_still_requires_its_dlc() {
+        let game = app(vec![LaunchConfig {
+            beta_key: Some("development".into()),
+            required_dlc: Some(123),
+            ..config("test.exe", "windows", "default")
+        }]);
         assert!(configuration(&game, Platform::Windows).is_none());
     }
 
@@ -588,6 +811,39 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "backend.steam.launch.unclosedQuotes"
+        );
+    }
+
+    #[test]
+    fn lists_secondary_launch_options_and_resolves_by_index() {
+        let root = tempfile::tempdir().unwrap();
+        file(root.path(), "SonicGenerations.exe");
+        file(root.path(), "ConfigurationTool.exe");
+        let mut game_entry = config("SonicGenerations.exe", "windows", "");
+        game_entry.arguments.clear();
+        let mut config_entry = config("ConfigurationTool.exe", "windows", "");
+        config_entry.arguments.clear();
+        config_entry.description = "Configure".into();
+        let mut missing_entry = config("Missing.exe", "windows", "option1");
+        missing_entry.description = "Missing".into();
+        let mut game = app(vec![game_entry, config_entry, missing_entry]);
+        game.name = "Sonic Generations".into();
+
+        let owned = ContentLicenses::default();
+        let list = options(&game, &owned, Platform::Windows, None, root.path());
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].index, 0);
+        assert_eq!(list[0].title, "Sonic Generations");
+        assert!(list[0].is_default);
+        assert_eq!(list[1].index, 1);
+        assert_eq!(list[1].title, "Configure");
+        assert!(!list[1].is_default);
+
+        let secondary = plan_option(&game, &owned, Platform::Windows, None, root.path(), Some(1))
+            .unwrap();
+        assert_eq!(
+            Path::new(&secondary.target.executable).file_name().unwrap(),
+            "ConfigurationTool.exe"
         );
     }
 }

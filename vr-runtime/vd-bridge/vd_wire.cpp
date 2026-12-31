@@ -270,6 +270,9 @@ std::optional<TrackingSample> decode_tracking(std::span<const uint8_t> b)
 		dst.scroll_x = int8_t(b[ms + 16]);
 		dst.scroll_y = int8_t(b[ms + 17]);
 	}
+	// RawGamepadState is separate from RawControllerState in VD desktop mode.
+	s.gamepad_y[0] = get<int16_t>(b, fd_off::gamepad + 6);
+	s.gamepad_y[1] = get<int16_t>(b, fd_off::gamepad + 10);
 	size_t c = fd_off::controller;
 	s.input.buttons = get<uint16_t>(b, c);
 	s.input.touches = get<uint16_t>(b, c + 2);
@@ -302,6 +305,36 @@ std::optional<TrackingSample> decode_tracking(std::span<const uint8_t> b)
 		p.angular_velocity = get_vec(b, o + 52);
 		p.tracked = b[o + 64];
 		p.battery = int8_t(b[o + 65]);
+
+		// VD HandsState: active flags, two 26-joint arrays, two aligned aim states.
+		// Only use hand data for the hand currently driving this controller slot.
+		constexpr size_t joints = frame_data_base + 4, joint_stride = 56;
+		constexpr size_t hand_bytes = TrackingSample::joint_count * joint_stride;
+		constexpr size_t aims = (joints + 2 * hand_bytes + 7) & ~size_t(7);
+		static_assert(aims + 2 * 56 == frame_data_hands);
+		if (b.size() >= frame_data_hands && b[frame_data_base + i] &&
+		    ((p.tracked & controller_hand_tracked) || !(p.tracked & controller_tracked)))
+		{
+			auto read_pose = [&](size_t offset) -> std::optional<TrackingSample::HandPose> {
+				const Quat q = get_quat(b, offset);
+				const Vec3 pos = get_vec(b, offset + 16);
+				if (!valid_pose(q, pos) || (!pos.x && !pos.y && !pos.z))
+					return std::nullopt;
+				return TrackingSample::HandPose{norm_quat(q), pos};
+			};
+			// VD FingerJointStateArray is 1456 bytes per hand. Keep the original
+			// OpenXR joint order, starting with palm and wrist. Never compact gaps.
+			for (size_t j = 0; j < TrackingSample::joint_count; ++j)
+			{
+				auto joint = read_pose(joints + i * hand_bytes + j * joint_stride);
+				if (!joint) break;
+				s.joints[i][j] = *joint;
+				++s.valid_joints[i];
+			}
+			const size_t aim = aims + i * 56;
+			if (get<uint64_t>(b, aim) & 2) // XR_HAND_TRACKING_AIM_VALID_BIT_FB
+				s.hand_aim[i] = read_pose(aim + 8);
+		}
 	}
 	return s;
 }
@@ -344,6 +377,8 @@ std::vector<uint8_t> encode_tracking(const TrackingSample & s, size_t size)
 		b[ms + 16] = uint8_t(src.scroll_x);
 		b[ms + 17] = uint8_t(src.scroll_y);
 	}
+	put(b, fd_off::gamepad + 6, s.gamepad_y[0]);
+	put(b, fd_off::gamepad + 10, s.gamepad_y[1]);
 	size_t c = fd_off::controller;
 	put(b, c, s.input.buttons);
 	put(b, c + 2, s.input.touches);
@@ -664,8 +699,65 @@ size_t find_start_code(const uint8_t * data, size_t size, size_t from, size_t & 
 }
 } // namespace
 
+void StageOrigin::observe(const TrackingSample & sample)
+{
+	if (resolved || !sample.head.tracked || !valid_pose(sample.head.orientation, sample.head.position))
+		return;
+	// Some sessions already supply stage coordinates. For eye-relative poses,
+	// accept only a plausible floor distance, never a per-frame height clamp.
+	const float y = sample.head.position.y;
+	const float floor = std::abs(sample.floor_height);
+	if (y > 0.65f)
+		resolved = true;
+	else if (std::abs(y) <= 0.65f && floor >= 0.7f && floor <= 2.4f)
+	{
+		lift = floor;
+		resolved = true;
+	}
+}
+
+// VD EyeState follows the body joints. Two validity bytes and padding precede
+// two 28-byte poses (xyzw, xyz), then two confidences. FaceState follows
+// with validity, eye-following validity, padding, 70 weights and 2 confidences.
+// Copy only the fields consumed by VRCFaceTrackingOSC, never the raw frame.
+bool build_face_packet(std::span<const uint8_t> frame, std::vector<uint8_t> & packet)
+{
+	packet.clear();
+	if (frame.size() != frame_data_eye && frame.size() != frame_data_face)
+		return false;
+	constexpr size_t eye = frame_data_body, face = frame_data_eye;
+	static_assert(face - eye == 4 + 2 * 28 + 8);
+	static_assert(frame_data_face - face == 4 + 70 * 4 + 8);
+	const bool expressions = frame.size() == frame_data_face && frame[face] == 1;
+	packet.resize(44 + (expressions ? 70 * 4 : 0), 0);
+	packet[0] = 0x0c;
+	auto unit = [](float x) { return std::isfinite(x) ? std::clamp(x, 0.f, 1.f) : 0.f; };
+	for (size_t i = 0; i < 2; ++i)
+	{
+		Quat q = get_quat(frame, eye + 4 + 28 * i);
+		if (frame[eye + i] == 1 && valid_pose(q, {}))
+		{
+			packet[1] |= uint8_t(1u << i);
+			put_quat(packet, 4 + 16 * i, norm_quat(q));
+			put(packet, 36 + 4 * i, unit(get<float>(frame, eye + 60 + 4 * i)));
+		}
+		else
+			put_quat(packet, 4 + 16 * i, Quat{});
+	}
+	if (expressions)
+	{
+		packet[1] |= 4;
+		packet[2] = 70;
+		for (size_t i = 0; i < 70; ++i)
+			put(packet, 44 + 4 * i, unit(get<float>(frame, face + 4 + 4 * i)));
+	}
+	if (packet[1]) return true;
+	packet.clear();
+	return false;
+}
+
 void build_pose_json(uint32_t seq, const TrackingSample & t, float ipd, const std::array<FovRad, 2> & fov,
-                     std::array<EyePose, 2> & eyes_out, std::string & scratch, FovJsonCache * fov_cache)
+					 std::array<EyePose, 2> & eyes_out, std::string & scratch, FovJsonCache * fov_cache, float stage_lift, bool use_touch)
 {
 	FovJsonCache local_cache;
 	FovJsonCache & cache = fov_cache ? *fov_cache : local_cache;
@@ -674,6 +766,9 @@ void build_pose_json(uint32_t seq, const TrackingSample & t, float ipd, const st
 	bool head_ok = valid_pose(t.head.orientation, t.head.position);
 	Quat hq = head_ok ? norm_quat(t.head.orientation) : Quat{0, 0, 0, 1};
 	Vec3 hp = head_ok ? t.head.position : Vec3{0, 1.5f, 0};
+	// eyes_out goes back to VD for reprojection in its original tracking space.
+	// Only the game and lobby receive the floor-relative coordinates.
+	const float lift = head_ok ? stage_lift : 0.f;
 	float half_ipd = std::clamp(ipd * 0.5f, 0.025f, 0.042f);
 	for (int e = 0; e < 2; ++e)
 	{
@@ -692,7 +787,9 @@ void build_pose_json(uint32_t seq, const TrackingSample & t, float ipd, const st
 	{
 		if (e == 1)
 			scratch.push_back(',');
-		build_view_matrix(eyes_out[e].orientation, eyes_out[e].position, vmat);
+		auto stage_eye = eyes_out[e].position;
+		stage_eye.y += lift;
+		build_view_matrix(eyes_out[e].orientation, stage_eye, vmat);
 		scratch.append(cache.proj_prefix[e]);
 		for (int i = 0; i < 16; ++i)
 		{
@@ -707,7 +804,7 @@ void build_pose_json(uint32_t seq, const TrackingSample & t, float ipd, const st
 	for (int e = 0; e < 2; ++e)
 	{
 		scratch.push_back(','); append_f32(scratch, eyes_out[e].position.x);
-		scratch.push_back(','); append_f32(scratch, eyes_out[e].position.y);
+		scratch.push_back(','); append_f32(scratch, eyes_out[e].position.y + lift);
 		scratch.push_back(','); append_f32(scratch, eyes_out[e].position.z);
 		scratch.push_back(','); append_f32(scratch, eyes_out[e].orientation.x);
 		scratch.push_back(','); append_f32(scratch, eyes_out[e].orientation.y);
@@ -720,7 +817,9 @@ void build_pose_json(uint32_t seq, const TrackingSample & t, float ipd, const st
 	for (int h = 0; h < 2; ++h)
 	{
 		const auto & cp = t.controller[h];
-		bool trk = (cp.tracked & controller_tracked) != 0 and valid_pose(cp.orientation, cp.position);
+		const bool has_pose = (cp.tracked & (controller_tracked | controller_hand_tracked)) &&
+		                      valid_pose(cp.orientation, cp.position);
+		bool trk = has_pose || t.valid_joints[h] || t.hand_aim[h];
 		if (not trk)
 		{
 			static constexpr char kUntracked27[] = ",0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0";
@@ -728,24 +827,49 @@ void build_pose_json(uint32_t seq, const TrackingSample & t, float ipd, const st
 			continue;
 		}
 		bool r = (h == 1);
-		Quat cq = norm_quat(cp.orientation);
-		Vec3 cpos = cp.position;
+		const auto * aim = t.hand_aim[h] ? &*t.hand_aim[h] : nullptr;
+		if (!aim && !has_pose) aim = &t.joints[h][0];
+		Quat cq = aim ? aim->orientation : norm_quat(cp.orientation);
+		Vec3 cpos = aim ? aim->position : cp.position;
 		scratch.append(",1", 2);
-		char tup[256];
-		size_t tlen = 0;
-		auto add_tup = [&](float val) {
-			tup[tlen++] = ',';
-			tlen += format_f32(tup + tlen, val);
+		cpos.y += stage_lift;
+		auto append_pose = [&](Vec3 pos, Quat orientation) {
+			for (float value : {pos.x, pos.y, pos.z, orientation.x, orientation.y, orientation.z, orientation.w})
+			{
+				scratch.push_back(',');
+				append_f32(scratch, value);
+			}
 		};
-		add_tup(cpos.x);
-		add_tup(cpos.y);
-		add_tup(cpos.z);
-		add_tup(cq.x);
-		add_tup(cq.y);
-		add_tup(cq.z);
-		add_tup(cq.w);
-		scratch.append(tup, tlen);
-		scratch.append(tup, tlen);
+		if (t.valid_joints[h])
+		{
+			// VRMin gGripPose: turn the palm basis around local Z so +Y faces
+			// the thumb, then move 2 cm inward along the original palm normal.
+			const auto & palm = t.joints[h][0];
+			const Quat q = palm.orientation;
+			constexpr float w = 0.70710678f;
+			const float z = h == 0 ? -w : w;
+			const Vec3 d = rotate_vec(q, {0, -0.02f, 0});
+			const auto & p = palm.position;
+			append_pose({p.x+d.x, p.y+d.y+stage_lift, p.z+d.z},
+			            {q.x*w + q.y*z, q.y*w - q.x*z, q.z*w + q.w*z, q.w*w - q.z*z});
+		}
+		// Treat VD's single tracked Touch pose as aim. VRmin sends grip first, then aim.
+		// SteamVR resources/rendermodels/oculus_quest_pro_controller_{left,right}:
+		// worldGrip = worldAim * inverse(modelAim) * modelGrip. Mirrored X origins cancel.
+		else if (use_touch && !aim && !(cp.tracked & controller_hand_tracked))
+		{
+			constexpr float halfRad = 3.14159265359f / 360.f;
+			constexpr float aimX = -39.4f, gripX = 20.6f;
+			static const Quat inverseAim{std::sin(-aimX * halfRad), 0, 0, std::cos(-aimX * halfRad)};
+			static const Vec3 delta = rotate_vec(inverseAim, {0, -0.00182941f - (-0.03894766f), 0.1019482f - 0.00949694f});
+			static const float s = std::sin((gripX - aimX) * halfRad), c = std::cos((gripX - aimX) * halfRad);
+			const Vec3 d = rotate_vec(cq, delta);
+			append_pose({cpos.x + d.x, cpos.y + d.y, cpos.z + d.z},
+			            {cq.x*c + cq.w*s, cq.y*c + cq.z*s, cq.z*c - cq.y*s, cq.w*c - cq.x*s});
+		}
+		else
+			append_pose(cpos, cq);
+		append_pose(cpos, cq);
 
 		const auto & in = t.input;
 		scratch.push_back(','); append_f32(scratch, in.trigger[h] / 255.0f);
@@ -761,15 +885,69 @@ void build_pose_json(uint32_t seq, const TrackingSample & t, float ipd, const st
 		append_bit((in.touches & (r ? touch_b : touch_y)) != 0);
 		append_bit(h == 0 and (in.buttons & button_enter) != 0);
 	}
-	scratch.append("]}");
+	scratch.push_back(']');
+	// VRMin sends absolute stage-space joint poses alongside the 77 XR values.
+	// The grip basis conversion belongs to the emulated controller only.
+	for (int h = 0; h < 2; ++h)
+	{
+		if (t.valid_joints[h] != TrackingSample::joint_count) continue;
+		scratch.append(h ? ",\"hj1\":[" : ",\"hj0\":[");
+		bool first = true;
+		for (const auto & joint : t.joints[h])
+		{
+			const auto & p = joint.position;
+			const auto & q = joint.orientation;
+			for (float value : {p.x, p.y + stage_lift, p.z, q.x, q.y, q.z, q.w})
+			{
+				if (!first) scratch.push_back(',');
+				append_f32(scratch, value);
+				first = false;
+			}
+		}
+		scratch.push_back(']');
+	}
+	scratch.push_back('}');
 }
 
-bool build_desktop_input_json(const DesktopInputState & cur, const DesktopInputState & prev, std::string & out)
+int DesktopStickScroll::pixels(const TrackingSample & sample, int64_t now)
+{
+	// Integrate stick deflection over time, independent of headset refresh rate.
+	auto strongest = [](const int16_t (&y)[2]) {
+		return std::abs(int(y[0])) > std::abs(int(y[1])) ? int(y[0]) : int(y[1]);
+	};
+	constexpr double dead_zone = 0.18;
+	int axis = strongest(sample.input.thumb_y);
+	// Only use the alternate axes with a live VD desktop pointer. Leave ordinary
+	// gamepad input alone when using the Mac mouse or playing a game.
+	if (std::abs(axis) <= dead_zone * 32767 &&
+	    (sample.desktop.pointer[0].active || sample.desktop.pointer[1].active))
+		axis = strongest(sample.gamepad_y);
+	const auto & mouse = sample.desktop.mouse;
+	const double strength = std::min(1.0, std::abs(axis) / 32767.0);
+	const int64_t dt = now - last_ns;
+	last_ns = now;
+	if (strength <= dead_zone || mouse.scroll_y || dt <= 0 || dt > 100000000)
+	{
+		remainder = 0;
+		return 0;
+	}
+	const double travel = (strength - dead_zone) / (1 - dead_zone);
+	if (remainder * axis < 0) remainder = 0;
+	remainder += std::copysign(500.0 * travel * (0.25 + 0.75 * travel) * dt / 1e9, axis);
+	const int delta = int(remainder);
+	remainder -= delta;
+	return delta;
+}
+
+bool build_desktop_input_json(const DesktopInputState & cur, const DesktopInputState & prev,
+                              std::string & out, int scroll_pixels)
 {
 	bool p_emit[2] = {not(cur.pointer[0] == prev.pointer[0]), not(cur.pointer[1] == prev.pointer[1])};
-	bool m_motion = cur.mouse.active and ((std::isfinite(cur.mouse.x) and cur.mouse.x != 0.0f) or
-	                                      (std::isfinite(cur.mouse.y) and cur.mouse.y != 0.0f) or
-	                                      cur.mouse.scroll_x != 0 or cur.mouse.scroll_y != 0);
+	// Wheel deltas are independent of mouse motion. Consecutive identical
+	// deltas are separate events, including when pointing with a controller.
+	bool m_motion = cur.mouse.scroll_x != 0 || cur.mouse.scroll_y != 0 ||
+	                (cur.mouse.active && ((std::isfinite(cur.mouse.x) && cur.mouse.x != 0.0f) ||
+	                                      (std::isfinite(cur.mouse.y) && cur.mouse.y != 0.0f)));
 	bool m_emit = m_motion or not(cur.mouse == prev.mouse);
 	bool k_pressed = false;
 	for (const auto & k: cur.keys)
@@ -782,12 +960,17 @@ bool build_desktop_input_json(const DesktopInputState & cur, const DesktopInputS
 	}
 	bool k_emit = k_pressed or not(cur.keys == prev.keys);
 	bool locks_emit = (cur.lock_states != prev.lock_states);
-	if (not p_emit[0] and not p_emit[1] and not m_emit and not k_emit and not locks_emit)
+	if (!scroll_pixels and not p_emit[0] and not p_emit[1] and not m_emit and not k_emit and not locks_emit)
 		return false;
 
 	out.clear();
 	out.reserve(256);
 	out.append("{\"type\":\"vd_input\"");
+	if (scroll_pixels)
+	{
+		out.append(",\"scrollY\":");
+		append_i32(out, scroll_pixels);
+	}
 	for (int i = 0; i < 2; ++i)
 	{
 		if (not p_emit[size_t(i)])

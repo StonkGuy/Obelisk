@@ -73,39 +73,43 @@ struct OverlayStamp {
     proton_ge: bool,
 }
 
-/// Built-in pinned fallback for `v0.1.14-metalfx` so Obelisk FX can download
+/// Built-in pinned fallback for `v0.1.20-metalfx` so Obelisk FX can download
 /// and verify the runtime overlay directly from GitHub release assets even if
 /// GitHub's REST API is rate-limited.
 fn built_in() -> OverlayRelease {
     const BASE: &str =
-        "https://github.com/SpecialOperations/voile-lkd/releases/download/v0.1.14-metalfx";
+        "https://github.com/SpecialOperations/voile-lkd/releases/download/v0.1.20-metalfx";
     OverlayRelease {
-        tag: "v0.1.14-metalfx".into(),
+        tag: "v0.1.20-metalfx".into(),
         wsd: OverlayAsset {
             url: format!("{BASE}/wsd-arm64"),
-            size: 252_016,
-            sha256: "aea12325986fb8fc4a8f4e28bd2e280c3ddf89137195eca577d018f98b029f43".into(),
+            size: 340_464,
+            sha256: "adf436d017f4951ef4b65f5aa974646c9c4fe5fa72c6165115a6207a807576c8".into(),
         },
         fexdarwin_run: Some(OverlayAsset {
             url: format!("{BASE}/fexdarwin-run-arm64"),
-            size: 4_132_304,
-            sha256: "58f7620aff24693baef10dfc07138a69eeb9d2d0b37b1dc50da2b84fc8006ccf".into(),
+            size: 4_209_968,
+            sha256: "e41555f8de5e169fab3b989c9e880d7d2e6d03a05b6ef45e911a0f35da7ba759".into(),
         }),
         virgl_render_server: Some(OverlayAsset {
             url: format!("{BASE}/virgl_render_server-arm64"),
-            size: 1_651_392,
-            sha256: "56462f4ab0efec9b03eb6c8083c7bf93340b8d50e50ebcd1499410f4dda42796".into(),
+            size: 1_630_480,
+            sha256: "9bb8e4c696886c7ece40d7aac6fb6c80488e895fc9287b15dede25e6b02d16fd".into(),
         }),
         libvirglrenderer: Some(OverlayAsset {
             url: format!("{BASE}/libvirglrenderer.1.dylib-arm64"),
-            size: 2_066_768,
-            sha256: "28f3cb3c5d0b35cec17735ab0e421dbc187480f18b7aa0d5b6f05af595702916".into(),
+            size: 2_062_016,
+            sha256: "2d3e91c8098e919403fa6112aad804e7d1c3bca9cdb5de1d8e12db06c973fa0f".into(),
         }),
-        dxmt_native: None,
+        dxmt_native: Some(OverlayAsset {
+            url: format!("{BASE}/dxmt-native-arm64"),
+            size: 30_161_968,
+            sha256: "5e0d4b4915ffff224b9e018e280fbaeebb1f18744d237bdc26f2ed04f33ca14c".into(),
+        }),
         neptune_windows: Some(OverlayAsset {
             url: format!("{BASE}/neptune-windows-x86_64.tar.gz"),
-            size: 1_632_578,
-            sha256: "4fe54dce9a489c4089a06fd057789b8b64f6ae8e81085c9197d7f07cb3f7112a".into(),
+            size: 1_742_806,
+            sha256: "d32010d17a623bc355ea1bc415a03fd630c88ab832816ac2b26ad121a5ff4fd3".into(),
         }),
         gst_rtsp_root: Some(OverlayAsset {
             url: format!("{BASE}/gst-rtsp-root-x86_64.tar.gz"),
@@ -119,13 +123,13 @@ fn built_in() -> OverlayRelease {
         }),
         proton_experimental: Some(OverlayAsset {
             url: format!("{BASE}/wine-proton-experimental-x86_64.tar.gz"),
-            size: 140_892_843,
-            sha256: "614512380db21d7a2b21206e66ef9648966df5a54748df7e6ec39110ef6af29c".into(),
+            size: 153_250_741,
+            sha256: "51b050c47e51fe86a88c42862512d4de736185f7f64c56a222858600fa8da6ad".into(),
         }),
         proton_ge: Some(OverlayAsset {
             url: format!("{BASE}/wine-proton-ge-x86_64.tar.gz"),
-            size: 143_015_090,
-            sha256: "f3c22aa258a0f2fa2fd7dc50d92bdfebe415d15f0f24e0a15c39a4bea5285ebc".into(),
+            size: 143_622_418,
+            sha256: "1cc54a905f1c9f3028a992aa929105d3d0bfbc915a57bfbd92201e1f4f33b14c".into(),
         }),
     }
 }
@@ -671,7 +675,11 @@ fn matches_neptune(base_dir: &Path) -> bool {
         .and_then(|l| l.get("neptune"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    sha.starts_with("265be8a") || sha.starts_with("be783d9") || sha.starts_with("8dbe6c04")
+    sha.starts_with("265be8a")
+        || sha.starts_with("be783d9")
+        || sha.starts_with("8dbe6c04")
+        || sha.starts_with("f26c405")
+        || sha.starts_with("852de35")
 }
 
 fn has_compatible_wine_ffmpeg(base_dir: &Path) -> bool {
@@ -1221,7 +1229,7 @@ fn apply_staged_inner(
         }
         let win_dst = staged.join("linux/windows");
         fs::create_dir_all(&win_dst)?;
-        copy_dir_files(unpack.path(), &win_dst);
+        run_cmd("/usr/bin/ditto", &[unpack.path(), &win_dst])?;
     }
     if let Some(tarball) = &files.gst_rtsp_root {
         let unpack = tempfile::Builder::new()
@@ -1252,6 +1260,7 @@ fn apply_staged_inner(
             }
         }
     }
+    crate::wine::linux_engine::ensure_guest_ipv4_preference(&staged.join("linux/root"));
 
     let mut unpacked_wine: Option<tempfile::TempDir> = None;
     if let Some(tarball) = &files.wine_media_clipboard {
@@ -1441,7 +1450,8 @@ mod tests {
     fn built_in_release_has_valid_urls_and_checksums() {
         let rel = built_in();
         assert!(is_valid_release(&rel));
-        assert_eq!(rel.tag, "v0.1.14-metalfx");
+        assert_eq!(rel.tag, "v0.1.20-metalfx");
+        assert!(rel.dxmt_native.is_some());
         assert!(rel.neptune_windows.is_some());
         assert!(rel.gst_rtsp_root.is_some());
         assert!(rel.proton_experimental.is_some());

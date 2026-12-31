@@ -11,6 +11,7 @@ use obelisk_core::{Platform, launch::LaunchTarget};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -20,13 +21,17 @@ use std::{
 
 pub mod backups;
 pub(crate) mod chromium;
+mod fonts;
 pub(crate) mod guard;
 pub(crate) mod linux_engine;
+pub(crate) mod macos;
+pub(crate) mod prerequisites;
 pub(crate) mod registry;
-pub(crate) mod rosetta;
 pub mod vcredist;
 
-/// The user every prefix of CrossOver's Wine names its profile after.
+pub(crate) use macos::process::EpicRelaunch;
+
+/// The Windows account every engine uses for its saves.
 const USER: &str = "crossover";
 /// A command that ends a game is stopped after this long: the Wine server it
 /// talks to may be frozen with the game.
@@ -53,10 +58,9 @@ pub struct Config {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Engine {
     /// Voile's Wine for macOS, under Rosetta.
-    #[default]
     Rosetta,
-    /// Voile's Wine for Linux, which voile-lkd's engine runs natively; for the
-    /// games whose Launch settings name it.
+    /// Voile's Wine for Linux, which voile-lkd's engine runs natively.
+    #[default]
     Linux,
     /// Valve's Proton Experimental (Wine 11.0) built with Obelisk's Voile
     /// drivers, running natively under voile-lkd.
@@ -64,6 +68,9 @@ pub enum Engine {
     /// GloriousEggroll's Proton-GE (GE-Proton) built with Obelisk's Voile
     /// drivers, running natively under voile-lkd.
     ProtonGe,
+    /// A Wine built for arm64 macOS, whose FEX runs only the game's x86 code;
+    /// for the games whose Launch settings name it.
+    Arm64,
 }
 
 /// The graphics backend that renders a Windows game's Direct3D 10 to 12
@@ -124,10 +131,65 @@ impl Default for GraphicsOptions {
     }
 }
 
-/// The Wine prefix of the Windows installation in `install`, named after the
-/// installation's folder.
-pub fn prefix(prefixes: &Path, install: &Path) -> Result<PathBuf, Error> {
-    let name = install.file_name().ok_or(Error::NotExecutable)?;
+/// A Windows installation as what it runs with is kept: the folder its files
+/// are in, and the name its Wine prefix and its Launch settings go by. A
+/// storefront's installation goes by its folder's name, which names its
+/// storefront and game; an Added program by its own, whatever folder holds
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Install<'a> {
+    folder: &'a Path,
+    /// None for a folder without a name, such as `/`, which keeps nothing.
+    name: Option<&'a OsStr>,
+    /// The engine it runs on whatever its Launch settings say, if any.
+    engine: Option<Engine>,
+}
+
+impl<'a> Install<'a> {
+    /// The installation in `folder`, named after it.
+    pub fn new(folder: &'a Path) -> Self {
+        Self {
+            folder,
+            name: folder.file_name(),
+            engine: None,
+        }
+    }
+
+    /// The installation in `folder`, named `name` apart from it.
+    pub fn named(folder: &'a Path, name: &'a str) -> Self {
+        Self {
+            folder,
+            name: Some(OsStr::new(name)),
+            engine: None,
+        }
+    }
+
+    /// It, on `engine` whatever its player or its profile choose, when there
+    /// is one: an Added program its installer put in that engine's Wine
+    /// prefix runs there.
+    pub(crate) fn pinned(self, engine: Option<Engine>) -> Self {
+        Self { engine, ..self }
+    }
+
+    /// The folder its files are in.
+    pub fn folder(self) -> &'a Path {
+        self.folder
+    }
+
+    /// The name its Wine prefix and Launch settings go by.
+    pub(crate) fn name(self) -> Option<&'a OsStr> {
+        self.name
+    }
+
+    /// The engine it is pinned to, if any.
+    pub(crate) fn engine(self) -> Option<Engine> {
+        self.engine
+    }
+}
+
+/// The Wine prefix of the Windows installation `install`, named as it is.
+pub fn prefix(prefixes: &Path, install: Install<'_>) -> Result<PathBuf, Error> {
+    let name = install.name().ok_or(Error::NotExecutable)?;
     Ok(prefixes.join(name))
 }
 
@@ -141,7 +203,7 @@ impl Config {
 
     /// What starting the game asks of the Mac: `Intel` asks for Rosetta.
     pub(crate) fn architecture(&self) -> Architecture {
-        self.adapter().architecture(self)
+        self.adapter().architecture(&self.settings)
     }
 
     /// Whether the runtime's Wine has the Windows library `name` built in,
@@ -277,14 +339,15 @@ impl Config {
 
 /// One engine's side of a Windows game: where it keeps an installation's
 /// prefix and its runtime, how it readies the prefix and starts the game
-/// there, and how what runs there ends. Rosetta's Wine and the Linux engine
-/// are its two adapters; `Engine::adapter` picks one.
+/// there, and how what runs there ends. The two macOS engines share an
+/// adapter. The Linux engine supplies its own.
 trait Adapter {
     /// What the engine is, whatever the game.
     fn facts(&self) -> &'static Facts;
-    /// What starting `config`'s game asks of the Mac: `Intel` when any of
-    /// what runs it is an Intel program, which Rosetta translates.
-    fn architecture(&self, config: &Config) -> Architecture;
+    /// What starting a game its launch `settings` run asks of the Mac:
+    /// `Intel` when any of what runs it is an Intel program, which Rosetta
+    /// translates.
+    fn architecture(&self, settings: &crate::launch_settings::Settings) -> Architecture;
     /// Its runtime among Voile's in `voile`, once installed.
     fn runtime(&self, voile: &Path) -> Option<PathBuf>;
     /// Where the runtime's Wine keeps the 64-bit Windows libraries it has
@@ -312,7 +375,7 @@ trait Adapter {
         config: &Config,
         game: &Game<'_>,
         launched: &LaunchTarget,
-        program: PathBuf,
+        program: Program,
         additions: Additions,
         environment: HashMap<String, String>,
         shared: Option<&Shared<'_>>,
@@ -378,9 +441,9 @@ struct Facts {
 enum Programs {
     /// 32-bit and 64-bit ones, and .NET ones through Wine Mono.
     All,
-    /// x86-64 ones only, and no .NET one: its Wine has neither 32-bit
-    /// support nor Wine Mono.
-    X86_64,
+    /// Native 32-bit (WoW64) and 64-bit Windows programs, skipping .NET
+    /// launchers in favor of a game's Easy Anti-Cheat bootstrapper.
+    Native,
 }
 
 /// Names Obelisk sets in an engine's Wine. A profile could still replace one
@@ -441,17 +504,26 @@ impl Engine {
     /// The adapter that runs this engine's games.
     fn adapter(self) -> &'static dyn Adapter {
         match self {
-            Self::Rosetta => &rosetta::RosettaWine,
+            Self::Rosetta => &macos::MacWine::Rosetta,
             Self::Linux => &linux_engine::LinuxEngine,
             Self::ProtonExperimental => &linux_engine::ProtonExperimentalEngine,
             Self::ProtonGe => &linux_engine::ProtonGeEngine,
+            Self::Arm64 => &macos::MacWine::Arm64,
         }
     }
 
-    /// The Wine prefix this engine keeps of the Windows installation in
+    /// The Wine prefix this engine keeps of the Windows installation
     /// `install`, among `prefixes`.
-    pub(crate) fn prefix(self, prefixes: &Path, install: &Path) -> Result<PathBuf, Error> {
+    pub(crate) fn prefix(self, prefixes: &Path, install: Install<'_>) -> Result<PathBuf, Error> {
         self.adapter().prefix(&prefix(prefixes, install)?)
+    }
+
+    /// The optional Mach9 engine runs only where Voile supplies it.
+    pub(crate) fn arm64_available(library: &Path) -> bool {
+        Self::Arm64
+            .adapter()
+            .runtime(&crate::Locations::voile(library))
+            .is_some()
     }
 
     /// The names Obelisk sets in this engine's Wine.
@@ -464,8 +536,9 @@ impl Engine {
     pub(crate) fn runs(self, path: &Path) -> bool {
         match self.adapter().facts().programs {
             Programs::All => true,
-            Programs::X86_64 => crate::pe::Program::open(path)
-                .is_none_or(|program| program.is_x86_64() && !program.is_dotnet()),
+            Programs::Native => crate::pe::Program::open(path).is_none_or(|program| {
+                program.machine().runs_in_wine() && !program.is_dotnet()
+            }),
         }
     }
 }
@@ -514,9 +587,13 @@ pub(crate) fn prepare<S: Storefront>(
     storefront: &S,
 ) -> Result<(), Error> {
     program(install, target, S::SEALED)?;
+    if !S::SEALED {
+        crate::files::clean_apple_double_on_external_volume(install, &locations.library);
+    }
     config.adapter().ready(config, locations, install, storefront)?;
     if install.join("VRChat.exe").is_file() {
         bridge_vrchat_sdk_data(&config.prefix);
+        bridge_vrchat_pictures(&locations.home, &config.prefix);
     }
     Ok(())
 }
@@ -573,6 +650,115 @@ fn bridge_vrchat_sdk_dirs(mac_root: &Path, prefix_root: &Path) -> std::io::Resul
         }
         #[cfg(unix)]
         let _ = std::os::unix::fs::symlink(&prefix_dir, &mac_link);
+    }
+    Ok(())
+}
+
+/// Bridges macOS `~/Pictures/VRChat` to the active VRChat Wine prefix's
+/// `Pictures/VRChat` folder so in-game VRChat photos immediately appear in
+/// `~/Pictures/VRChat` on both Wine (macOS) and Voile's Linux Engine.
+///
+/// The real directory lives inside the Wine prefix (accessible inside the
+/// Linux Engine's virtualized rootfs) while `~/Pictures/VRChat` symlinks to it.
+/// Any pre-existing photos in a real `~/Pictures/VRChat` folder (or a previous
+/// engine prefix when switching engines) are merged non-destructively into the
+/// active prefix first.
+fn bridge_vrchat_pictures(home: &Path, prefix: &Path) {
+    let mac_link = home.join("Pictures/VRChat");
+    let prefix_dir = profile(prefix).join("Pictures/VRChat");
+    let _ = bridge_vrchat_pictures_dir(&mac_link, &prefix_dir);
+}
+
+fn bridge_vrchat_pictures_dir(mac_link: &Path, prefix_dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(prefix_dir)?;
+    if let Some(parent) = mac_link.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    match fs::symlink_metadata(mac_link) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if let Ok(old_target) = fs::read_link(mac_link) {
+                if old_target == prefix_dir {
+                    return Ok(());
+                }
+                if old_target.is_dir() {
+                    let _ = copy_tree_missing(&old_target, prefix_dir);
+                }
+            }
+            fs::remove_file(mac_link)?;
+        }
+        Ok(meta) if meta.is_dir() => {
+            // Only replace the real directory if every existing photo copies cleanly.
+            copy_tree_missing(mac_link, prefix_dir)?;
+            fs::remove_dir_all(mac_link)?;
+        }
+        Ok(_) => {
+            // Never overwrite an unexpected regular file at `~/Pictures/VRChat`.
+            return Ok(());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(prefix_dir, mac_link)?;
+    Ok(())
+}
+
+/// If `~/Pictures/VRChat` is a symlink pointing inside `prefix`, materializes
+/// those photos back into a real `~/Pictures/VRChat` directory before `prefix`
+/// is deleted (e.g. when uninstalling VRChat) so user photos are never lost.
+fn preserve_vrchat_pictures_before_removal(home: &Path, prefix: &Path) {
+    let mac_link = home.join("Pictures/VRChat");
+    let Ok(meta) = fs::symlink_metadata(&mac_link) else {
+        return;
+    };
+    if !meta.file_type().is_symlink() {
+        return;
+    }
+    let Ok(target) = fs::read_link(&mac_link) else {
+        return;
+    };
+    let points_into_prefix = target.starts_with(prefix)
+        || match (fs::canonicalize(&target), fs::canonicalize(prefix)) {
+            (Ok(canon_target), Ok(canon_prefix)) => canon_target.starts_with(&canon_prefix),
+            _ => false,
+        };
+    if !points_into_prefix || !target.is_dir() {
+        return;
+    }
+    let Some(parent) = mac_link.parent() else {
+        return;
+    };
+    let staging = parent.join(format!(".VRChat-preserve-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+    let moved = fs::rename(&target, &staging)
+        .or_else(|_| copy_tree_missing(&target, &staging))
+        .is_ok();
+    if moved && fs::remove_file(&mac_link).is_ok() {
+        let _ = fs::rename(&staging, &mac_link);
+    } else {
+        let _ = fs::remove_dir_all(&staging);
+    }
+}
+
+/// Recursively copies regular files from `src` into `dst` without overwriting
+/// existing files or following symlinks.
+fn copy_tree_missing(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
+    while let Some((src_dir, dst_dir)) = stack.pop() {
+        for entry in fs::read_dir(&src_dir)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            let child_dst = dst_dir.join(entry.file_name());
+            if file_type.is_dir() {
+                fs::create_dir_all(&child_dst)?;
+                stack.push((entry.path(), child_dst));
+            } else if file_type.is_file() && !child_dst.exists() {
+                fs::copy(entry.path(), &child_dst)?;
+            }
+        }
     }
     Ok(())
 }
@@ -805,22 +991,39 @@ pub(crate) fn private_file(
     config.adapter().private_file(config, name, bytes)
 }
 
-/// The Windows program `target` names, when it is one inside `install`. A
-/// `sealed` program is a file there, which reads as a program only once its
-/// Game session opened it.
-fn program(install: &Path, target: &LaunchTarget, sealed: bool) -> Result<PathBuf, Error> {
+/// What Wine starts of an installation, checked inside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Program {
+    /// A Windows program.
+    Executable(PathBuf),
+    /// A Windows Installer package, which Windows Installer installs.
+    Package(PathBuf),
+}
+
+/// The Windows program or package `target` names, when it is one inside
+/// `install`. A `sealed` program is a file there, which reads as a program
+/// only once its Game session opened it.
+fn program(install: &Path, target: &LaunchTarget, sealed: bool) -> Result<Program, Error> {
     let root = install.canonicalize()?;
     let executable = Path::new(&target.executable)
         .canonicalize()
         .map_err(|_| Error::NotExecutable)?;
-    let readable = match sealed {
-        true => executable.is_file(),
-        false => crate::pe::Program::open(&executable).is_some(),
-    };
-    if !executable.starts_with(&root) || !readable {
+    if !executable.starts_with(&root) {
         return Err(Error::NotExecutable);
     }
-    Ok(executable)
+    if sealed {
+        return match executable.is_file() {
+            true => Ok(Program::Executable(executable)),
+            false => Err(Error::NotExecutable),
+        };
+    }
+    if crate::pe::Program::open(&executable).is_some() {
+        Ok(Program::Executable(executable))
+    } else if crate::msi::Package::open(&executable).is_some() {
+        Ok(Program::Package(executable))
+    } else {
+        Err(Error::NotExecutable)
+    }
 }
 
 /// A program run once in a prefix before its game starts, such as a DirectX
@@ -854,13 +1057,30 @@ pub struct Installation {
     minimum_voile: Option<&'static str>,
 }
 
+/// Toggle file in Obelisk's library folder written by Settings -> Storage ->
+/// "Turn off extra logging".
+pub(crate) const QUIET_LOGGING_FILE: &str = "quiet-logging.txt";
+
+/// Returns `true` when "Turn off extra logging" is enabled in Settings -> Storage.
+/// Defaults to `true` when `<library>/quiet-logging.txt` is absent and turns off
+/// only when explicitly written as `0`/`false`/`off`.
+pub(crate) fn extra_logging_disabled(library: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(library.join(QUIET_LOGGING_FILE)) else {
+        return true;
+    };
+    let trimmed = text.trim();
+    !(trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off"))
+}
+
 impl Installation {
-    /// The Windows installation of `game` in `install`, run as
+    /// The Windows installation `install` of `game`, run as
     /// `launch_settings` say, resolved once for this launch.
     pub(crate) fn new(
         locations: &crate::Locations,
         game: crate::profile::Game<'_>,
-        install: &Path,
+        install: Install<'_>,
         launch_settings: crate::launch_settings::View,
     ) -> Result<Self, Error> {
         let mut settings = launch_settings.settings;
@@ -873,8 +1093,9 @@ impl Installation {
             && crate::vr::hide_desktop_window_in_vr(&locations.vr_data);
         settings.vr_dxmt_msaa_discard = settings.vr_mode.is_enabled()
             && crate::vr::dxmt_msaa_discard_in_vr(&locations.vr_data);
+        settings.extra_logging_disabled = extra_logging_disabled(&locations.library);
         Ok(Self {
-            install: install.to_owned(),
+            install: install.folder().to_owned(),
             prefix: settings.engine.prefix(&locations.wine_prefixes, install)?,
             log: log(locations, game),
             settings,
@@ -888,9 +1109,23 @@ impl Installation {
         self.minimum_voile
     }
 
+    pub(crate) fn requirement(&self) -> crate::voile::Requirement {
+        crate::voile::Requirement {
+            engine: self.settings.engine,
+            minimum: self.minimum_voile(),
+        }
+    }
+
     /// The Windows machine the installation runs in.
     pub fn prefix(&self) -> &Path {
         &self.prefix
+    }
+
+    /// What starting its game asks of the Mac, as its launch settings say:
+    /// `Intel` asks for Rosetta, before its prefix is readied too.
+    pub(crate) fn architecture(&self) -> Architecture {
+        let settings = &self.settings;
+        settings.engine.adapter().architecture(settings)
     }
 
     /// Readies the prefix, with `storefront`'s additions, to start `target`
@@ -903,8 +1138,8 @@ impl Installation {
         target: &LaunchTarget,
         storefront: &S,
     ) -> Result<Config, Error> {
-        let config = self.runtime(locations)?;
-        let target = self.settings.started(&self.install, target);
+        let mut config = self.runtime(locations)?;
+        let target = config.settings.prepare(&self.install, target);
         prepare(&config, locations, &self.install, &target, storefront)?;
         Ok(config)
     }
@@ -925,7 +1160,7 @@ impl Installation {
 /// Windows installation in `install` ran: they run again at the next launch.
 pub(crate) fn forget_prerequisites(
     locations: &crate::Locations,
-    install: &Path,
+    install: Install<'_>,
     forget: impl Fn(&str) -> bool,
 ) -> std::io::Result<()> {
     let Ok(rosetta) = prefix(&locations.wine_prefixes, install) else {
@@ -933,35 +1168,35 @@ pub(crate) fn forget_prerequisites(
     };
     for engine in [
         Engine::Rosetta,
+        Engine::Arm64,
         Engine::Linux,
         Engine::ProtonExperimental,
         Engine::ProtonGe,
     ] {
         if let Ok(prefix) = engine.adapter().prefix(&rosetta) {
-            rosetta::forget_prerequisites(&prefix, &forget)?;
+            prerequisites::forget(&prefix, &forget)?;
         }
     }
     Ok(())
 }
 
-/// Deletes the prefixes of the uninstalled Windows installation in `install`,
-/// as Steam deletes a Proton prefix, and its launch settings. Both engines'
-/// go, whichever ran the game last: an earlier launch may have made the
-/// other's before the game moved. A missing prefix is already gone; a link in
+/// Deletes the prefixes of the uninstalled Windows installation `install`,
+/// as Steam deletes a Proton prefix, and its launch settings. All engines'
+/// prefixes go, whichever ran the game last. A missing prefix is already gone; a link in
 /// its place is never followed. None when it can have no prefix.
 pub(crate) fn remove(
     locations: &crate::Locations,
-    install: &Path,
+    install: Install<'_>,
 ) -> Option<Result<(), obelisk_core::installation::RemovalFailure>> {
     let rosetta = prefix(&locations.wine_prefixes, install).ok()?;
     Some(remove_prefixes(locations, install, &rosetta))
 }
 
-/// Deletes both engines' prefixes of the installation in `install`, whose
+/// Deletes every engine's prefix of the installation `install`, whose
 /// Rosetta prefix is `rosetta`, then its launch settings.
 fn remove_prefixes(
     locations: &crate::Locations,
-    install: &Path,
+    install: Install<'_>,
     rosetta: &Path,
 ) -> Result<(), obelisk_core::installation::RemovalFailure> {
     use obelisk_core::installation::RemovalFailure;
@@ -969,6 +1204,7 @@ fn remove_prefixes(
         Engine::Linux,
         Engine::ProtonExperimental,
         Engine::ProtonGe,
+        Engine::Arm64,
         Engine::Rosetta,
     ] {
         let adapter = engine.adapter();
@@ -976,6 +1212,7 @@ fn remove_prefixes(
             .prefix(rosetta)
             .map_err(|_| RemovalFailure::Unsafe(rosetta.to_owned()))?;
         let _ = backups::backup_prefix_saves(&locations.library, &prefix);
+        preserve_vrchat_pictures_before_removal(&locations.home, &prefix);
         adapter.remove(locations, &prefix)?;
     }
     crate::launch_settings::remove(&locations.library, install)?;

@@ -18,7 +18,7 @@ struct RootView: View {
                 // A view of its own for each account: nothing one shows
                 // carries over to another's.
                 case .account(let slot): AccountLibraryView(model: model, slot: slot).id(slot)
-                case .custom: CustomGamesView(model: model.custom)
+                case .custom, .other: CustomGamesView(model: model.custom)
                 case .vr: VRView(model: model)
                 case .settings: SettingsView(model: model)
                 }
@@ -54,10 +54,64 @@ struct RootView: View {
         .sheet(isPresented: Bindable(model.support).isPresented) {
             SupportSheet(model: model.support) { model.support.isPresented = false }
         }
-        .environment(model.estimates)
+        .sheet(item: Bindable(model.ratings).browsing, onDismiss: model.ratings.presentNext) { list in
+            RatingListSheet(ratings: model.ratings, list: list)
+        }
+        .sheet(item: Bindable(model.ratings).draft, onDismiss: model.ratings.presentNext) { draft in
+            CompatibilitySheet(ratings: model.ratings, draft: draft)
+        }
+        .environment(model.ratings)
         .environment(model)
+        .environment(model.gamepad)
+        .overlay(alignment: .bottom) {
+            GamepadHintBar(navigator: model.gamepad)
+                .animation(.easeOut(duration: 0.18), value: model.gamepad.isActive)
+        }
+        .onAppear {
+            model.gamepad.fallbackHandler = { [model] command in
+                switch command {
+                case .previousTab:
+                    model.stepSidebarTab(by: -1)
+                    return true
+                case .nextTab:
+                    model.stepSidebarTab(by: 1)
+                    return true
+                case .cancel:
+                    if model.presentedFriends != nil {
+                        model.closeFriends()
+                        return true
+                    }
+                    if model.presentedStore != nil {
+                        model.presentedStore = nil
+                        return true
+                    }
+                    if model.bugReport != nil {
+                        model.bugReport = nil
+                        return true
+                    }
+                    if model.support.isPresented {
+                        model.support.isPresented = false
+                        return true
+                    }
+                    if model.homeGame != nil {
+                        model.closeHomeGame()
+                        return true
+                    }
+                    if model.selection != .home {
+                        model.show(.home)
+                        return true
+                    }
+                    return false
+                default:
+                    return false
+                }
+            }
+        }
         // A store belongs to the library it opened from.
-        .onChange(of: model.selection) { model.presentedStore = nil }
+        .onChange(of: model.selection) {
+            model.presentedStore = nil
+            model.gamepad.focusedID = nil
+        }
         .task {
             // Keep VRmin update badge & VR game-page update pill fresh even before visiting the VR tab.
             while !Task.isCancelled {
@@ -94,7 +148,7 @@ private struct AccountLibraryView: View {
             if let account = model.gog[slot] { GogView(model: account) }
         case .xbox:
             if let account = model.xbox[slot] { XboxView(model: account) }
-        case .home, .settings, .custom, .vr:
+        case .home, .settings, .custom, .other, .vr:
             EmptyView()
         }
     }

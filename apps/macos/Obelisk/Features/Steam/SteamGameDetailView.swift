@@ -23,6 +23,7 @@ struct SteamGameDetailView: View {
             context: context,
             size: sizeText,
             showsUnplayed: true,
+            showsWorkshop: model.hasWorkshop(game),
             secondaryTabTitle: L10n.string("ui.game.news"),
             secondaryTabSymbol: "newspaper"
         ) {
@@ -38,6 +39,8 @@ struct SteamGameDetailView: View {
             }
 
             GameOperationStatus(installations: installations, game: game.appId)
+        } workshop: {
+            SteamWorkshopView(model: model, game: game)
         } content: {
             SteamNewsSection(model: model, columns: Self.newsColumns)
         }

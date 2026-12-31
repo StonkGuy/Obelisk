@@ -1,7 +1,7 @@
 import Foundation
 
 enum LibrarySection: String, CaseIterable, Identifiable, Sendable {
-    case home, steam, epic, gog, xbox, custom, vr, settings
+    case home, steam, epic, gog, xbox, custom, other, vr, settings
 
     var id: String { rawValue }
 
@@ -13,6 +13,7 @@ enum LibrarySection: String, CaseIterable, Identifiable, Sendable {
         case .gog: L10n.string("model.section.gog.title")
         case .xbox: L10n.string("model.section.xbox.title")
         case .custom: L10n.string("model.section.custom.title")
+        case .other: L10n.string("model.section.other.title")
         case .vr: L10n.string("model.section.vr.title")
         case .settings: L10n.string("model.section.settings.title")
         }
@@ -26,6 +27,7 @@ enum LibrarySection: String, CaseIterable, Identifiable, Sendable {
         case .gog: "square.stack.3d.up"
         case .xbox: "xbox.logo"
         case .custom: "gamecontroller"
+        case .other: "square.grid.2x2"
         case .vr: "visionpro"
         case .settings: "gearshape"
         }
@@ -49,7 +51,17 @@ enum LibrarySection: String, CaseIterable, Identifiable, Sendable {
         case .gog: L10n.string("model.section.gog.subtitle")
         case .xbox: L10n.string("model.section.xbox.subtitle")
         case .custom: L10n.string("model.section.custom.subtitle")
+        case .other: L10n.string("model.section.other.subtitle")
         default: nil
+        }
+    }
+
+    /// How many games the section's library holds, as its header and its Home
+    /// tile tell it: the Other section holds applications too.
+    func gameCount(_ count: Int) -> String {
+        switch self {
+        case .other: L10n.string("ui.added.count", Int64(count))
+        default: L10n.string("ui.library.game_count", Int64(count))
         }
     }
 
@@ -83,6 +95,7 @@ extension SessionStorefront {
         case .epic: .epic
         case .gog: .gog
         case .xbox: .xbox
+        case .added: .other
         }
     }
 
@@ -94,6 +107,7 @@ extension SessionStorefront {
         case .epic: "epic"
         case .gog: "gog"
         case .xbox: "xbox"
+        case .added: "other"
         }
     }
 }

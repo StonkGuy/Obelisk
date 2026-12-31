@@ -17,7 +17,7 @@ use std::{
 /// last one kept.
 const WAIT: Duration = Duration::from_secs(3);
 /// Where Obelisk's tables are on its `main`, each by its file's name.
-const MAIN: &str = "https://raw.githubusercontent.com/Zagrios/Obelisk/main/crates/game-runtime/";
+const MAIN: &str = "https://raw.githubusercontent.com/SpecialOperations/Obelisk/main/crates/game-runtime/";
 /// The tables' format this Obelisk reads. Another one is a table it ignores.
 const FORMAT: u32 = 1;
 

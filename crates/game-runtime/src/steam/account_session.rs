@@ -497,6 +497,43 @@ impl<T: Transport> Network for AccountSession<T> {
                 .await
         })
     }
+    fn launch_target_option<'a>(
+        &'a self,
+        app_id: u32,
+        platform: Platform,
+        install: &'a Path,
+        option_index: u32,
+    ) -> BoxFuture<'a, Result<LaunchTarget, Failure>> {
+        Box::pin(async move {
+            self.current()
+                .launch_target_option(app_id, platform, install, option_index)
+                .await
+        })
+    }
+    fn launch_options<'a>(
+        &'a self,
+        app_id: u32,
+        platform: Platform,
+        install: &'a Path,
+    ) -> BoxFuture<'a, Vec<obelisk_core::launch::StoreLaunchOption>> {
+        Box::pin(async move {
+            self.current()
+                .launch_options(app_id, platform, install)
+                .await
+        })
+    }
+    fn installed_app<'a>(
+        &'a self,
+        app_id: u32,
+        platform: Platform,
+        install: &'a Path,
+    ) -> BoxFuture<'a, Result<Option<steam_kit::client::InstalledApp>, Failure>> {
+        Box::pin(async move {
+            self.current()
+                .installed_app(app_id, platform, install)
+                .await
+        })
+    }
     fn archive_rules(
         &self,
         app_id: u32,
@@ -511,6 +548,9 @@ impl<T: Transport> Network for AccountSession<T> {
         idle: &IdleGuard,
     ) -> Result<(), steam_cloud::Failure> {
         self.current().maintain(config, credentials, control, idle)
+    }
+    fn sync_workshop<'a>(&'a self, library: &'a Path, app_id: u32) -> BoxFuture<'a, ()> {
+        Box::pin(async move { self.current().sync_workshop(library, app_id).await })
     }
 }
 

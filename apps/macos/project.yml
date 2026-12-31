@@ -43,6 +43,7 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_NSHighResolutionCapable: YES
         INFOPLIST_KEY_NSMicrophoneUsageDescription: "Games launched by Obelisk can use your microphone for in-game voice chat."
+        INFOPLIST_KEY_NSCameraUsageDescription: "Games launched by Obelisk can use your camera for webcam face tracking and in-game camera features."
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Obelisk FX discovers and streams VR games to your Meta Quest over your local network."
         ENABLE_APP_SANDBOX: NO
         ENABLE_HARDENED_RUNTIME: YES

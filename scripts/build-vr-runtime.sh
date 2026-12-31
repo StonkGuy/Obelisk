@@ -112,27 +112,27 @@ rm -rf "$RESOURCES_DEST/steamvr/driver_vrmin"
 cp -R "$VR_SOURCE/steamvr/driver_vrmin" "$RESOURCES_DEST/steamvr/driver_vrmin"
 cp "$VR_SOURCE/NOTICE.md" "$RESOURCES_DEST/NOTICE.md"
 
-# Build virtual Quest headset microphone HAL plugin (VRminMic.driver, BlackHole 1-ch)
+# Build virtual Quest headset microphone HAL plugin (ObeliskVRMic.driver, BlackHole 1-ch)
 MIC_SOURCE="$VR_SOURCE/mic/BlackHole.c"
 MIC_PLIST="$VR_SOURCE/mic/Info.plist"
-MIC_STAGE="$VR_BUILD/VRminMic.driver"
-MIC_BIN="$MIC_STAGE/Contents/MacOS/VRminMic"
+MIC_STAGE="$VR_BUILD/ObeliskVRMic.driver"
+MIC_BIN="$MIC_STAGE/Contents/MacOS/ObeliskVRMic"
 if [[ -f "$MIC_SOURCE" && -f "$MIC_PLIST" ]]; then
     if [[ ! -x "$MIC_BIN" \
         || "$MIC_SOURCE" -nt "$MIC_BIN" \
         || "$MIC_PLIST" -nt "$MIC_BIN" \
         || "$0" -nt "$MIC_BIN" ]]; then
-        echo "Building VRminMic.driver..."
-        rm -rf "$MIC_STAGE"
+        echo "Building ObeliskVRMic.driver..."
+        rm -rf "$MIC_STAGE" "$VR_BUILD/VRminMic.driver"
         mkdir -p "$MIC_STAGE/Contents/MacOS" "$MIC_STAGE/Contents/Resources"
         xcrun --sdk macosx clang -bundle -arch arm64 -arch x86_64 -mmacosx-version-min=14.2 -O2 -w \
-            -DkDriver_Name='"VRminMic"' \
-            -DkPlugIn_BundleID='"com.thevermin.vrmin.mic"' \
-            -DkPlugIn_Icon='"VRminMic.icns"' \
+            -DkDriver_Name='"ObeliskVRMic"' \
+            -DkPlugIn_BundleID='"com.specialoperations.obeliskvr.mic"' \
+            -DkPlugIn_Icon='"ObeliskVRMic.icns"' \
             -DkHas_Driver_Name_Format=0 \
-            -DkDevice_Name='"VRmin Mic"' \
-            -DkDevice2_Name='"VRmin Mic (Quest)"' \
-            -DkManufacturer_Name='"VRmin"' \
+            -DkDevice_Name='"Obelisk VR Mic"' \
+            -DkDevice2_Name='"Obelisk VR Mic (Quest)"' \
+            -DkManufacturer_Name='"Obelisk FX"' \
             -DkDevice_HasInput=1 -DkDevice_HasOutput=0 \
             -DkDevice2_HasInput=0 -DkDevice2_HasOutput=1 -DkDevice2_IsHidden=1 \
             -DkNumber_Of_Channels=1 -DkCanBeDefaultSystemDevice=0 \
@@ -140,8 +140,8 @@ if [[ -f "$MIC_SOURCE" && -f "$MIC_PLIST" ]]; then
             -o "$MIC_BIN"
         cp "$MIC_PLIST" "$MIC_STAGE/Contents/Info.plist"
     fi
-    rm -rf "$RESOURCES_DEST/VRminMic.driver"
-    cp -R "$MIC_STAGE" "$RESOURCES_DEST/VRminMic.driver"
+    rm -rf "$RESOURCES_DEST/ObeliskVRMic.driver" "$RESOURCES_DEST/VRminMic.driver"
+    cp -R "$MIC_STAGE" "$RESOURCES_DEST/ObeliskVRMic.driver"
 fi
 
 IDENTITY="${EXPANDED_CODE_SIGN_IDENTITY:?A stable Apple signing identity is required}"
@@ -162,7 +162,7 @@ if [[ -x "$HELPERS_DEST/ObeliskVDBridge" ]]; then
     sign_rt --identifier com.zagrios.obelisk.vd-bridge \
         "$HELPERS_DEST/ObeliskVDBridge"
 fi
-if [[ -d "$RESOURCES_DEST/VRminMic.driver" ]]; then
-    sign_rt --identifier com.thevermin.vrmin.mic \
-        "$RESOURCES_DEST/VRminMic.driver"
+if [[ -d "$RESOURCES_DEST/ObeliskVRMic.driver" ]]; then
+    sign_rt --identifier com.specialoperations.obeliskvr.mic \
+        "$RESOURCES_DEST/ObeliskVRMic.driver"
 fi

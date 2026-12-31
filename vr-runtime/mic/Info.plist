@@ -5,15 +5,15 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>English</string>
 	<key>CFBundleExecutable</key>
-	<string>VRminMic</string>
+	<string>ObeliskVRMic</string>
 	<key>CFBundleIconFile</key>
-	<string>VRminMic.icns</string>
+	<string>ObeliskVRMic.icns</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.thevermin.vrmin.mic</string>
+	<string>com.specialoperations.obeliskvr.mic</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>VRmin Mic</string>
+	<string>Obelisk VR Mic</string>
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
@@ -24,14 +24,14 @@
 	<string>1</string>
 	<key>CFPlugInFactories</key>
 	<dict>
-		<key>18847cd3-093d-47ca-a989-f42126246fef</key>
+		<key>7f3c91b4-6e2a-4d8f-b1c0-5a9e3d72f408</key>
 		<string>BlackHole_Create</string>
 	</dict>
 	<key>CFPlugInTypes</key>
 	<dict>
 		<key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
 		<array>
-			<string>18847cd3-093d-47ca-a989-f42126246fef</string>
+			<string>7f3c91b4-6e2a-4d8f-b1c0-5a9e3d72f408</string>
 		</array>
 	</dict>
 </dict>

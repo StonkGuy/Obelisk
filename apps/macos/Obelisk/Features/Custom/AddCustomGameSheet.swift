@@ -22,6 +22,8 @@ struct AddCustomGameSheet: View {
     @State private var renderPercent: UInt32
     @State private var metalfxSpatial: Bool
     @State private var metalfxFramegen: Bool
+    @State private var isInstaller: Bool
+    @State private var isArm64Windows = false
     @State private var showsAdvanced: Bool = false
     @State private var cropTarget: ArtworkCropTarget?
 
@@ -39,13 +41,14 @@ struct AddCustomGameSheet: View {
         _customBannerPath = State(initialValue: editingGame?.customBannerPath)
         _winePrefixPath = State(initialValue: editingGame?.winePrefixPath ?? "")
         _runnerPath = State(initialValue: editingGame?.runnerPath ?? "")
-        _engine = State(initialValue: editingGame?.engine ?? .rosetta)
-        _graphics = State(initialValue: editingGame?.graphics ?? .d3dMetal)
+        _engine = State(initialValue: editingGame?.engine ?? .linux)
+        _graphics = State(initialValue: editingGame?.graphics ?? .dxmt)
         _rayTracing = State(initialValue: editingGame?.rayTracing ?? true)
         _performanceHud = State(initialValue: editingGame?.performanceHud ?? false)
         _renderPercent = State(initialValue: min(100, max(25, editingGame?.renderPercent ?? 100)))
         _metalfxSpatial = State(initialValue: editingGame?.metalfxSpatial ?? false)
         _metalfxFramegen = State(initialValue: editingGame?.metalfxFramegen ?? false)
+        _isInstaller = State(initialValue: editingGame?.isInstaller ?? false)
     }
 
     private var offersMetalFX: Bool {
@@ -55,7 +58,8 @@ struct AddCustomGameSheet: View {
     private var isValid: Bool {
         !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         !executablePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        appProblem == nil
+        appProblem == nil &&
+        !isArm64Windows
     }
 
     private var trimmedExecutablePath: String {
@@ -164,8 +168,30 @@ struct AddCustomGameSheet: View {
                             .foregroundStyle(.orange)
                             .padding(.top, 2)
                     }
+
+                    if isArm64Windows {
+                        Label(L10n.message("backend.added.arm"), systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.orange)
+                            .padding(.top, 2)
+                    }
                 }
                 .padding(14)
+
+                if !isApp && !trimmedExecutablePath.isEmpty {
+                    ObeliskCardDivider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle(isOn: $isInstaller) {
+                            Text(L10n.string("ui.added.role_installer"))
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .disabled(URL(fileURLWithPath: trimmedExecutablePath).pathExtension.caseInsensitiveCompare("msi") == .orderedSame)
+                        Text(L10n.string(isInstaller ? "ui.added.role_installer_help" : "ui.added.role_program_help"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(14)
+                }
 
                 if isApp {
                     ObeliskCardDivider()
@@ -583,6 +609,7 @@ struct AddCustomGameSheet: View {
 
         var types: [UTType] = [UTType.unixExecutable, UTType.executable, UTType.applicationBundle]
         if let exeType = UTType(filenameExtension: "exe") { types.append(exeType) }
+        if let msiType = UTType(filenameExtension: "msi") { types.append(msiType) }
         if let binType = UTType(filenameExtension: "bin") { types.append(binType) }
         if let shType = UTType(filenameExtension: "sh") { types.append(shType) }
         if let x86Type = UTType(filenameExtension: "x86_64") { types.append(x86Type) }
@@ -591,19 +618,26 @@ struct AddCustomGameSheet: View {
 
         if panel.runModal() == .OK, let url = panel.url {
             executablePath = url.path
+            isArm64Windows = false
             if CustomGame.isApp(path: url.path) {
+                isInstaller = false
                 // An app names itself; it needs no engine or graphics backend.
                 if title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     title = CustomGame.appTitle(at: url.path)
                 }
                 return
             }
+            let inspected = inspectCustomProgram(path: url.path)
+            isArm64Windows = inspected.isArm64Windows
+            isInstaller = inspected.isInstaller
             if title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                // Infer game name from executable without extension
-                title = url.deletingPathExtension().lastPathComponent
+                title = inspected.title.isEmpty ? url.deletingPathExtension().lastPathComponent : inspected.title
             }
             // Auto-detect optimal engine and graphics backend
             if isLinuxExecutable(executablePath: url.path) {
+                engine = .linux
+                graphics = .dxmt
+            } else if inspected.isPackage {
                 engine = .linux
                 graphics = .dxmt
             } else {
@@ -667,6 +701,7 @@ struct AddCustomGameSheet: View {
         case .linux: L10n.string("ui.custom.engine_linux")
         case .protonExperimental: L10n.string("ui.custom.engine_proton_experimental")
         case .protonGe: L10n.string("ui.custom.engine_proton_ge")
+        case .arm64: L10n.string("ui.launch_settings.engine.arm64")
         }
     }
 
@@ -708,6 +743,7 @@ struct AddCustomGameSheet: View {
             game.documentPath = document
             game.customCoverPath = customCoverPath
             game.customBannerPath = customBannerPath
+            game.isInstaller = !isApp && isInstaller
             game.winePrefixPath = prefix
             game.runnerPath = runner
             game.engine = engine
@@ -719,13 +755,14 @@ struct AddCustomGameSheet: View {
             game.metalfxFramegen = offersMetalFX && metalfxFramegen
             model.saveEdits(game)
         } else {
-            _ = model.addGame(
+            let added = model.addGame(
                 title: trimmedTitle,
                 executablePath: trimmedExe,
                 launchArguments: launchArguments.trimmingCharacters(in: .whitespacesAndNewlines),
                 documentPath: document,
                 customCoverPath: customCoverPath,
                 customBannerPath: customBannerPath,
+                isInstaller: !isApp && isInstaller,
                 winePrefixPath: prefix,
                 runnerPath: runner,
                 engine: engine,
@@ -736,6 +773,9 @@ struct AddCustomGameSheet: View {
                 metalfxSpatial: offersMetalFX && metalfxSpatial,
                 metalfxFramegen: offersMetalFX && metalfxFramegen
             )
+            if added.isInstaller {
+                model.selectedGame = added
+            }
         }
 
         dismiss()

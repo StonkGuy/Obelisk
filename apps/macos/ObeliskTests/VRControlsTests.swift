@@ -2,6 +2,17 @@ import XCTest
 @testable import Obelisk
 
 final class VRControlsTests: XCTestCase {
+    func testADBQuestDetectionForUSBRecovery() {
+        let devices = VRModel.parseADBDevices("""
+        List of devices attached
+        quest-in-serial device usb:3-2 product:sparrow model:A9210 device:sparrow
+        headset device usb:1-1 product:eureka model:Quest_3 device:eureka
+        other unauthorized usb:1-2
+        """)
+        XCTAssertEqual(devices.map { $0.isQuest }, [false, true])
+        XCTAssertEqual(devices.map { $0.model }, ["A9210", "Meta Quest 3"])
+    }
+
     @MainActor
     func testOverlayAndDragDefaultsAndSavedBindings() throws {
         let name = "com.zagrios.obelisk.tests.vr-controls.\(UUID().uuidString)"

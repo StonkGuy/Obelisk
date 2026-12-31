@@ -24,9 +24,9 @@ use alvr_common::{
 };
 use alvr_packets::{
     decode_video_streaming_capabilities, encode_stream_config, ButtonEntry, ButtonValue,
-    ClientConnectionResult, ClientControlPacket, DecoderInitializationConfig, FaceData,
+    ClientConnectionResult, ClientControlPacket, ClientStatistics, DecoderInitializationConfig, FaceData,
     NegotiatedStreamingConfig, ServerControlPacket, Tracking, VideoPacketHeader,
-    ViewsConfig, AUDIO, TRACKING, VIDEO,
+    ViewsConfig, AUDIO, STATISTICS, TRACKING, VIDEO,
 };
 use alvr_session::{CodecType, SessionConfig, SocketProtocol};
 use alvr_sockets::{
@@ -969,7 +969,7 @@ fn run_client_session(
     client_ip: IpAddr,
     hostname: String,
 ) {
-    let cfg = state.cfg.lock().unwrap().clone();
+    let mut cfg = state.cfg.lock().unwrap().clone();
     eprintln!("[alvr-bridge] Connecting to ALVR client {hostname} ({client_ip})...");
 
     let (mut proto_socket, peer_ip) = match ProtoControlSocket::connect_to(
@@ -1041,6 +1041,8 @@ fn run_client_session(
         }
     }
 
+    // ADB forwards TCP only. Advertise the same protocol we open below.
+    cfg.use_tcp_stream |= peer_ip.is_loopback();
     let session = build_session_config(&cfg, view_res, best_fps);
     let negotiated = NegotiatedStreamingConfig {
         view_resolution: view_res,
@@ -1107,7 +1109,7 @@ fn run_client_session(
     }
 
     let settings = session.to_settings();
-    let stream_protocol = if peer_ip.is_loopback() || cfg.use_tcp_stream {
+    let stream_protocol = if cfg.use_tcp_stream {
         SocketProtocol::Tcp
     } else {
         SocketProtocol::Udp
@@ -1133,6 +1135,7 @@ fn run_client_session(
     let video_sender: StreamSender<VideoPacketHeader> = stream_socket.request_stream(VIDEO);
     let audio_sender: StreamSender<()> = stream_socket.request_stream(AUDIO);
     let mut tracking_receiver = stream_socket.subscribe_to_stream::<Tracking>(TRACKING, 16);
+    let mut stats = stream_socket.subscribe_to_stream::<ClientStatistics>(STATISTICS, 16);
     let mut mic_receiver = stream_socket.subscribe_to_stream::<()>(AUDIO, 16);
 
     let alive = Arc::new(AtomicBool::new(true));
@@ -1172,6 +1175,18 @@ fn run_client_session(
     }));
     // Immediately request a fresh IDR from ObeliskVRRenderer so Vision Pro gets DecoderConfig + first frame right away
     ipc.send_quest_msg(b"{\"type\":\"key\"}");
+
+    // recv() peeks without consuming unknown streams. Drain statistics so
+    // the first reported frame cannot block tracking and microphone data.
+    let stats_alive = Arc::clone(&alive);
+    let statistics_thread = thread::spawn(move || {
+        while stats_alive.load(Ordering::Relaxed) {
+            match stats.recv(STREAM_RECV_TIMEOUT) {
+                Ok(_) | Err(alvr_common::ConnectionError::TryAgain(_)) => {}
+                Err(_) => break,
+            }
+        }
+    });
 
     // Thread 1: Stream socket multiplexer (drives incoming UDP/TCP shards into subscribers)
     let sock_alive = Arc::clone(&alive);
@@ -1328,6 +1343,7 @@ fn run_client_session(
         *slot = None;
     }
     let _ = stream_loop_thread.join();
+    let _ = statistics_thread.join();
     let _ = tracking_thread.join();
     let _ = mic_thread.join();
     let _ = keepalive_thread.join();
@@ -1577,7 +1593,9 @@ fn main() {
         }
 
         // 3. Retry manual IP if set and disconnected
-        if let Some(ip) = state.cfg.lock().unwrap().manual_ip {
+        // Release the lock before run_client_session reads the configuration again.
+        let manual_ip = state.cfg.lock().unwrap().manual_ip;
+        if let Some(ip) = manual_ip {
             run_client_session(
                 Arc::clone(&state),
                 Arc::clone(&ipc_write),
@@ -1753,6 +1771,7 @@ mod tests {
             let parsed_session: alvr_session::SessionConfig =
                 serde_json::from_str(&cfg_pkt.session).expect("parse StreamConfigPacket session");
             let parsed_settings = parsed_session.to_settings();
+            assert!(matches!(parsed_settings.connection.stream_protocol, SocketProtocol::Tcp));
             assert!(
                 matches!(parsed_settings.audio.microphone, alvr_session::settings_schema::Switch::Enabled(_)),
                 "ALVR StreamConfigPacket must enable headset microphone streaming on macOS"
@@ -1805,6 +1824,10 @@ mod tests {
                     angular_velocity: Vec3::ZERO,
                 },
             ));
+            // The first client frame report must not block subsequent poses.
+            let mut stats_sender = stream_sock.request_stream::<ClientStatistics>(STATISTICS);
+            let report = stats_sender.get_buffer(&ClientStatistics::default()).unwrap();
+            stats_sender.send(report).unwrap();
             let buf = tracking_sender.get_buffer(&trk).unwrap();
             tracking_sender.send(buf).unwrap();
 
@@ -1843,7 +1866,6 @@ mod tests {
         let state = Arc::new(BridgeState {
             cfg: Mutex::new(BridgeConfig {
                 ipc_port,
-                use_tcp_stream: true,
                 ..Default::default()
             }),
             pending_connect: Mutex::new(VecDeque::new()),

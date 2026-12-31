@@ -191,6 +191,27 @@ pub struct InstallationGate {
     pub maintain: GameOpening,
 }
 
+/// A publisher-provided launch option (such as a game's main executable,
+/// configuration tool, or alternate renderer) that the player may pick.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct StoreLaunchOption {
+    pub index: u32,
+    pub title: String,
+    pub executable: String,
+    pub is_default: bool,
+}
+
+impl From<obelisk_core::launch::StoreLaunchOption> for StoreLaunchOption {
+    fn from(option: obelisk_core::launch::StoreLaunchOption) -> Self {
+        Self {
+            index: option.index,
+            title: option.title,
+            executable: option.executable,
+            is_default: option.is_default,
+        }
+    }
+}
+
 /// A storage warning, a localization key; `id` changes each time one is raised.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct InstallationWarning {
@@ -853,6 +874,23 @@ impl AccountInstallations {
     /// Launches `installation`, verifying it first only when it needs it.
     pub fn launch(&self, installation: String) {
         each!(self, installations => installations.launch(&installation))
+    }
+
+    /// Launches a specific publisher-provided launch option for `installation`.
+    pub fn launch_with_option(&self, installation: String, option_index: u32) {
+        each!(self, installations => installations.launch_with_option(&installation, option_index))
+    }
+
+    /// Publisher-provided launch options available for `installation`.
+    pub async fn launch_options(&self, installation: String) -> Vec<StoreLaunchOption> {
+        each!(self, installations => {
+            installations
+                .launch_options(&installation)
+                .await
+                .into_iter()
+                .map(StoreLaunchOption::from)
+                .collect()
+        })
     }
 
     /// Launches the Steam `installation` as `launch` does, its game joining

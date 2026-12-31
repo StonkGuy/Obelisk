@@ -257,6 +257,76 @@ std::vector<double> parse_json_array(std::string_view json, std::string_view key
 	return vals;
 }
 
+void test_face_packet()
+{
+	std::vector<uint8_t> raw(frame_data_face), packet;
+	auto set = [&](size_t i, float value) { memcpy(raw.data() + i, &value, 4); };
+	auto read = [&](size_t i) { float v; memcpy(&v, packet.data() + i, 4); return v; };
+	check(!build_face_packet(raw, packet), "no valid tracking");
+	raw[4632] = 1;
+	set(4648, 1.f);
+	set(4692, .75f);
+	raw[4700] = 1;
+	set(4704, .2f);
+	set(4708, std::numeric_limits<float>::quiet_NaN());
+	set(4980, .85f);
+	check(build_face_packet(raw, packet) && packet.size() == 324 && packet[0] == 12 &&
+	      packet[1] == 5 && packet[2] == 70 && packet[3] == 0, "VRmin face packet header");
+	check(read(16) == 1 && read(36) == .75f && read(44) == .2f && read(48) == 0 && read(320) == .85f,
+	      "gaze, confidence and expression offsets");
+	check(build_face_packet(std::span(raw).first(4700), packet) && packet.size() == 44 && packet[1] == 1 && packet[2] == 0,
+	      "eye-only packet has no stale expression data");
+	check(!build_face_packet(std::span(raw).first(4991), packet) && packet.empty(), "discard truncated face state");
+	raw[4632] = 0;
+	check(build_face_packet(raw, packet) && packet[1] == 4, "face without gaze");
+	printf("[test] VD eyes and 70 face weights to VRmin packet: PASS\n");
+}
+
+void test_hand_skeleton()
+{
+	TrackingSample ts;
+	ts.head.tracked = true;
+	for (auto & c : ts.controller) c.tracked = controller_tracked | controller_hand_tracked;
+	auto raw = encode_tracking(ts, frame_data_hands);
+	for (int h = 0; h < 2; ++h)
+	{
+		raw[312 + h] = 1;
+		for (int j = 0; j < 26; ++j)
+		{
+			const float pose[] = {0, 0, 0.6f, 0.8f, h ? 0.2f : -0.2f, -0.3f, -0.01f * j};
+			std::memcpy(raw.data() + 316 + 1456*h + 56*j, pose, sizeof pose);
+		}
+	}
+	std::array<EyePose, 2> eyes{};
+	std::string json;
+	auto emit = [&] {
+		auto sample = decode_tracking(raw);
+		check(sample.has_value(), "decode VD hands");
+		build_pose_json(1, *sample, 0.064f, kDefaultFov, eyes, json, nullptr, 1.6f, true);
+	};
+	emit();
+	check(parse_json_array(json, "\"xr\":[").size() == 77, "controller layout preserved");
+	for (int h = 0; h < 2; ++h)
+	{
+		auto joints = parse_json_array(json, h ? "\"hj1\":[" : "\"hj0\":[");
+		check(joints.size() == 182, "26 joints per hand");
+		for (int j = 0; j < 26; ++j)
+		{
+			const double expected[] = {h ? 0.2 : -0.2, 1.3, -0.01*j, 0, 0, 0.6, 0.8};
+			for (int k = 0; k < 7; ++k)
+				check(std::abs(joints[7*j+k] - expected[k]) < 2e-5, "stage-space joint pose");
+		}
+	}
+	std::memset(raw.data() + 316 + 56*10, 0, 16);
+	emit();
+	check(json.find("\"hj0\"") == std::string::npos && parse_json_array(json, "\"hj1\":[").size() == 182,
+	      "invalid left joint does not disable right hand");
+	raw[fd_off::right_controller + 64] = controller_tracked;
+	emit();
+	check(json.find("\"hj") == std::string::npos, "physical controller takes priority");
+	printf("[test] VD hand skeletons: PASS\n");
+}
+
 void test_pose_json_and_annexb_bench()
 {
 	TrackingSample ts;
@@ -289,10 +359,54 @@ void test_pose_json_and_annexb_bench()
 	for (size_t i = 23; i < 50; ++i)
 		check(xr[i] == 0.0, "untracked left controller zeros");
 	check(xr[50] == 1.0, "right controller tracked");
-	for (size_t j = 0; j < 7; ++j)
-		check(std::abs(xr[51 + j] - xr[58 + j]) < 1e-9, "controller grip/aim 7-tuple match");
+	for (size_t j = 0; j < 3; ++j)
+		check(std::abs(xr[51 + j] - xr[58 + j]) < 1e-9, "controller grip/aim positions agree");
+	check(xr[54] == xr[61], "unknown profile keeps native orientation");
 	check(xr[65] == 1.0 and std::abs(xr[66] - (128.0 / 255.0)) < 2e-5, "trigger/grip");
 	check(xr[67] == -1.0 and xr[70] == 1.0 and xr[71] == 0.0 and xr[72] == 1.0, "thumb/buttons/touches");
+
+	// VD returns eye-relative input in some sessions. Keep the original eye
+	// metadata for the client and shift both hands exactly as far as the eyes.
+	TrackingSample local = ts;
+	local.head.position.y = 0.05f;
+	local.floor_height = -1.6f;
+	local.controller[1].position.y = -0.3f;
+	local.controller[1].orientation = {0, 0, 0, 1};
+	local.controller[0] = local.controller[1];
+	StageOrigin stage;
+	stage.observe(local);
+	build_pose_json(43, local, 0.064f, kDefaultFov, eyes, scratch, &cache, stage.lift, true);
+	auto lifted = parse_json_array(scratch, "\"xr\":[");
+	check(lifted.size() == 77 && std::abs(eyes[0].position.y - 0.05f) < 1e-5, "VD metadata retains original origin");
+	for (int i : {2, 13}) check(std::abs(lifted[i] - 1.65) < 2e-5, "eye stage height");
+	for (int i : {32, 59}) check(std::abs(lifted[i] - 1.3) < 2e-5, "hands follow the same floor");
+	for (int i : {27, 54})
+	{
+		check(std::abs(lifted[i] - 0.5) < 2e-5, "Touch grip relative to aim");
+		check(lifted[i+7] == 0 && lifted[i+10] == 1, "native aim preserved");
+	}
+	// Hand-tracked controllers must bypass the physical Touch aim-to-grip offset even with use_touch=true.
+	TrackingSample hand_only = local;
+	hand_only.controller[1].tracked = controller_hand_tracked;
+	build_pose_json(44, hand_only, 0.064f, kDefaultFov, eyes, scratch, &cache, stage.lift, true);
+	auto hand_xr = parse_json_array(scratch, "\"xr\":[");
+	check(hand_xr[54] == 0.0 && hand_xr[57] == 1.0, "hand-tracked pose bypasses Touch controller offset");
+	local.head.position.y = -0.8f;
+	local.floor_height = 0;
+	stage.observe(local);
+	check(stage.lift == 1.6f, "crouching preserves origin");
+	StageOrigin standing;
+	local.head.position.y = 1.6f;
+	local.floor_height = 1.6f;
+	standing.observe(local);
+	local.head.position.y = 0.2f;
+	standing.observe(local);
+	check(standing.lift == 0, "stage poses never double height on crouch");
+	StageOrigin invalid;
+	local.floor_height = std::numeric_limits<float>::quiet_NaN();
+	invalid.observe(local);
+	check(!invalid.resolved && invalid.lift == 0, "reject invalid floor");
+	printf("[test] VD floor, reprojection coordinates and Touch controller poses: PASS\n");
 
 	// Non-finite inputs must sanitize to 0 and FOV cache must update when FOV changes
 	TrackingSample nan_ts = ts;
@@ -629,7 +743,10 @@ void test_e2e_bridge(const char * bridge_path)
 	ts.head.position = {0.1f, 1.6f, -0.2f};
 	ts.controller[1].tracked = controller_tracked;
 	ts.input.trigger[1] = 255;
-	auto raw_ts = encode_tracking(ts, frame_data_base);
+	auto raw_ts = encode_tracking(ts, frame_data_face);
+	raw_ts[4700] = 1;
+	const float jaw = 0.625f;
+	memcpy(raw_ts.data() + 4704 + 4 * 24, &jaw, 4);
 	// Exercise --trace-desktop-input over FrameData[12..93] without disturbing tracking
 	raw_ts[12] = 0x01;
 	raw_ts[16] = 0x3f;
@@ -651,6 +768,46 @@ void test_e2e_bridge(const char * bridge_path)
 	check(pjson.starts_with("{\"type\":\"pose\",\"id\":1,\"views\":[") and pjson.find("\"xr\":[1,") != std::string::npos,
 	      "pose JSON matches zero-parse format");
 
+	check(recv_ipc(ipc_fd, ptag, pbody) && ptag == 0x10 && pbody.size() == 324 && pbody[0] == 12 &&
+	      pbody[1] == 4 && !memcmp(pbody.data() + 44 + 4 * 24, &jaw, 4), "VD tracking to VRmin IPC");
+	// Verify non-Quest headsets (e.g. Samsung Galaxy XR) still receive the aim-to-grip conversion.
+	{
+		Settings non_quest_chg;
+		non_quest_chg.set(key_hmd_type, 9999.0);
+		check(c_ch.send(control_message(Msg::mobile_setting_changed, non_quest_chg.to_json())),
+		      "send non-Quest HmdType change");
+		usleep(20'000);
+		TrackingSample nq_ts = ts;
+		nq_ts.frame_index = 4243;
+		nq_ts.controller[1].orientation = {0, 0, 0, 1};
+		auto nq_raw = encode_tracking(nq_ts, frame_data_base);
+		std::vector<uint8_t> nq_comp(size_t(LZ4_compressBound(int(nq_raw.size()))));
+		int nq_csz = LZ4_compress_default((const char *)nq_raw.data(), (char *)nq_comp.data(),
+		                                  int(nq_raw.size()), int(nq_comp.size()));
+		check(nq_csz > 0, "LZ4 compress non-Quest tracking");
+		nq_comp.resize(size_t(nq_csz));
+		uint64_t nq_hash = XXH3_64bits(nq_raw.data(), nq_raw.size());
+		std::vector<uint8_t> nq_pkt(frame_data_prefix + nq_comp.size());
+		memcpy(nq_pkt.data(), &nq_csz, 4);
+		memcpy(nq_pkt.data() + 4, &nq_hash, 8);
+		memcpy(nq_pkt.data() + frame_data_prefix, nq_comp.data(), nq_comp.size());
+		check(d_ch.send(nq_pkt), "send non-Quest tracking frame");
+
+		std::string nq_json;
+		for (int i = 0; i < 6; ++i)
+		{
+			check(recv_ipc(ipc_fd, ptag, pbody), "recv non-Quest pose");
+			if (ptag == 0x10 and !pbody.empty() and pbody[0] == '{')
+			{
+				nq_json.assign(pbody.begin(), pbody.end());
+				break;
+			}
+		}
+		auto nq_xr = parse_json_array(nq_json, "\"xr\":[");
+		check(nq_xr.size() == 77, "non-Quest xr array has 77 elements");
+		check(std::abs(nq_xr[54] - 0.5) < 2e-5 and nq_xr[61] == 0.0 and nq_xr[64] == 1.0,
+		      "non-Quest headset applies Touch aim-to-grip conversion");
+	}
 	// Send OpenXR-style haptic ("amp"/"dur" ms) BEFORE video frame -> verify FrameMetadata.haptic[0]
 	{
 		std::string hjson = "{\"type\":\"haptic\",\"hand\":0,\"dur\":200.0,\"amp\":0.75,\"freq\":0.0}";
@@ -940,6 +1097,150 @@ void test_eaddrinuse_graceful(const char * bridge_path)
 	::unlink(acct.c_str());
 	check(WIFEXITED(st) and WEXITSTATUS(st) == 2, "EADDRINUSE exited cleanly with code 2 (non-aborting)");
 	printf("[test] EADDRINUSE graceful error reporting: PASS\n");
+}
+
+// The codec a bridge that prefers HEVC negotiates with a client of `hmd_type` that reports `features`.
+VideoCodec negotiated_codec(const char * bridge_path, int32_t hmd_type, uint32_t features)
+{
+	int ipc_listen = ::socket(AF_INET, SOCK_STREAM, 0);
+	fcntl(ipc_listen, F_SETFD, FD_CLOEXEC);
+	int one = 1;
+	setsockopt(ipc_listen, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+	sockaddr_in a{};
+	a.sin_family = AF_INET;
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	check(::bind(ipc_listen, (sockaddr *)&a, sizeof a) == 0 and ::listen(ipc_listen, 1) == 0, "listen ipc codec");
+	socklen_t alen = sizeof a;
+	::getsockname(ipc_listen, (sockaddr *)&a, &alen);
+
+	uint16_t p_ctrl = pick_free_tcp(), p_data = pick_free_tcp(), p_vid = pick_free_tcp(), p_aud = pick_free_tcp();
+	char s_ipc[16], s_ctrl[16], s_data[16], s_vid[16], s_aud[16], s_disc[16];
+	snprintf(s_ipc, sizeof s_ipc, "%u", ntohs(a.sin_port));
+	snprintf(s_ctrl, sizeof s_ctrl, "%u", p_ctrl);
+	snprintf(s_data, sizeof s_data, "%u", p_data);
+	snprintf(s_vid, sizeof s_vid, "%u", p_vid);
+	snprintf(s_aud, sizeof s_aud, "%u", p_aud);
+	snprintf(s_disc, sizeof s_disc, "%u", pick_free_udp());
+
+	std::string acct = "/tmp/test_vd_codec_accts_" + std::to_string(getpid());
+	::unlink(acct.c_str());
+	const char * argv[] = {
+	        bridge_path,
+	        "--ipc-port", s_ipc,
+	        "--codec", "hevc",
+	        "--pair",
+	        "--no-encrypt",
+	        "--control-port", s_ctrl,
+	        "--data-port", s_data,
+	        "--video-port", s_vid,
+	        "--audio-port", s_aud,
+	        "--discovery-port", s_disc,
+	        "--streamer-app", "/nonexistent",
+	        "--accounts-file", acct.c_str(),
+	        nullptr,
+	};
+	pid_t pid = -1;
+	check(posix_spawn(&pid, bridge_path, nullptr, nullptr, const_cast<char * const *>(argv), environ) == 0, "spawn codec bridge");
+	int ipc_fd = ::accept(ipc_listen, nullptr, nullptr);
+	check(ipc_fd >= 0, "accept ipc codec");
+	::close(ipc_listen);
+	auto wait_status = [&](const char * status) {
+		for (int i = 0; i < 10; ++i)
+		{
+			uint8_t tag = 0;
+			std::vector<uint8_t> body;
+			check(recv_ipc(ipc_fd, tag, body), status);
+			if (tag == 0x11 and std::string(body.begin(), body.end()).find(status) != std::string::npos)
+				return;
+		}
+		check(false, status);
+	};
+	wait_status("\"listening\"");
+
+	VideoFormat vf{};
+	{
+		int c_fd = connect_tcp("127.0.0.1", p_ctrl);
+		int v_fd = connect_tcp("127.0.0.1", p_vid);
+		int a_fd = connect_tcp("127.0.0.1", p_aud);
+		int d_fd = connect_tcp("127.0.0.1", p_data);
+		check(c_fd >= 0 and v_fd >= 0 and a_fd >= 0 and d_fd >= 0, "dial codec bridge");
+		Channel c_ch(c_fd), v_ch(v_fd), a_ch(a_fd), d_ch(d_fd);
+		uint8_t probe[4];
+		check(d_ch.read_exact(probe, 4, 2000), "read codec bandwidth probe");
+
+		Settings mobile, user;
+		mobile.set(key_hmd_type, double(hmd_type));
+		mobile.set(key_ipd, 0.064);
+		mobile.set(key_features, double(features));
+		mobile.set(key_annexb, true);
+		user.set(key_framerate, 72);
+		check(c_ch.send(control_message(Msg::reload_mobile_settings, mobile.to_json())), "send codec mobile settings");
+		check(c_ch.send(control_message(Msg::reload_user_settings, user.to_json())), "send codec user settings");
+		wait_status("\"connected\"");
+
+		uint8_t vf_tag = 0;
+		check(v_ch.read_exact(&vf_tag, 1, 2000) and vf_tag == tag_video_format, "codec video format tag");
+		check(v_ch.read_exact(&vf, sizeof vf, 2000), "codec video format struct");
+	}
+	::close(ipc_fd);
+	int st = 0;
+	waitpid(pid, &st, 0);
+	::unlink(acct.c_str());
+	check(WIFEXITED(st) and WEXITSTATUS(st) == 0, "codec bridge exited cleanly on IPC close");
+	return vf.codec;
+}
+
+void test_hevc_availability_e2e(const char * bridge_path)
+{
+	// Virtual Desktop numbers phones, tablets and TVs below the first headset. Only those say
+	// through feature_hevc whether they decode HEVC: every headset does, whether or not it sets the bit.
+	check(not client_decodes_hevc(30, 0) and client_decodes_hevc(30, feature_hevc) and
+	      client_decodes_hevc(int32_t(HmdType::quest), 0) and not client_decodes_hevc(-1, feature_av1),
+	      "only clients below the first headset need the HEVC feature bit");
+
+	const int32_t galaxy_xr = 1100, android_phone = 30;
+	check(negotiated_codec(bridge_path, galaxy_xr, feature_hand_tracking | feature_eye_tracking) == VideoCodec::hevc,
+	      "a headset that leaves the HEVC feature bit clear still gets HEVC");
+	check(negotiated_codec(bridge_path, android_phone, 0) == VideoCodec::h264,
+	      "a phone without the HEVC feature bit falls back to H.264");
+	check(negotiated_codec(bridge_path, android_phone, feature_hevc) == VideoCodec::hevc,
+	      "a phone with the HEVC feature bit gets HEVC");
+	printf("[test] HEVC availability by client type and feature bit E2E: PASS\n");
+}
+
+void test_stick_scroll()
+{
+	DesktopStickScroll scroll;
+	TrackingSample s;
+	s.input.thumb_y[0] = 1500;
+	check(scroll.pixels(s, 1000000000) == 0, "ignore idle stick drift");
+	s.input.thumb_y[0] = 32767;
+	const int up = scroll.pixels(s, 1010000000);
+	std::string js;
+	check(up == 5 && build_desktop_input_json(s.desktop, s.desktop, js, up) &&
+	      js == "{\"type\":\"vd_input\",\"scrollY\":5}", "scroll without pointer movement");
+	check(scroll.pixels(s, 1030000000) == 2*up, "held stick scrolls by elapsed time");
+	s.input.thumb_y[0] = 0;
+	s.input.thumb_y[1] = -32768;
+	check(scroll.pixels(s, 1040000000) == -up, "right stick scrolls down");
+	s.desktop.mouse.active = true;
+	s.desktop.mouse.scroll_y = -1;
+	check(scroll.pixels(s, 1050000000) == 0, "native wheel takes priority");
+	s.desktop.mouse.active = false;
+	check(scroll.pixels(s, 1060000000) == 0 &&
+	      build_desktop_input_json(s.desktop, s.desktop, js) && js.find("\"m\":[") != std::string::npos,
+	      "wheel-only input repeats without an active mouse");
+	s.desktop.mouse.scroll_y = 0;
+	s.input.thumb_y[1] = 0;
+	auto raw = encode_tracking(s);
+	raw[12] = 1;
+	raw[90] = 0xff;
+	raw[91] = 0x7f;
+	auto sample = decode_tracking(raw);
+	check(sample && scroll.pixels(*sample, 1070000000) == up, "gamepad axis with VD pointer");
+	sample->desktop.pointer[0].active = false;
+	check(scroll.pixels(*sample, 1080000000) == 0, "ordinary gamepad without pointer ignored");
+	printf("[test] VD stick scroll: PASS\n");
 }
 
 void test_desktop_wire_and_input()
@@ -1276,13 +1577,17 @@ int main(int argc, char ** argv)
 {
 	signal(SIGPIPE, SIG_IGN);
 	test_crypto_and_channel();
+	test_face_packet();
+	test_hand_skeleton();
 	test_pose_json_and_annexb_bench();
 	test_discovery_offers_and_accounts();
+	test_stick_scroll();
 	test_desktop_wire_and_input();
 	if (argc >= 2)
 	{
 		test_e2e_bridge(argv[1]);
 		test_desktop_and_switching_e2e(argv[1]);
+		test_hevc_availability_e2e(argv[1]);
 		test_eaddrinuse_graceful(argv[1]);
 	}
 	return 0;

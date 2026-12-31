@@ -193,7 +193,7 @@ struct VRView: View {
 
     @ViewBuilder
     private var virtualDesktopRows: some View {
-        ObeliskRow(title: "Virtual Desktop Bridge") {
+        ObeliskRow(title: "Virtual Desktop Bridge (Experimental)") {
             SymbolTile(
                 name: "desktopcomputer.and.arrow.down",
                 colors: vr.vdConnected ? TileColors.green : (vr.vdEnabled ? TileColors.blue : TileColors.graphite)
@@ -203,7 +203,7 @@ struct VRView: View {
                  ? "Connected: \(vr.vdDisplayName) (\(vr.vdPeerIP))"
                  : "Stream your macOS desktop and VR games to the official Virtual Desktop app (1.34.25+) with seamless Desktop ↔ VR switching. Sign into Virtual Desktop Streamer once, quit it, then enable this and start the VR server.")
         } accessory: {
-            Toggle("Virtual Desktop Bridge",
+            Toggle("Virtual Desktop Bridge (Experimental)",
                    isOn: Binding(get: { vr.vdEnabled }, set: { vr.vdEnabled = $0 }))
                 .toggleStyle(.switch)
                 .labelsHidden()
@@ -296,7 +296,7 @@ struct VRView: View {
 
     @ViewBuilder
     private var alvrRows: some View {
-        ObeliskRow(title: "ALVR Bridge") {
+        ObeliskRow(title: "ALVR Bridge (Experimental)") {
             SymbolTile(
                 name: "visionpro",
                 colors: vr.alvrConnected ? TileColors.green : (vr.alvrEnabled ? TileColors.violet : TileColors.graphite)
@@ -304,7 +304,7 @@ struct VRView: View {
         } detail: {
             Text("Stream PCVR games like VRChat directly to the official ALVR app (v20.14.x) on Apple Vision Pro, Pico, Vive Focus, or Quest — no sideloading or extra app required. Supports PSVR2 Sense & standard VR controllers, 26-joint hand tracking, eye/face tracking → VRCFT OSC, and stereo audio.")
         } accessory: {
-            Toggle("ALVR Bridge",
+            Toggle("ALVR Bridge (Experimental)",
                    isOn: Binding(get: { vr.alvrEnabled }, set: { vr.alvrEnabled = $0 }))
                 .toggleStyle(.switch)
                 .labelsHidden()
@@ -468,7 +468,7 @@ struct VRView: View {
             return L10n.string("ui.vr.status.connected_detail", vr.eye, vr.fps, vr.mbps)
         }
         if vr.isRunning {
-            var transports = ["Quest (VRmin)"]
+            var transports = ["Quest (Obelisk VR)"]
             if vr.alvrEnabled { transports.append("Apple Vision Pro (ALVR v20.14.x)") }
             if vr.vdEnabled { transports.append("Virtual Desktop") }
             if transports.count > 1 {
@@ -915,25 +915,6 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: L10n.string("ui.vr.streaming.framegen")) {
-                    SymbolTile(name: "bolt.horizontal.fill", colors: TileColors.gold)
-                } detail: {
-                    Text(vr.frameGenMode.detail)
-                } accessory: {
-                    GlassMenuPicker(
-                        title: L10n.string("ui.vr.streaming.framegen"),
-                        value: vr.frameGenMode.title,
-                        selection: Binding(get: { vr.frameGenMode }, set: { vr.frameGenMode = $0 }),
-                        identifier: "vr-framegen"
-                    ) {
-                        ForEach(VRFrameGenMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                }
-
-                ObeliskCardDivider()
-
                 ObeliskRow(title: L10n.string("ui.vr.streaming.audio")) {
                     SymbolTile(name: "speaker.wave.2.fill", colors: TileColors.green)
                 } detail: {
@@ -953,7 +934,7 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Headset Microphone (VRmin Mic)") {
+                ObeliskRow(title: "Headset Microphone (Obelisk VR Mic)") {
                     SymbolTile(
                         name: vr.useQuestMic ? "mic.fill" : "mic.slash.fill",
                         colors: !vr.useQuestMic ? TileColors.graphite : (vr.micDriverInstalled ? TileColors.green : TileColors.gold)
@@ -995,13 +976,13 @@ struct VRView: View {
 
     private var questMicDetailText: String {
         if vr.isInstallingMicDriver {
-            return "Installing VRmin Mic CoreAudio driver…"
+            return "Installing Obelisk VR Mic CoreAudio driver…"
         }
         if let err = vr.micDriverError, !err.isEmpty {
             return err
         }
         if !vr.micDriverInstalled {
-            return "Install the VRmin Mic audio driver to route your Quest headset microphone into VR games."
+            return "Install the Obelisk VR Mic audio driver to route your Quest headset microphone into VR games."
         }
         if vr.useQuestMic {
             return "Automatically routes your Quest headset microphone into VR games while streaming (restores your Mac mic when done)."
@@ -1039,6 +1020,9 @@ struct VRView: View {
                     Text(vr.faceTrackingActive
                          ? L10n.string("ui.vr.streaming.face_tracking_active")
                          : L10n.string("ui.vr.streaming.face_tracking_detail"))
+                    if vr.vdEnabled && !vr.faceTrackingActive {
+                        Text("On Quest, open Virtual Desktop → Streaming and enable Forward tracking data to PC.")
+                    }
                 } accessory: {
                     Toggle(L10n.string("ui.vr.streaming.face_tracking"),
                            isOn: Binding(get: { vr.faceTrackingOSC }, set: { vr.faceTrackingOSC = $0 }))
@@ -1176,14 +1160,6 @@ struct VRView: View {
                         }
                     }
                 }
-
-                ObeliskCardDivider()
-
-                virtualDesktopRows
-
-                ObeliskCardDivider()
-
-                alvrRows
 
                 ObeliskCardDivider()
 
@@ -1340,7 +1316,7 @@ struct VRView: View {
                 ObeliskRow(title: "In-Game Overlay") {
                     SymbolTile(name: "rectangle.on.rectangle", colors: vr.overlayEnabled ? TileColors.blue : TileColors.graphite)
                 } detail: {
-                    Text("Use Layout Mode to arrange Mac windows in VR. Pin a window to keep it visible when you leave Layout Mode. Hold Left Menu for VRmin Quick Settings.")
+                    Text("Use Layout Mode to arrange Mac windows in VR. Pin a window to keep it visible when you leave Layout Mode. Double tap Y or use the wristwatch.")
                 } accessory: {
                     Toggle("In-Game Overlay",
                            isOn: Binding(get: { vr.overlayEnabled }, set: { vr.overlayEnabled = $0 }))
@@ -1508,9 +1484,9 @@ struct VRView: View {
                     } else if let err = vr.recordingError, !err.isEmpty {
                         Text(err).foregroundStyle(.orange)
                     } else if !vr.lastRecordingPath.isEmpty {
-                        Text("Last saved: \(URL(fileURLWithPath: vr.lastRecordingPath).lastPathComponent). Also controllable from the in-game VRmin menu.")
+                        Text("Last saved: \(URL(fileURLWithPath: vr.lastRecordingPath).lastPathComponent). Also controllable from the in-game Obelisk VR menu.")
                     } else {
-                        Text("Records clean gameplay directly to an MP4 on your Mac with hardware encoding. Start or stop from here or from the in-game VRmin menu.")
+                        Text("Records clean gameplay directly to an MP4 on your Mac with hardware encoding. Start or stop from here or from the in-game Obelisk VR menu.")
                     }
                 } accessory: {
                     HStack(spacing: 8) {
@@ -1583,7 +1559,7 @@ struct VRView: View {
                 ObeliskRow(title: "Resolution") {
                     SymbolTile(name: "rectangle.expand.vertical", colors: TileColors.violet)
                 } detail: {
-                    Text("Output video resolution. Synced live with the in-game VRmin recording menu.")
+                    Text("Output video resolution. Synced live with the in-game Obelisk VR recording menu.")
                 } accessory: {
                     GlassMenuPicker(
                         title: "Resolution",
@@ -1811,6 +1787,25 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
+                ObeliskRow(title: L10n.string("ui.vr.streaming.framegen")) {
+                    SymbolTile(name: "bolt.horizontal.fill", colors: TileColors.gold)
+                } detail: {
+                    Text(vr.frameGenMode.detail)
+                } accessory: {
+                    GlassMenuPicker(
+                        title: L10n.string("ui.vr.streaming.framegen"),
+                        value: vr.frameGenMode.title,
+                        selection: Binding(get: { vr.frameGenMode }, set: { vr.frameGenMode = $0 }),
+                        identifier: "vr-framegen"
+                    ) {
+                        ForEach(VRFrameGenMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                }
+
+                ObeliskCardDivider()
+
                 ObeliskRow(title: L10n.string("ui.vr.advanced.msaa_discard")) {
                     SymbolTile(name: "square.stack.3d.down.right", colors: vr.dxmtMsaaDiscardInVR ? TileColors.violet : TileColors.graphite)
                 } detail: {
@@ -1832,7 +1827,7 @@ struct VRView: View {
                         colors: vr.autoFixUsbNcm ? TileColors.blue : TileColors.graphite
                     )
                 } detail: {
-                    Text("Automatically switches a USB-connected Quest out of File Transfer (MTP) mode into USB-C Ethernet (CDC-NCM) via ADB so VRmin streams over the cable instead of falling back to Wi-Fi.")
+                    Text("Automatically switches a USB-connected Quest out of File Transfer (MTP) mode into USB-C Ethernet (CDC-NCM) via ADB so Obelisk VR streams over the cable instead of falling back to Wi-Fi.")
                 } accessory: {
                     Toggle("Auto-Fix USB-C Connection",
                            isOn: Binding(get: { vr.autoFixUsbNcm }, set: { vr.autoFixUsbNcm = $0 }))
@@ -1841,6 +1836,14 @@ struct VRView: View {
                         .pointerCursor()
                         .accessibilityIdentifier("vr-auto-fix-usb-ncm")
                 }
+
+                ObeliskCardDivider()
+
+                alvrRows
+
+                ObeliskCardDivider()
+
+                virtualDesktopRows
 
                 ObeliskCardDivider()
 
@@ -2235,7 +2238,7 @@ private struct VRminInstallWizardSheet: View {
                     number: 4,
                     done: step4Done,
                     active: step3Done && !step4Done,
-                    title: "Install Quest Headset Microphone (VRmin Mic)",
+                    title: "Install Quest Headset Microphone (Obelisk VR Mic)",
                     detail: step4Detail
                 ) {
                     if !step4Done {
@@ -2413,15 +2416,15 @@ private struct VRminInstallWizardSheet: View {
 
     private var step4Detail: String {
         if step4Done {
-            return "VRmin Mic is installed — your Quest headset microphone will be used automatically in VR games."
+            return "Obelisk VR Mic is installed — your Quest headset microphone will be used automatically in VR games."
         }
         if vr.isInstallingMicDriver {
-            return "Installing VRmin Mic CoreAudio driver and reloading macOS audio…"
+            return "Installing Obelisk VR Mic CoreAudio driver and reloading macOS audio…"
         }
         if let err = vr.micDriverError, !err.isEmpty {
             return err
         }
-        return "Installs the virtual VRmin Mic driver so VRChat and other VR games use your Quest microphone instead of your Mac's mic."
+        return "Installs the virtual Obelisk VR Mic driver so VRChat and other VR games use your Quest microphone instead of your Mac's mic."
     }
 }
 

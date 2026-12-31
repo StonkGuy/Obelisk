@@ -27,6 +27,7 @@ pub mod achievements;
 mod cloud;
 mod pics;
 mod social;
+pub mod workshop;
 use pics::parse_app;
 pub(crate) use pics::supports_platform;
 pub use pics::{AppInfo, Branch, BranchManifest, ContentLicenses, DepotInfo, LaunchConfig};
@@ -155,6 +156,16 @@ pub struct OwnedGameInfo {
     pub playtime_minutes: u32,
     /// Every field Steam returned for the game, named as Steam names them.
     pub record: serde_json::Value,
+}
+
+impl OwnedGameInfo {
+    /// Whether Steam reports Workshop support for this game.
+    pub fn has_workshop(&self) -> bool {
+        self.record
+            .get("has_workshop")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
 }
 
 /// The library's order: most recently played first, then name.
@@ -345,10 +356,13 @@ async fn pushed_profile(updates: watch::Receiver<ProfileState>) -> Result<Accoun
     }
 }
 
+/// A clone tracks which push supplied a cached set of package rights.
+pub(crate) type LicenseList = watch::Receiver<Option<Bytes>>;
+
 pub struct SteamConnection {
     outgoing: mpsc::Sender<Command>,
     /// The last license list Steam pushed, as received.
-    licenses: watch::Receiver<Option<Bytes>>,
+    licenses: LicenseList,
     profile: watch::Receiver<ProfileState>,
     friends: friends::FriendsEventSource,
     social: Social,
@@ -621,20 +635,27 @@ impl SteamConnection {
 
     /// Returns the user's own visible game library, including played free games.
     pub async fn owned_games(&self) -> Result<Vec<OwnedGameInfo>, CmError> {
-        let response: proto::OwnedGamesResponse = self
-            .service(
-                "Player.GetOwnedGames#1",
-                &proto::OwnedGamesRequest {
-                    steam_id: self.steam_id,
-                    include_app_info: true,
-                    include_played_free_games: true,
-                    include_free_sub: true,
-                    skip_unvetted_apps: Some(false),
-                    language: "english".into(),
-                    include_extended_app_info: true,
-                },
-            )
-            .await?;
+        let request = proto::OwnedGamesRequest {
+            steam_id: self.steam_id,
+            include_app_info: true,
+            include_played_free_games: true,
+            include_free_sub: true,
+            skip_unvetted_apps: Some(false),
+            language: "english".into(),
+            include_extended_app_info: true,
+        };
+        // A CM can keep answering heartbeats but lose the library reply.
+        // Give just this read a second job after one I/O interval. The first
+        // job may still answer, and its original deadline bounds both reads.
+        let read = || self.service("Player.GetOwnedGames#1", &request);
+        let response: proto::OwnedGamesResponse = tokio::select! {
+            biased;
+            result = read() => result?,
+            result = async {
+                tokio::time::sleep(IO_TIMEOUT).await;
+                read().await
+            } => result?,
+        };
         if response.game_count > 0 && response.games.is_empty() {
             return Err(CmError::Protocol(
                 "backend.steam.cm.incompleteGameList".into(),
@@ -663,6 +684,10 @@ impl SteamConnection {
     /// listed in the rights, except its free license, which costs only its
     /// own games.
     pub async fn content_licenses(&self) -> Result<ContentLicenses, CmError> {
+        self.license_snapshot().await.map(|(_, rights)| rights)
+    }
+
+    pub(crate) async fn license_snapshot(&self) -> Result<(LicenseList, ContentLicenses), CmError> {
         self.ensure_logged_on()?;
         // Steam pushes the license list after logon, and again when it changes.
         let mut pushed = self.licenses.clone();
@@ -733,7 +758,7 @@ impl SteamConnection {
                 }
             }
         }
-        Ok(rights)
+        Ok((pushed, rights))
     }
 
     pub async fn app_info(&self, app_id: u32) -> Result<AppInfo, CmError> {

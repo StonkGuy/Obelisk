@@ -22,11 +22,14 @@
 #   --frame-rate N            the most frames a second wsd shows the game, the screen's refresh rate over a whole
 #                             number of refreshes (default: every frame)
 #   --max-drawables N         maximum CAMetalLayer drawable queue depth for wsd (e.g. 2 for low-latency)
-#   --low-latency on|off      enables wsd low-latency mode and sets max drawables to 2 when unset
+#   --low-latency on|off      enables wsd low-latency mode
 #   --metal-hud off|on|log    whether wsd enables Metal's Performance HUD (default off; also OBELISK_METAL_HUD=1 or
 #                             OBELISK_METAL_HUD_LOG=1 for explicit opt-in)
 #   --dxmt-msaa-discard on|off
 #                             whether dxmt-native skips storing resolved MSAA buffers back to RAM
+#   --quiet-logging on|off    suppress routine periodic frame/telemetry log writes while keeping errors
+#   --x87-reduced-precision on|off
+#                             run FEX x87 floating-point in hardware FP64 for 32-bit games (default off)
 #   --program NAME            the file name of the game's program, for DXMT's per-game options
 #   --bind GUEST=HOST[:ro]    a folder the guest also sees, at GUEST, whose parent exists in the root
 #   --env NAME=VALUE          a variable of the guest
@@ -38,7 +41,7 @@ set -u
 unset DYLD_INSERT_LIBRARIES
 runtime=$1 home=$2 install=$3 cwd=$4
 shift 4
-graphics=dxmt wine_dir= render_percent= metalfx_spatial=off metalfx_framegen=off metalfx_output_cap=${OBELISK_METALFX_OUTPUT_SCALE:-} voice_processing=off headless=off game_mode=on frame_rate= max_drawables= low_latency=off metal_hud= program= dxmt_config=${DXMT_CONFIG:-} dxmt_msaa_discard= wsd_immediate_present=${WSD_IMMEDIATE_PRESENT:-} binds= guest_env=()
+graphics=dxmt wine_dir= render_percent= metalfx_spatial=off metalfx_framegen=off metalfx_output_cap=${OBELISK_METALFX_OUTPUT_SCALE:-} voice_processing=off headless=off game_mode=on frame_rate= max_drawables= low_latency=off metal_hud= program= dxmt_config=${DXMT_CONFIG:-} dxmt_msaa_discard= quiet_logging=off x87_reduced_precision=off wsd_immediate_present=${WSD_IMMEDIATE_PRESENT:-} binds= guest_env=()
 case $(printf '%s' "${DXMT_MSAA_DISCARD_AFTER_RESOLVE:-}" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -d '[:space:]') in
 1|on|true) dxmt_msaa_discard=1 ;;
 0|off|false) dxmt_msaa_discard=0 ;;
@@ -71,6 +74,18 @@ while [ $# -gt 0 ] && [ "$1" != "--" ]; do
         case $2 in
         on) dxmt_msaa_discard=1 ;;
         off) dxmt_msaa_discard=0 ;;
+        *) exit 2 ;;
+        esac
+        ;;
+    --quiet-logging)
+        case $2 in
+        on|off) quiet_logging=$2 ;;
+        *) exit 2 ;;
+        esac
+        ;;
+    --x87-reduced-precision)
+        case $2 in
+        on|off) x87_reduced_precision=$2 ;;
         *) exit 2 ;;
         esac
         ;;
@@ -154,6 +169,8 @@ mkdir -m 700 "$sockets" || exit 1
 
 helpers=()
 game=
+filter_pid=
+err_fd=2
 finish() {
     # Ending already: wsd stopped with a window still open asks the launcher to end the game, which must not run
     # this again or turn a game's own exit status into 143.
@@ -168,10 +185,43 @@ finish() {
         sleep 0.05
     done
     for helper in ${helpers[@]+"${helpers[@]}"}; do kill -KILL "$helper" 2>/dev/null; done
+    if [ "$err_fd" = 3 ]; then
+        exec 3>&-
+        err_fd=2
+    fi
+    if [ -n "$filter_pid" ]; then
+        for _ in $(seq 1 10); do
+            kill -0 "$filter_pid" 2>/dev/null || break
+            sleep 0.05
+        done
+        kill -TERM "$filter_pid" 2>/dev/null || true
+    fi
     rm -rf "${sockets_root:?}/$sockets"
 }
 trap 'finish; trap - EXIT; exit 143' TERM INT HUP
 trap finish EXIT
+
+if [ "$quiet_logging" = on ]; then
+    export WSD_PERF_LOG=0
+    export DXMT_LOG_LEVEL=err
+    if mkfifo -m 600 "$sockets/stderr.fifo" 2>/dev/null; then
+        LC_ALL=C awk '
+            /^neptune unixlib wsi \(wsd\): [0-9]+ presents .*pacing timeouts 0, presents without fence 0, fence timeouts 0/ {
+                split($0, a, " ")
+                if ((a[5] + 0) > 3) next
+            }
+            /^neptune unixlib wsi \(wsd\): alive:/ { next }
+            /\[libMTLHud\] Metric .* already exist/ { next }
+            /virgl_render_server\[.*<Debug>: npt: shared: exported blob_id=/ { next }
+            /^preloader: Warning: failed to reserve range / { next }
+            /^warn:  (GetCurrentThread|SetThreadPriority) not implemented\.$/ { next }
+            { print; fflush() }
+        ' < "$sockets/stderr.fifo" >&2 &
+        filter_pid=$!
+        exec 3>"$sockets/stderr.fifo"
+        err_fd=3
+    fi
+fi
 
 # wsd runs from an application bundle named after the game: macOS takes the name in the menu bar, the Dock and
 # Cmd-Tab from it (the game gives the icon). The bundle keeps one place per game, so Launch Services sees one app.
@@ -258,9 +308,6 @@ wsd_args=(--dir "$sockets")
 [ "$metalfx_framegen" = on ] && wsd_args+=(--metalfx-framegen)
 [ -n "$metalfx_output_cap" ] && wsd_args+=(--metalfx-output-cap "$metalfx_output_cap")
 [ "$voice_processing" = on ] && wsd_args+=(--voice-processing)
-if [ -z "$max_drawables" ] && [ "$low_latency" = on ]; then
-    max_drawables=2
-fi
 [ "$low_latency" = on ] && wsd_args+=(--low-latency)
 [ "$headless" = on ] && wsd_args+=(--headless)
 (
@@ -271,9 +318,12 @@ fi
     [ "$low_latency" = on ] && export WSD_LOW_LATENCY=1
     [ -n "$max_drawables" ] && export WSD_MAX_DRAWABLES="$max_drawables"
     [ -n "$wsd_immediate_present" ] && export WSD_IMMEDIATE_PRESENT="$wsd_immediate_present"
-    exec "$app/Contents/MacOS/wsd" "${wsd_args[@]}"
+    exec "$app/Contents/MacOS/wsd" "${wsd_args[@]}" 2>&"$err_fd"
 ) &
 helpers+=($!)
+# A sign-in window or overlay can open its own Direct3D device while the game holds the first connection.
+# Only processes of this launch share the render server and its private socket.
+server_args=(--no-virgl --no-fork --multi-clients --socket-path "$sockets/vtest.sock")
 if [ "$graphics" = d3dmetal ]; then
     # D3DMetal is an Intel library: the Intel render server runs it under Rosetta. d3dmetal-native loads the
     # runtime's D3DMetal, unmodified, from its absolute path. DMN_RESIDENCY_SET=0: the game's buffers are made
@@ -286,7 +336,7 @@ if [ "$graphics" = d3dmetal ]; then
         NPT_TRUSTED_GUEST_ZEROCOPY="${NPT_TRUSTED_GUEST_ZEROCOPY:-1}" \
         NPT_D3D11_LIBRARY_PATH="$d3dmetal" NPT_DXGI_LIBRARY_PATH="$d3dmetal" NPT_D3D12_LIBRARY_PATH="$d3dmetal" \
         D3DMETAL_FRAMEWORK_PATH="$runtime/../lib/external/D3DMetal.framework" \
-        "$server/bin/virgl_test_server" --no-virgl --no-fork --socket-path "$sockets/vtest.sock" &
+        "$server/bin/virgl_test_server" "${server_args[@]}" 2>&"$err_fd" &
 else
     dxmt="$runtime/graphics/dxmt-native.framework/Versions/A/dxmt-native"
     if [ -n "${HOME:-}" ]; then
@@ -304,14 +354,14 @@ else
         NPT_TRUSTED_GUEST_ZEROCOPY="${NPT_TRUSTED_GUEST_ZEROCOPY:-1}" \
         RENDER_SERVER_EXEC_PATH="$render" NPT_BACKEND=dxmt \
         NPT_D3D11_LIBRARY_PATH="$dxmt" NPT_DXGI_LIBRARY_PATH="$dxmt" NPT_D3D12_LIBRARY_PATH="$dxmt" \
-        "$runtime/graphics/bin/virgl_test_server" --no-virgl --no-fork --socket-path "$sockets/vtest.sock" &
+        "$runtime/graphics/bin/virgl_test_server" "${server_args[@]}" 2>&"$err_fd" &
 fi
 helpers+=($!)
 # The input service gives the Mac's gamepads to Wine's Obelisk bus. A runtime without it starts the game without
 # gamepads.
 input=
 if [ -x "$runtime/engine/obelisk-input" ]; then
-    "$runtime/engine/obelisk-input" --dir "$sockets" &
+    "$runtime/engine/obelisk-input" --dir "$sockets" 2>&"$err_fd" &
     helpers+=($!)
     input=1
 fi
@@ -327,7 +377,9 @@ export FEXDARWIN_BIND="/opt/wine=$wine_dir:ro;/home/user=$home;/opt/game=$instal
 # wineserver writes the registry only when it exits: wait for it inside the guest before the game ends. Started
 # with -p0, it stops Wine's own processes as soon as the game's last process ends, instead of 3 seconds later.
 # For native Linux executables and scripts, make executable and execute directly under fexdarwin-run.
-"$runtime/engine/fexdarwin-run" --cwd "$cwd" ${guest_env[@]+"${guest_env[@]}"} \
+fex_args=(--cwd "$cwd")
+[ "$x87_reduced_precision" = on ] && fex_args+=(--fex-config X87REDUCEDPRECISION=1)
+"$runtime/engine/fexdarwin-run" "${fex_args[@]}" ${guest_env[@]+"${guest_env[@]}"} \
     /bin/sh -c '
         prog="$1"
         is_windows=0
@@ -350,7 +402,7 @@ export FEXDARWIN_BIND="/opt/wine=$wine_dir:ro;/home/user=$home;/opt/game=$instal
             "$@"
             exit $?
         fi
-    ' sh "$@" &
+    ' sh "$@" 2>&"$err_fd" &
 game=$!
 wait "$game"
 status=$?

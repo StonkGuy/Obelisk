@@ -4,7 +4,10 @@
 //! anti-cheat then loads its Linux module. Only the games whose Launch settings
 //! name the engine run there, by their profile's choice or their player's;
 //! every other Windows game keeps Rosetta's Wine.
-use super::{Adapter, Additions, Config, Facts, Furnisher, Game, Graphics, Programs};
+use super::{
+    Adapter, Additions, Config, Engine, Facts, Furnisher, Game, Graphics, Program, Programs,
+    prerequisites,
+};
 use crate::{
     launch::Error,
     supervisor::{Target, architecture::Architecture},
@@ -17,6 +20,9 @@ use std::{
     process::{Command, Stdio},
     time::Duration,
 };
+
+mod libraries;
+pub(crate) use libraries::missing as missing_libraries;
 
 /// Starts the window server and Neptune's render server, then the game, and
 /// ends them with it (see the script).
@@ -45,17 +51,23 @@ pub(crate) const APP_NAME: &str = "OBELISK_APP_NAME";
 /// lists each folder of the program's path, and a folder the engine makes up
 /// for a mount, such as /games for /games/game, cannot be handed to the Wine
 /// server, which then ends the game.
-const GAME: &str = "/opt/game";
+pub(crate) const GAME: &str = "/opt/game";
 const HOME: &str = "/home/user";
 /// What a Game session shares with its game, beside the engine's own
 /// sockets in `/run/obelisk`.
 const SESSION: &str = "/run/obelisk-session";
 /// The runtime's Steam folder, where linux64 holds Valve's Linux steamclient.
 const STEAM: &str = "/opt/steam";
+/// Where the guest sees downloaded Steam Workshop content, read-only.
+pub(crate) const WORKSHOP: &str = "/opt/workshop";
 /// The runtime's guest libraries.
 const LIBRARIES: &str = "/opt/obelisk";
 /// Where Wine's mscoree looks for the runtime's Wine Mono inside the guest.
 const MONO_GUEST: &str = "/usr/share/wine/mono";
+/// Where the guest sees the Mac's fonts, read-only: a prefix's Fonts folder
+/// links here, since a link to their place on the Mac leads nowhere in a
+/// guest, which sees only the folders bound into it.
+const FONTS: &str = "/opt/fonts";
 /// Records, in a prefix, the Wine Mono version registered in it.
 const MONO_RECORD: &str = ".obelisk-mono";
 /// The library that gives Valve's steamclient the macOS pid of its process.
@@ -68,6 +80,8 @@ const DIRECT3D: [&str; 3] = ["d3d11.dll", "dxgi.dll", "d3d12.dll"];
 /// prefix's system32 holds a copy. A game without either ends once its
 /// Direct3D fails to load, with nothing said.
 const NEPTUNE: &str = "nptunix.dll";
+/// Wine's own 64-bit DLLs, in the runtime.
+const WINE_DLLS: &str = "wine/lib/wine/x86_64-windows";
 /// Creating a prefix through the engine takes about a minute.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Records, in a runtime, the macOS build Rosetta translated its D3DMetal for.
@@ -289,7 +303,7 @@ static FACTS: Facts = Facts {
             "d3d12",
         ],
     },
-    programs: Programs::X86_64,
+    programs: Programs::Native,
 };
 
 static PROTON_EXP_FACTS: Facts = Facts {
@@ -298,7 +312,7 @@ static PROTON_EXP_FACTS: Facts = Facts {
     graphics: Graphics::Dxmt,
     launcher_grace: Some(LAUNCHER_GRACE),
     reserved: FACTS.reserved,
-    programs: Programs::X86_64,
+    programs: Programs::Native,
 };
 
 static PROTON_GE_FACTS: Facts = Facts {
@@ -307,7 +321,7 @@ static PROTON_GE_FACTS: Facts = Facts {
     graphics: Graphics::Dxmt,
     launcher_grace: Some(LAUNCHER_GRACE),
     reserved: FACTS.reserved,
-    programs: Programs::X86_64,
+    programs: Programs::Native,
 };
 
 fn variant_of(config: &Config) -> Variant {
@@ -323,8 +337,8 @@ impl Adapter for ProtonExperimentalEngine {
         &PROTON_EXP_FACTS
     }
 
-    fn architecture(&self, config: &Config) -> Architecture {
-        LinuxEngine.architecture(config)
+    fn architecture(&self, settings: &crate::launch_settings::Settings) -> Architecture {
+        LinuxEngine.architecture(settings)
     }
 
     fn runtime(&self, voile: &Path) -> Option<PathBuf> {
@@ -354,7 +368,7 @@ impl Adapter for ProtonExperimentalEngine {
         config: &Config,
         game: &Game<'_>,
         launched: &LaunchTarget,
-        program: PathBuf,
+        program: Program,
         additions: Additions,
         environment: HashMap<String, String>,
         shared: Option<&super::Shared<'_>>,
@@ -408,8 +422,8 @@ impl Adapter for ProtonGeEngine {
         &PROTON_GE_FACTS
     }
 
-    fn architecture(&self, config: &Config) -> Architecture {
-        LinuxEngine.architecture(config)
+    fn architecture(&self, settings: &crate::launch_settings::Settings) -> Architecture {
+        LinuxEngine.architecture(settings)
     }
 
     fn runtime(&self, voile: &Path) -> Option<PathBuf> {
@@ -439,7 +453,7 @@ impl Adapter for ProtonGeEngine {
         config: &Config,
         game: &Game<'_>,
         launched: &LaunchTarget,
-        program: PathBuf,
+        program: Program,
         additions: Additions,
         environment: HashMap<String, String>,
         shared: Option<&super::Shared<'_>>,
@@ -496,8 +510,8 @@ impl Adapter for LinuxEngine {
     /// The launcher, the engine and DXMT's render server are native
     /// programs. D3DMetal is an Intel library: the launcher starts the Intel
     /// render server for it, which does not start without Rosetta.
-    fn architecture(&self, config: &Config) -> Architecture {
-        match config.settings.graphics {
+    fn architecture(&self, settings: &crate::launch_settings::Settings) -> Architecture {
+        match settings.graphics {
             Graphics::Dxmt => Architecture::Arm64,
             Graphics::D3DMetal => Architecture::Intel,
         }
@@ -540,7 +554,13 @@ impl Adapter for LinuxEngine {
         let variant = variant_of(config);
         let direct3d = DIRECT3D.map(|library| config.runtime.join("windows").join(library));
         let neptune = config.runtime.join(variant.wine_dlls()).join(NEPTUNE);
-        if !direct3d.iter().chain([&neptune]).all(|file| file.is_file()) {
+        if config.settings.engine == Engine::Linux {
+            let missing = missing_libraries(&config.runtime);
+            if !missing.is_empty() {
+                crate::diagnostics::log(&format!("Wine is missing or cannot load {missing:?}"));
+                return Err(Error::WineIncomplete);
+            }
+        } else if !direct3d.iter().chain([&neptune]).all(|file| file.is_file()) {
             return Err(Error::WineIncomplete);
         }
         crate::files::private_directory(home(&config.prefix)?)?;
@@ -561,19 +581,27 @@ impl Adapter for LinuxEngine {
                 fs::write(record, version)?;
             }
         }
+        super::fonts::furnish(&config.prefix, Path::new(FONTS));
         if storefront.additions().steam_client {
             link_steam_client(config)?;
         }
         storefront.furnish_prefix(config)?;
+        if config.settings.engine == Engine::Linux {
+            libraries::furnish(config)?;
+        } else {
+            let system32 = config.prefix.join("drive_c/windows/system32");
+            for (library, name) in direct3d.iter().zip(DIRECT3D) {
+                fs::copy(library, system32.join(name))?;
+            }
+            let copy = system32.join(NEPTUNE);
+            if !copy.exists() {
+                fs::copy(&neptune, copy)?;
+            }
+        }
+        libraries::furnish_optional_direct3d(config)?;
+        libraries::furnish_wow64(config, variant.wine_subdir())?;
+        libraries::furnish_color_space_converter(config)?;
         install_prerequisites(config, install, &storefront.prerequisites_to_run()?)?;
-        let system32 = config.prefix.join("drive_c/windows/system32");
-        for (library, name) in direct3d.iter().zip(DIRECT3D) {
-            fs::copy(library, system32.join(name))?;
-        }
-        let copy = system32.join(NEPTUNE);
-        if !copy.exists() {
-            fs::copy(&neptune, copy)?;
-        }
         if config.settings.vr_mode.is_enabled() {
             crate::vr::prepare_linux_prefix(config, locations, install)?;
         } else {
@@ -595,12 +623,17 @@ impl Adapter for LinuxEngine {
         config: &Config,
         game: &Game<'_>,
         launched: &LaunchTarget,
-        program: PathBuf,
+        program: Program,
         additions: Additions,
         environment: HashMap<String, String>,
         shared: Option<&super::Shared<'_>>,
     ) -> Result<Target, Error> {
+        // Only Rosetta's Wine installs a package, as it runs every installer.
+        let Program::Executable(program) = program else {
+            return Err(Error::NotExecutable);
+        };
         let guest = Guest::of(config, additions.steam_client);
+        ensure_guest_ipv4_preference(&config.runtime.join("root"));
         let executable = guest_path(game.install, &program).ok_or(Error::NotExecutable)?;
         let mut environment = environment;
         let hud_mode = crate::metal_hud::resolve_mode_with_host(
@@ -659,12 +692,7 @@ impl Adapter for LinuxEngine {
                 arguments.extend(["--metalfx-framegen".to_owned(), "on".to_owned()]);
             }
             if config.settings.low_latency {
-                arguments.extend([
-                    "--low-latency".to_owned(),
-                    "on".to_owned(),
-                    "--max-drawables".to_owned(),
-                    "2".to_owned(),
-                ]);
+                arguments.extend(["--low-latency".to_owned(), "on".to_owned()]);
             }
         } else if config.settings.vr_headless {
             arguments.extend(["--headless".to_owned(), "on".to_owned()]);
@@ -694,6 +722,16 @@ impl Adapter for LinuxEngine {
             Some(true) => arguments.extend(["--dxmt-msaa-discard".to_owned(), "on".to_owned()]),
             Some(false) => arguments.extend(["--dxmt-msaa-discard".to_owned(), "off".to_owned()]),
             None => {}
+        }
+        if config.settings.extra_logging_disabled {
+            arguments.extend(["--quiet-logging".to_owned(), "on".to_owned()]);
+        }
+        // Legacy 32-bit Windows games rely heavily on x87 FPU math (Windows D3D9 lowers x87 precision to 24-bit
+        // anyway); hardware FP64 in FEX avoids 80-bit software emulation without changing 64-bit launches.
+        if crate::pe::Program::open(&program)
+            .is_some_and(|pe| pe.machine() == crate::pe::Machine::X86)
+        {
+            arguments.extend(["--x87-reduced-precision".to_owned(), "on".to_owned()]);
         }
         // DXMT picks its fixes for a game by its program's name, which its
         // render server, outside the guest, cannot see.
@@ -877,10 +915,13 @@ fn guest_environment(config: &Config) -> Vec<(String, String)> {
         .locale
         .as_deref()
         .map(|locale| ("LC_ALL".to_owned(), format!("{locale}.UTF-8")));
+    let mut native_d3d = vec!["d3d11", "dxgi", "d3d12"];
+    native_d3d.extend(libraries::optional_direct3d_overrides(&config.runtime));
+    let native_d3d = native_d3d.join(",");
     let overrides = if mono(config).is_some() {
-        "mshtml=;winemenubuilder.exe=d;d3d11,dxgi,d3d12=n"
+        format!("mshtml=;winemenubuilder.exe=d;{native_d3d}=n")
     } else {
-        "mscoree,mshtml=;winemenubuilder.exe=d;d3d11,dxgi,d3d12=n"
+        format!("mscoree,mshtml=;winemenubuilder.exe=d;{native_d3d}=n")
     };
     let own = [
         ("HOME", HOME.into()),
@@ -891,7 +932,7 @@ fn guest_environment(config: &Config) -> Vec<(String, String)> {
         ("WINEPREFIX", format!("{HOME}/{PREFIX}")),
         ("WINEARCH", "win64".into()),
         ("WINEDEBUG", config.debug_channels()),
-        ("WINEDLLOVERRIDES", config.with_profile_overrides(overrides)),
+        ("WINEDLLOVERRIDES", config.with_profile_overrides(&overrides)),
         ("VTEST_SOCKET_NAME", "/run/obelisk/vtest.sock".into()),
         ("NPT_DEBUG", "force_vtest".into()),
     ];
@@ -929,15 +970,71 @@ fn guest_environment(config: &Config) -> Vec<(String, String)> {
     } else {
         [None, None]
     };
+    let quiet_env = if config.settings.extra_logging_disabled {
+        vec![
+            ("DXMT_LOG_LEVEL".to_owned(), "err".to_owned()),
+            ("NPT_WSI_QUIET".to_owned(), "1".to_owned()),
+            ("QUESTVRBRIDGE_QUIET_LOG".to_owned(), "1".to_owned()),
+            ("OBELISK_QUIET_LOGGING".to_owned(), "1".to_owned()),
+        ]
+    } else {
+        Vec::new()
+    };
     own.into_iter()
         .map(|(name, value)| (name.to_owned(), value))
         .chain(frame_cap.into_iter().flatten())
         .chain(low_latency)
         .chain(vr_env.into_iter().flatten())
+        .chain(quiet_env)
         .chain(super::scroll_percent(config))
         .chain(locale)
         .chain(config.settings.variables.clone())
         .collect()
+}
+
+/// Ensure Voile's Linux guest `/etc/gai.conf` prefers IPv4 over IPv6 when both
+/// A and AAAA records exist (RFC 6724 `precedence ::ffff:0:0/96  100`).
+///
+/// Voile's stock rootfs ships `etc/gai.conf` with all rules commented out, so
+/// glibc attempts IPv6 first. Because guest IPv6 connections do not reach macOS
+/// cleanly under LKD, dual-stack endpoints such as VRChat's `api.vrchat.cloud`
+/// (2 AAAA records) stall 20–40 seconds per startup/world fetch before falling
+/// back to IPv4. Preferring IPv4 avoids the stall while still allowing
+/// IPv6-only hosts to resolve.
+pub(crate) fn ensure_guest_ipv4_preference(linux_root: &Path) {
+    let etc_dir = linux_root.join("etc");
+    if !etc_dir.is_dir() {
+        return;
+    }
+    let gai_conf = etc_dir.join("gai.conf");
+    let existing = match fs::read_to_string(&gai_conf) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return,
+    };
+    let already_set = existing.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return false;
+        }
+        let mut parts = trimmed.split_whitespace();
+        matches!(
+            (parts.next(), parts.next()),
+            (Some("precedence"), Some("::ffff:0:0/96"))
+        )
+    });
+    if already_set {
+        return;
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(
+        "# Obelisk FX: prefer IPv4 over IPv6 in the Linux guest to avoid dual-stack connect stalls.\n\
+         precedence ::ffff:0:0/96  100\n",
+    );
+    let _ = fs::write(&gai_conf, updated);
 }
 
 /// Where the guest sees `path`, a file or folder inside `install`.
@@ -951,27 +1048,39 @@ fn guest_path(install: &Path, path: &Path) -> Option<String> {
     })
 }
 
-/// Creates or updates the prefix through the engine, under its timeout
-/// wrapper, which ends every process of the engine it started.
-fn boot(config: &Config, action: &str) -> Result<(), Error> {
+/// A bounded Wine command. The timeout wrapper owns every guest process,
+/// including any descendants still running when the command exits.
+fn guest(
+    config: &Config,
+    install: Option<&Path>,
+    cwd: &str,
+    timeout: Duration,
+) -> Result<Command, Error> {
     let engine = config.runtime.join("engine");
     let mut command = Command::new(engine.join("run-with-timeout.sh"));
     command
-        .arg(BOOT_TIMEOUT.as_secs().to_string())
+        .arg(timeout.as_secs().to_string())
         .arg(engine.join("fexdarwin-run"))
-        .args(["--cwd", HOME]);
+        .args(["--cwd", cwd]);
     for (name, value) in guest_environment(config) {
         command.arg("--env").arg(format!("{name}={value}"));
     }
-    let script = format!("/opt/wine/bin/wine wineboot {action}; /opt/wine/bin/wineserver -w");
-    let status = command
-        .args(["/bin/sh", "-c", &script])
+    command
         .env_clear()
         .env("FEXDARWIN_LKD", "1")
         .env("FEXDARWIN_ROOT", config.runtime.join("root"))
         .env("FEXDARWIN_ROOT_RO", "1")
-        .env("FEXDARWIN_BIND", binds(config, None)?)
-        .stdin(Stdio::null())
+        .env("FEXDARWIN_BIND", binds(config, install)?)
+        .stdin(Stdio::null());
+    Ok(command)
+}
+
+/// Creates or updates the prefix through the engine, under its timeout
+/// wrapper, which ends every process of the engine it started.
+fn boot(config: &Config, action: &str) -> Result<(), Error> {
+    let script = format!("/opt/wine/bin/wine wineboot {action}; /opt/wine/bin/wineserver -w");
+    let status = guest(config, None, HOME, BOOT_TIMEOUT)?
+        .args(["/bin/sh", "-c", &script])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()?;
@@ -981,6 +1090,44 @@ fn boot(config: &Config, action: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether `program` is a Microsoft .NET Framework redistributable installer
+/// (`dotNetFx*.exe`, `NDP*.exe`). Wine Mono already provides .NET 2.0–4.8 in
+/// the prefix, and Microsoft's `/passive` setup GUI hangs under the headless
+/// Linux Engine prerequisite runner because no display driver is attached.
+fn dotnet_installer(program: &Path) -> bool {
+    let Some(name) = program.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".exe") && (lower.starts_with("dotnetfx") || lower.starts_with("ndp"))
+}
+
+/// Whether `step` is a safe headless redistributable installer for the Linux
+/// engine (silent DirectX setup, or installers under `_CommonRedist` / `Redist`
+/// / OpenAL / Visual C++ redistributables). Interactive DirectX setups or
+/// arbitrary game binaries are skipped.
+fn headless_prerequisite(step: &super::Prerequisite) -> Option<&super::Prerequisite> {
+    if step.programs.is_empty() {
+        return None;
+    }
+    let ok = step.programs.iter().all(|(program, arguments)| {
+        let name = program
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if name == "dxsetup.exe" {
+            let args = super::command_line(arguments);
+            return args.len() == 1 && args[0].eq_ignore_ascii_case("/silent");
+        }
+        program.components().any(|c| {
+            let s = c.as_os_str().to_string_lossy();
+            s.eq_ignore_ascii_case("_CommonRedist") || s.eq_ignore_ascii_case("Redist")
+        })
+    });
+    ok.then_some(step)
+}
+
 /// Runs, in order, the storefront prerequisites this Linux-engine prefix has
 /// not run yet (such as Steam's OpenAL, DirectX, or Visual C++ installers).
 /// One that fails or outlasts its timeout runs again on the next launch; the
@@ -988,26 +1135,30 @@ fn boot(config: &Config, action: &str) -> Result<(), Error> {
 fn install_prerequisites(
     config: &Config,
     install: &Path,
-    prerequisites: &[super::Prerequisite],
+    steps: &[super::Prerequisite],
 ) -> Result<(), Error> {
-    let mut ran = super::rosetta::ran_prerequisites(&config.prefix)?;
-    let pending: Vec<_> = prerequisites
-        .iter()
-        .filter(|prerequisite| !prerequisite.id.contains('\n') && !ran.contains(&prerequisite.id))
-        .collect();
-    if pending.is_empty() {
-        return Ok(());
-    }
+    let has_mono = mono(config).is_some();
     let Ok(canonical_install) = install.canonicalize() else {
         return Ok(());
     };
-    let log = fs::File::create(config.prefix.join(super::rosetta::PREREQUISITES_LOG))?;
-    for prerequisite in pending {
-        if run_prerequisite(config, install, &canonical_install, prerequisite, &log)? {
-            ran.insert(prerequisite.id.clone());
-            super::rosetta::record_prerequisites(&config.prefix, &ran)?;
-        }
-    }
+    prerequisites::install(
+        &config.prefix,
+        install,
+        steps,
+        headless_prerequisite,
+        |prerequisite, log| {
+            if has_mono
+                && !prerequisite.programs.is_empty()
+                && prerequisite
+                    .programs
+                    .iter()
+                    .all(|(program, _)| dotnet_installer(program))
+            {
+                return Ok(true);
+            }
+            run_prerequisite(config, install, &canonical_install, prerequisite, log)
+        },
+    )?;
     Ok(())
 }
 
@@ -1021,7 +1172,7 @@ fn run_prerequisite(
     log: &fs::File,
 ) -> Result<bool, Error> {
     let engine = config.runtime.join("engine");
-    let bind = binds(config, Some(canonical_install))?;
+    let bind = binds(config, Some(install))?;
     let host_win_raw = super::windows_path(install);
     let host_win_canon = super::windows_path(canonical_install);
     let guest_win_root = format!("Z:{}", GAME.replace('/', "\\"));
@@ -1047,13 +1198,13 @@ fn run_prerequisite(
             });
         let mut command = Command::new(engine.join("run-with-timeout.sh"));
         command
-            .arg(super::rosetta::PREREQUISITE_TIMEOUT.as_secs().to_string())
+            .arg(prerequisites::TIMEOUT.as_secs().to_string())
             .arg(engine.join("fexdarwin-run"))
             .args(["--cwd", &guest_cwd]);
         for (name, value) in guest_environment(config) {
             command.arg("--env").arg(format!("{name}={value}"));
         }
-        if super::rosetta::visual_cpp_installer(program) {
+        if super::macos::visual_cpp_installer(program) {
             command
                 .arg("--env")
                 .arg("CX_HIDE_BUILTIN_VERSION_RESOURCES=1");
@@ -1084,7 +1235,7 @@ fn run_prerequisite(
         let status = command.status()?;
         if !status
             .code()
-            .is_some_and(|code| super::rosetta::INSTALLED.contains(&code))
+            .is_some_and(|code| super::macos::INSTALLED.contains(&code))
         {
             return Ok(false);
         }
@@ -1113,6 +1264,13 @@ fn rewrite_windows_root(text: &str, from: &str, to: &str) -> String {
     out
 }
 
+/// The Mac's fonts, for a prefix whose Fonts folder leads to them. The guest
+/// of any other prefix sees none of the Mac's.
+fn fonts(config: &Config) -> Option<&'static Path> {
+    let fonts = Path::new(super::fonts::MAC);
+    (super::fonts::linked(&config.prefix, Path::new(FONTS)) && fonts.is_dir()).then_some(fonts)
+}
+
 /// The engine's folders as the guest sees them; a launch adds the game.
 fn binds(config: &Config, install: Option<&Path>) -> Result<String, Error> {
     let variant = variant_of(config);
@@ -1125,6 +1283,9 @@ fn binds(config: &Config, install: Option<&Path>) -> Result<String, Error> {
     ];
     if let Some((mono_dir, _)) = mono(config) {
         binds.push(format!("{MONO_GUEST}={}:ro", mono_dir.display()));
+    }
+    if let Some(fonts) = fonts(config) {
+        binds.push(format!("{FONTS}={}:ro", fonts.display()));
     }
     if let Some(install) = install {
         binds.push(format!("{GAME}={}", install.display()));
@@ -1229,10 +1390,24 @@ impl Guest {
         if let Some((mono_dir, _)) = mono(config) {
             guest.binds.push((MONO_GUEST, mono_dir));
         }
+        if let Some(fonts) = fonts(config) {
+            guest.binds.push((FONTS, fonts.to_owned()));
+        }
         if !steam_client {
             return guest;
         }
         guest.binds.push((STEAM, config.runtime.join("steam")));
+        if let Some(workshop) = config
+            .prefix
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .map(crate::steam::workshop::workshop_root)
+            .filter(|path| path.is_dir())
+        {
+            let target = workshop.canonicalize().unwrap_or(workshop);
+            guest.binds.push((WORKSHOP, target));
+        }
         let libraries = config.runtime.join("guest");
         if libraries.join(HOST_PID).is_file() {
             guest.binds.push((LIBRARIES, libraries));

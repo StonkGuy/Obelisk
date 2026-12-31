@@ -282,6 +282,7 @@ final class GameSessions<Store: GameStorefront> {
         let sessionId: String
         let game: Store.GameID
         let played: GamePlayed
+        let durationSeconds: TimeInterval
     }
 
     private(set) var active: Session?
@@ -308,9 +309,9 @@ final class GameSessions<Store: GameStorefront> {
     /// The last session whose launch `history` recorded.
     @ObservationIgnored private var recordedLaunch: String?
     /// Told once of each session whose game ran and exited, with what it played.
-    @ObservationIgnored var reportPlayed: ((Store.GameID, GamePlayed) -> Void)?
-    /// The last session `reportPlayed` was told of.
-    @ObservationIgnored private var reportedSession: String?
+    @ObservationIgnored var didPlay: ((Store.GameID, GamePlayed) -> Void)?
+    /// The last session `didPlay` was told of.
+    @ObservationIgnored private var lastPlayedSession: String?
     @ObservationIgnored private var revision: UInt64 = 0
     @ObservationIgnored private var escalation: Task<Void, Never>?
 
@@ -356,12 +357,13 @@ final class GameSessions<Store: GameStorefront> {
             recordedLaunch = last.id
             history.record(last.game, account: last.account, in: Store.self, at: startedAt)
         }
-        if let last, let played = last.played, last.id != reportedSession {
-            reportedSession = last.id
-            reportPlayed?(last.game, played)
-            let failedExit = (played.exitCode ?? 0) != 0 || played.exitSignal != nil
-            if !played.endedByObelisk && failedExit {
-                lastAbnormalExit = AbnormalExit(sessionId: last.id, game: last.game, played: played)
+        // The Cloud sync may still need a decision during finalization.
+        if let last, last.phase == .finished, let played = last.played, last.id != lastPlayedSession {
+            lastPlayedSession = last.id
+            didPlay?(last.game, played)
+            if quitRequest == nil {
+                let duration = last.startedAt.map { Date().timeIntervalSince($0) } ?? 0
+                lastAbnormalExit = AbnormalExit(sessionId: last.id, game: last.game, played: played, durationSeconds: duration)
             } else if lastAbnormalExit?.game == last.game {
                 lastAbnormalExit = nil
             }

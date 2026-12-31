@@ -19,6 +19,8 @@ final class AppModel {
     let gog: AccountList<GogModel>
     let xbox: AccountList<XboxModel>
     let custom: CustomGamesModel
+    /// The games and applications the player added, from no storefront.
+    let added: AddedProgramsModel
     /// The in-game overlay, over whichever storefront's game runs.
     let overlay: GameOverlayController
     /// Tells every Steam account's invitations while no game shows the overlay.
@@ -62,20 +64,18 @@ final class AppModel {
         }
     }
     static let automaticUpdatesKey = "obelisk.games.updateAutomatically"
-    /// Whether Obelisk reports each game's frame rate and how it ended to
-    /// getobelisk.app, which shows how games run on each Mac.
-    var sharesGamePerformance: Bool {
+    /// Whether routine per-frame and telemetry log writes are suppressed to
+    /// reduce disk activity while still preserving startup and error logs.
+    var turnOffExtraLogging: Bool {
         didSet {
-            defaults.set(sharesGamePerformance, forKey: Self.sharePerformanceKey)
-            performance.isEnabled = sharesGamePerformance
+            defaults.set(turnOffExtraLogging, forKey: Self.turnOffExtraLoggingKey)
+            syncQuietLoggingMarker()
         }
     }
-    static let sharePerformanceKey = "obelisk.games.sharePerformance"
-    @ObservationIgnored let performance: PerformanceReports
+    static let turnOffExtraLoggingKey = "obelisk.storage.turnOffExtraLogging"
+    let ratings: CompatibilityRatings
     /// Where the Mac's heat is noted while a game runs.
     @ObservationIgnored private let thermal: ThermalLog
-    /// How each game runs on this Mac's chip, as other players measured it.
-    let estimates: PerformanceEstimates
     /// Obelisk's own new versions.
     let updates: AppUpdates
     /// Opt-in status and offload controls for Proton Experimental and Proton-GE.
@@ -83,6 +83,8 @@ final class AppModel {
     let protonGe: OptionalProtonModel
     /// Virtual reality streaming renderer and SteamVR / OpenXR host controller.
     let vr: VRModel
+    /// Native macOS GameController menu & library navigation coordinator.
+    let gamepad = GamepadNavigator()
     /// The ways to support Obelisk, which it shows by itself once.
     let support: SupportModel
 
@@ -96,12 +98,12 @@ final class AppModel {
     /// every slot `epic` does not stand for: tests pass the ones they drive.
     init(directory: URL = AppIdentity.libraryDirectory, defaults: UserDefaults = .standard,
          defaultsDomain: String = Bundle.main.bundleIdentifier ?? AppIdentity.storageIdentifier, steam: SteamModel? = nil,
-         epic: EpicModel? = nil, gog: GogModel? = nil, xbox: XboxModel? = nil,
+         epic: EpicModel? = nil, gog: GogModel? = nil, xbox: XboxModel? = nil, added: AddedProgramsModel? = nil,
          makeEpic: (@MainActor (AccountSlot) -> EpicModel)? = nil,
          custom: CustomGamesModel? = nil,
          downloads: DownloadsModel? = nil,
          gamesFolder: GamesFolderModel? = nil,
-         performance: PerformanceReports? = nil, estimates: PerformanceEstimates? = nil, updates: AppUpdates? = nil,
+         ratings: CompatibilityRatings? = nil, updates: AppUpdates? = nil,
          protonExperimental: OptionalProtonModel? = nil,
          protonGe: OptionalProtonModel? = nil,
          support: SupportModel? = nil, thermal: ThermalLog = .shared,
@@ -111,8 +113,7 @@ final class AppModel {
         appearance = AppAppearance(rawValue: defaults.string(forKey: "appearance") ?? "system") ?? .system
         language = AppLanguage(defaults: defaults, domain: defaultsDomain)
         updatesGamesAutomatically = defaults.object(forKey: Self.automaticUpdatesKey) as? Bool ?? true
-        let sharesGamePerformance = defaults.object(forKey: Self.sharePerformanceKey) as? Bool ?? false
-        self.sharesGamePerformance = sharesGamePerformance
+        turnOffExtraLogging = defaults.object(forKey: Self.turnOffExtraLoggingKey) as? Bool ?? true
         // Every storefront's library shares one cache, as every cache of the
         // directory does, `LaunchHistory.live`'s included.
         let libraryCache = LibraryCache(directory: directory.path)
@@ -141,6 +142,7 @@ final class AppModel {
             XboxModel(directory: directory, slot: slot, gameSessions: xboxSessions, libraryCache: libraryCache)
         }
         self.custom = custom ?? CustomGamesModel(directory: directory)
+        self.added = added ?? .live()
         restoringAccounts = Set(self.steam.accounts.map(\.slot) + self.epic.accounts.map(\.slot)
             + self.gog.accounts.map(\.slot) + self.xbox.accounts.map(\.slot))
         self.overlay = GameOverlayController(steam: self.steam, epic: self.epic, gog: self.gog, xbox: self.xbox,
@@ -148,11 +150,8 @@ final class AppModel {
         inviteNotifier = overlay.notifier
         self.downloads = downloads ?? DownloadsModel(defaults: defaults)
         self.gamesFolder = gamesFolder ?? GamesFolderModel(library: directory)
-        let performance = performance ?? PerformanceReports(isEnabled: sharesGamePerformance)
-        performance.isEnabled = sharesGamePerformance
-        self.performance = performance
+        self.ratings = ratings ?? CompatibilityRatings(defaults: defaults)
         self.thermal = thermal
-        self.estimates = estimates ?? PerformanceEstimates()
         self.updates = updates ?? AppUpdates(defaults: defaults)
         let appLocations = ObeliskLocations.of(library: directory)
         self.protonExperimental = protonExperimental
@@ -171,27 +170,37 @@ final class AppModel {
         vr.onRequestQuit = { [weak self] in
             Task { @MainActor [weak self] in await self?.stopGames() }
         }
-        reportPerformance()
+        offerRatings()
         observeGameRunning()
         observeVRLaunches()
         followFriends()
+        syncQuietLoggingMarker()
     }
 
-    /// Each storefront's ended games go to the performance reports, with the
-    /// title its library knows them by.
-    private func reportPerformance() {
-        report(steam.gameSessions) { [steam] id in steam.accounts.lazy.compactMap { $0.gameName(appId: id) }.first }
-        report(epic.gameSessions) { [epic] id in epic.accounts.lazy.compactMap { $0.library.game(id)?.title }.first }
-        report(gog.gameSessions) { [gog] id in gog.accounts.lazy.compactMap { $0.library.game(id)?.title }.first }
-        report(xbox.gameSessions) { [xbox] id in xbox.accounts.lazy.compactMap { $0.library.game(id)?.title }.first }
+    private func syncQuietLoggingMarker() {
+        let dir = URL(filePath: libraryDirectory, directoryHint: .isDirectory)
+        let marker = dir.appending(path: "quiet-logging.txt")
+        let value = turnOffExtraLogging ? "1\n" : "0\n"
+        if (try? String(contentsOf: marker, encoding: .utf8)) == value {
+            return
+        }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? value.write(to: marker, atomically: true, encoding: .utf8)
     }
 
-    private func report<Store: GameStorefront>(_ sessions: GameSessions<Store>,
-                                               title: @escaping (Store.GameID) -> String?) {
-        let performance = performance
-        sessions.reportPlayed = { game, played in
+    /// Offer an optional rating for storefront games the library recognizes.
+    private func offerRatings() {
+        observeExit(steam.gameSessions) { [steam] id in steam.accounts.lazy.compactMap { $0.gameName(appId: id) }.first }
+        observeExit(epic.gameSessions) { [epic] id in epic.accounts.lazy.compactMap { $0.library.game(id)?.title }.first }
+        observeExit(gog.gameSessions) { [gog] id in gog.accounts.lazy.compactMap { $0.library.game(id)?.title }.first }
+        observeExit(xbox.gameSessions) { [xbox] id in xbox.accounts.lazy.compactMap { $0.library.game(id)?.title }.first }
+    }
+
+    private func observeExit<Store: GameStorefront>(_ sessions: GameSessions<Store>,
+                                                    title: @escaping (Store.GameID) -> String?) {
+        sessions.didPlay = { [ratings] game, played in
             guard let id = Store.storeGameID(game) else { return }
-            performance.report(played, of: id, titled: title(game), in: Store.storefront)
+            ratings.finished(played, id: id, title: title(game), store: Store.storefront)
         }
     }
 
@@ -224,6 +233,8 @@ final class AppModel {
             gog.account(signedInAs: item.account)?.downloadGame(item, cover: GogView.cover, artwork: GogView.heroArtwork)
         case .xbox:
             xbox.account(signedInAs: item.account)?.downloadGame(item, cover: XboxView.cover, artwork: XboxView.heroArtwork)
+        // An Added program downloads nothing.
+        case .added: nil
         }
         var game = known ?? DownloadGame(title: item.name, cover: nil, artwork: nil)
         game.source = account(of: item).map(title(of:)) ?? item.storefront.section.title
@@ -237,6 +248,21 @@ final class AppModel {
         selection = account.tab
     }
 
+    /// Ordered sidebar tabs matching `SidebarView`, used for controller LB/RB tab switching.
+    var sidebarTabs: [LibraryTab] {
+        [.home] + accounts.map(\.tab) + [.custom, .vr, .settings]
+    }
+
+    /// Moves to the next (`+1`) or previous (`-1`) sidebar tab cleanly.
+    func stepSidebarTab(by delta: Int) {
+        let tabs = sidebarTabs
+        guard !tabs.isEmpty else { return }
+        let currentIndex = tabs.firstIndex(of: selection) ?? 0
+        let nextIndex = (currentIndex + delta + tabs.count) % tabs.count
+        gamepad.focusedID = nil
+        show(tabs[nextIndex])
+    }
+
     /// Shows the tab the sidebar picked at its first page: Home or the
     /// library, not the game page left open in it.
     /// The sidebar asks twice for one click, so asking again changes nothing.
@@ -246,7 +272,17 @@ final class AppModel {
         case .home: closeHomeGame()
         case .account(let slot): closeGame(of: slot)
         case .custom: closeCustomGame()
+        case .other: closeGame(of: AddedProgramsModel.slot)
         case .vr, .settings: break
+        }
+    }
+
+    /// The tab that shows the library of `slot`: its account's, Custom, or Other.
+    func libraryTab(of slot: AccountSlot) -> LibraryTab {
+        switch slot.section {
+        case .custom: .custom
+        case .other: .other
+        default: .account(slot)
         }
     }
 
@@ -268,6 +304,7 @@ final class AppModel {
     /// Returns an account from its game page, which Home shows too when it
     /// opened it.
     private func closeGame(of slot: AccountSlot) {
+        if slot.section == .other { added.closeProgram() }
         account(slot)?.closeGamePage()
         if homeGame?.slot == slot { homeGame = nil }
     }
@@ -300,7 +337,7 @@ final class AppModel {
         case .epic: epic
         case .gog: gog
         case .xbox: xbox
-        case .home, .settings, .custom, .vr: nil
+        case .home, .settings, .custom, .other, .vr: nil
         }
     }
 
@@ -390,17 +427,25 @@ final class AppModel {
     /// How an account's tile, row and sign-in card tell it: its own
     /// standing, but restoring as long as the launch restoration lists it.
     func standing(of slot: AccountSlot) -> AccountStanding {
+        // Custom games need no account: they are all on the Mac.
+        if slot.section == .custom {
+            return .signedIn(account: nil, avatarURL: nil, games: custom.games.count, installed: 0)
+        }
+        // The Added programs need no account: they are all on the Mac.
+        if slot.section == .other {
+            return .signedIn(account: nil, avatarURL: nil, games: added.programs.count, installed: 0)
+        }
         guard let standing = account(slot)?.standing else { return .signedOut(connecting: false) }
         if case .signedIn = standing { return standing }
         return restoringAccounts.contains(slot) ? .restoring : standing
     }
 
-    /// What Home shows: the libraries, a blank while saved sessions restore,
-    /// or its sign-in page.
+    /// What Home shows: the libraries, once one shows or the player added
+    /// programs, a blank while saved sessions restore, or its sign-in page.
     enum HomeContent: Equatable { case libraries, restoring, signIn }
 
     var homeContent: HomeContent {
-        if accounts.contains(where: { $0.showsLibrary }) || !custom.games.isEmpty { return .libraries }
+        if accounts.contains(where: { $0.showsLibrary }) || !custom.games.isEmpty || !added.programs.isEmpty { return .libraries }
         return restoringAccounts.isEmpty ? .signIn : .restoring
     }
 
@@ -413,12 +458,15 @@ final class AppModel {
         for account in accounts {
             if let kind = account.pendingPrompt { return AccountPrompt(slot: account.slot, kind: kind) }
         }
+        // The Added programs ask last, as the sidebar lists them.
+        if let kind = added.pendingPrompt { return AccountPrompt(slot: AddedProgramsModel.slot, kind: kind) }
         return nil
     }
 
     /// The sheet of `prompt`, asked by its account.
     func promptSheet(for prompt: AccountPrompt) -> AnyView {
-        account(prompt.slot)?.promptSheet(prompt.kind) ?? AnyView(EmptyView())
+        if prompt.slot.section == .other { return added.promptSheet(prompt.kind) }
+        return account(prompt.slot)?.promptSheet(prompt.kind) ?? AnyView(EmptyView())
     }
 
     // MARK: Support
@@ -625,7 +673,7 @@ final class AppModel {
     func refresh() {
         switch selection {
         case .home: for account in accounts { account.refresh() }
-        case .custom, .settings: break
+        case .custom, .other, .settings: break
         case .vr:
             vr.refreshRuntimeInfo()
             syncVRGames()
@@ -636,13 +684,14 @@ final class AppModel {
     // MARK: Game sessions
 
     /// Whether any storefront has a Game session, one still preparing included.
-    var runsGame: Bool { accounts.contains { $0.hasGameSession } }
+    var runsGame: Bool { accounts.contains { $0.hasGameSession } || added.hasGameSession }
 
     /// Tells the thermal log whether a game runs, as it starts and as it exits.
     private func observeGameRunning() {
         let running = withObservationTracking {
             steam.gameSessions.active?.running == true || epic.gameSessions.active?.running == true
                 || gog.gameSessions.active?.running == true || xbox.gameSessions.active?.running == true
+                || added.gameSessions.active?.running == true
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in self?.observeGameRunning() }
         }
@@ -655,6 +704,7 @@ final class AppModel {
         await epic.gameSessions.stop()
         await gog.gameSessions.stop()
         await xbox.gameSessions.stop()
+        await added.gameSessions.stop()
     }
 
     // MARK: Virtual Reality
@@ -871,6 +921,36 @@ final class OptionalProtonModel {
             case .ge: try offloadProtonGe(locations: locations)
             }
         }
+
+        nonisolated var subdir: String {
+            switch self {
+            case .experimental: "proton-experimental"
+            case .ge: "proton-ge"
+            }
+        }
+
+        nonisolated var fallbackBuildInfo: String {
+            switch self {
+            case .experimental: "experimental-11.0-20261221 (Built Dec 27, 2026)"
+            case .ge: "GE-Proton11-20 (Built Dec 27, 2026)"
+            }
+        }
+
+        nonisolated func readBuildInfo(locations: ObeliskLocations, installed: Bool) -> String {
+            if installed {
+                let versionFile = URL(fileURLWithPath: locations.voile, isDirectory: true)
+                    .appendingPathComponent("current/linux", isDirectory: true)
+                    .appendingPathComponent(subdir, isDirectory: true)
+                    .appendingPathComponent("OBELISK_VERSION", isDirectory: false)
+                if let raw = try? String(contentsOf: versionFile, encoding: .utf8) {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        return trimmed
+                    }
+                }
+            }
+            return fallbackBuildInfo
+        }
     }
 
     enum Activity {
@@ -879,6 +959,7 @@ final class OptionalProtonModel {
     }
 
     private(set) var status: ProtonRuntimeStatus
+    private(set) var buildInfo: String
     private(set) var activity: Activity?
     var error: String?
 
@@ -897,8 +978,11 @@ final class OptionalProtonModel {
                 installedBytes: 0,
                 downloadBytes: 140_892_843
             )
+            buildInfo = kind.fallbackBuildInfo
         } else {
-            status = kind.fetchStatus(locations: locations)
+            let fetched = kind.fetchStatus(locations: locations)
+            status = fetched
+            buildInfo = kind.readBuildInfo(locations: locations, installed: fetched.installed)
         }
     }
 
@@ -907,11 +991,13 @@ final class OptionalProtonModel {
         let kind = kind
         let locations = locations
         Task {
-            let latest = await Task.detached(priority: .utility) {
-                kind.fetchStatus(locations: locations)
+            let (latest, info) = await Task.detached(priority: .utility) {
+                let st = kind.fetchStatus(locations: locations)
+                return (st, kind.readBuildInfo(locations: locations, installed: st.installed))
             }.value
             if !isBusy {
                 status = latest
+                buildInfo = info
             }
         }
     }
@@ -934,12 +1020,16 @@ final class OptionalProtonModel {
             activity = .installing
             Task {
                 do {
-                    status = try await kind.install(locations: locations)
+                    let latest = try await kind.install(locations: locations)
+                    status = latest
+                    buildInfo = kind.readBuildInfo(locations: locations, installed: latest.installed)
                 } catch {
                     self.error = Self.message(for: error)
-                    status = await Task.detached(priority: .utility) {
+                    let latest = await Task.detached(priority: .utility) {
                         kind.fetchStatus(locations: locations)
                     }.value
+                    status = latest
+                    buildInfo = kind.readBuildInfo(locations: locations, installed: latest.installed)
                 }
                 activity = nil
             }
@@ -976,14 +1066,18 @@ final class OptionalProtonModel {
         let locations = locations
         Task {
             do {
-                status = try await Task.detached(priority: .utility) {
+                let latest = try await Task.detached(priority: .utility) {
                     try kind.offload(locations: locations)
                 }.value
+                status = latest
+                buildInfo = kind.readBuildInfo(locations: locations, installed: latest.installed)
             } catch {
                 self.error = Self.message(for: error)
-                status = await Task.detached(priority: .utility) {
+                let latest = await Task.detached(priority: .utility) {
                     kind.fetchStatus(locations: locations)
                 }.value
+                status = latest
+                buildInfo = kind.readBuildInfo(locations: locations, installed: latest.installed)
             }
             activity = nil
         }

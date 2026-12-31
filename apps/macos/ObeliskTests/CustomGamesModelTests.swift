@@ -236,12 +236,12 @@ final class CustomGamesModelTests: XCTestCase {
         let app = try makeApp(named: "Example Game")
         let added = model.addGame(title: "Example Game", executablePath: app.path,
                                   winePrefixPath: "/Games/Prefix", runnerPath: "/Games/Wine",
-                                  engine: .linux, graphics: .dxmt, renderPercent: 50,
+                                  engine: .rosetta, graphics: .d3dMetal, renderPercent: 50,
                                   environmentVariables: ["EXAMPLE": "1"])
         XCTAssertNil(added.winePrefixPath)
         XCTAssertNil(model.games.first?.runnerPath)
-        XCTAssertEqual(model.games.first?.engine, .rosetta)
-        XCTAssertEqual(model.games.first?.graphics, .d3dMetal)
+        XCTAssertEqual(model.games.first?.engine, .linux)
+        XCTAssertEqual(model.games.first?.graphics, .dxmt)
         XCTAssertEqual(model.games.first?.renderPercent, 100)
         XCTAssertEqual(model.games.first?.environmentVariables, [:])
 

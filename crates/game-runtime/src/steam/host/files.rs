@@ -1,4 +1,8 @@
-use super::{Config, NativeStorage, Proof, licenses::LicenseCache};
+use super::{
+    Config, NativeStorage, Proof,
+    app_manifest::{Installed, Library},
+    licenses::LicenseCache,
+};
 use crate::{
     files::{private_directory, safe_storage_path},
     steam::Error,
@@ -7,6 +11,13 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+
+/// What a Windows game's Steam client reads from the folder it starts in: its
+/// player runs Windows. The pinned client is macOS's, which otherwise looks
+/// for a DLC's macOS depots and refuses a DLC made for Windows alone as one
+/// this Mac cannot run, so `BIsDlcInstalled` denies what is installed.
+const CLIENT_SETTINGS: &str = "steam_dev.cfg";
+const WINDOWS_CLIENT: &str = "@sSteamCmdForcePlatformType windows\n";
 
 pub(crate) struct Prepared {
     pub directory: PathBuf,
@@ -17,6 +28,8 @@ pub(crate) struct Prepared {
     pub storage: Option<NativeStorage>,
     /// The account's kept Steam caches, when this launch uses them.
     pub licenses: Option<LicenseCache>,
+    /// The game in the client's library, once recorded there.
+    pub library: Option<Library>,
 }
 impl Drop for Prepared {
     fn drop(&mut self) {
@@ -24,6 +37,11 @@ impl Drop for Prepared {
         // and a launch that failed drops its host child first.
         if let Some(licenses) = &self.licenses {
             licenses.keep();
+        }
+        // A home kept for Steam Cloud outlives the launch, and the
+        // installation may go before the next one.
+        if let Some(library) = &self.library {
+            let _ = library.clear();
         }
         let _ = fs::remove_dir_all(&self.run_directory);
     }
@@ -37,6 +55,22 @@ impl Prepared {
     pub fn steam_directory(&self) -> PathBuf {
         self.home().join(super::STEAM_DIRECTORY)
     }
+    /// Where the host starts. The runtime's folder holds nothing but its pinned
+    /// files, so a Windows game's client finds its settings in the launch's.
+    pub fn working_directory(&self, windows: bool) -> &Path {
+        if windows {
+            &self.run_directory
+        } else {
+            &self.directory
+        }
+    }
+    /// Has the client answer as it would on Windows. It may read these
+    /// settings, never write them.
+    fn enable_windows(&self) -> Result<(), Error> {
+        let settings = self.run_directory.join(CLIENT_SETTINGS);
+        fs::write(&settings, WINDOWS_CLIENT)?;
+        self.allow(&settings, &[])
+    }
     /// Starts the client from the account's kept caches, lets it write them
     /// in its home, and keeps them again when the launch ends.
     pub fn enable_licenses(&mut self, cache: &Path, steam_id: u64) -> Result<(), Error> {
@@ -46,17 +80,34 @@ impl Prepared {
         self.licenses = Some(licenses);
         Ok(())
     }
-    /// Lets the host read all of `read` and write in each of `writes`.
+    /// Records `installed` as the client's own installation of game
+    /// `app_id`, owned by `owner`, in place of what an earlier launch left
+    /// in its home. The client may read it there, never write it.
+    pub fn enable_library(
+        &mut self,
+        app_id: u32,
+        installed: Option<&Installed>,
+        owner: u64,
+    ) -> Result<(), Error> {
+        let library = Library::new(&self.steam_directory(), app_id);
+        let written = library.write(installed, owner);
+        self.library = Some(library);
+        if written? {
+            self.allow(&self.home(), &[])?;
+        }
+        Ok(())
+    }
+    /// Lets the host read all of `read`, and write in each of `writes`.
     fn allow(&self, read: &Path, writes: &[PathBuf]) -> Result<(), Error> {
         use std::io::Write;
-        let mut rules = format!(
-            "\n(allow file-read* (subpath {}))\n(allow file-write*",
-            quote(read)?
-        );
-        for path in writes {
-            rules.push_str(&format!(" (subpath {})", quote(path)?));
+        let mut rules = format!("\n(allow file-read* (subpath {}))\n", quote(read)?);
+        if !writes.is_empty() {
+            rules.push_str("(allow file-write*");
+            for path in writes {
+                rules.push_str(&format!(" (subpath {})", quote(path)?));
+            }
+            rules.push_str(")\n");
         }
-        rules.push_str(")\n");
         fs::OpenOptions::new()
             .append(true)
             .open(&self.profile)?
@@ -77,6 +128,46 @@ impl Prepared {
         super::native_cache_files(app.clone(), storage.app_id, storage.platforms)?;
         self.allow(&storage.home, &[app, steam.join("appcache")])?;
         self.storage = Some(storage.clone());
+        Ok(())
+    }
+    /// Projects Obelisk's shared Steam Workshop directory read-only into the
+    /// host's `steamapps/workshop` so `steamclient.dylib` reports installed
+    /// Workshop items through `ISteamUGC` without ever mutating them.
+    pub fn enable_workshop(&self, workshop_root: &Path) -> Result<(), Error> {
+        use std::io::Write;
+        if !workshop_root.is_dir() {
+            return Ok(());
+        }
+        let target = workshop_root
+            .canonicalize()
+            .unwrap_or_else(|_| workshop_root.to_path_buf());
+        let steamapps = self.steam_directory().join("steamapps");
+        private_directory(&steamapps)?;
+        let link = steamapps.join("workshop");
+        match fs::symlink_metadata(&link) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let _ = fs::remove_file(&link);
+            }
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Error::Storage),
+        }
+        std::os::unix::fs::symlink(&target, &link)?;
+        let mut rules = String::new();
+        for ancestor in target.ancestors().skip(1) {
+            rules.push_str(&format!(
+                "\n(allow file-read-metadata (literal {}))",
+                quote(ancestor)?
+            ));
+        }
+        rules.push_str(&format!(
+            "\n(allow file-read* (subpath {}))\n",
+            quote(&target)?
+        ));
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&self.profile)?
+            .write_all(rules.as_bytes())?;
         Ok(())
     }
     pub fn consumer_environment(&self, service: &str) -> std::collections::HashMap<String, String> {
@@ -116,6 +207,7 @@ pub(crate) fn prepare(
     let prepared = Prepared {
         storage: None,
         licenses: None,
+        library: None,
         directory,
         profile: run_directory.join("host.sb"),
         report: crate::diagnostics::launch_report(&config.diagnostics, config.app_id, id),
@@ -137,6 +229,9 @@ pub(crate) fn prepare(
     private_directory(&run_directory.join("tmp"))?;
     private_directory(&config.diagnostics)?;
     fs::write(&prepared.profile, sandbox(config, &prepared.directory)?)?;
+    if config.wine.is_some() {
+        prepared.enable_windows()?;
+    }
     Ok(prepared)
 }
 fn quote(path: &Path) -> Result<String, Error> {
@@ -244,6 +339,25 @@ mod atomic_tests {
             assert!(fs::write(steam.join("userdata/43/config/licensecache"), b"wrong").is_err());
             assert!(fs::write(steam.join("config/loginusers.vdf"), b"credentials").is_err());
         }
+        if let Some(run) = std::env::var_os("OBELISK_SANDBOX_WINDOWS_FIXTURE") {
+            let settings = PathBuf::from(run).join(CLIENT_SETTINGS);
+            assert_eq!(
+                fs::read_to_string(&settings).unwrap(),
+                "@sSteamCmdForcePlatformType windows\n"
+            );
+            assert!(fs::write(&settings, b"rewritten").is_err());
+        }
+        if let Some(steam) = std::env::var_os("OBELISK_SANDBOX_LIBRARY_FIXTURE") {
+            let steamapps = PathBuf::from(steam).join("steamapps");
+            let manifest = steamapps.join("appmanifest_42.acf");
+            assert!(fs::read(&manifest).unwrap().starts_with(b"\"AppState\""));
+            assert!(fs::write(&manifest, b"rewritten").is_err());
+            assert!(fs::create_dir(steamapps.join("downloading")).is_err());
+            assert!(fs::write(steamapps.join("libraryfolders.vdf"), b"written").is_err());
+            let game = steamapps.join("common/Fixture/game.exe");
+            assert!(fs::read(&game).is_err());
+            assert!(fs::write(&game, b"replaced").is_err());
+        }
     }
 
     /// A launch of the runtime in `directory`, running in `run`.
@@ -258,6 +372,7 @@ mod atomic_tests {
             endpoints: Default::default(),
             storage: None,
             licenses: None,
+            library: None,
         }
     }
 
@@ -310,9 +425,11 @@ mod atomic_tests {
             diagnostics: root.join("logs"),
             steam_api: None,
             wine: None,
+            workshop: None,
             home,
             app_id: 42,
             cloud_save_roots: vec![],
+            installed: None,
         };
         let profile = format!(
             "{}\n(allow process-exec (literal {}))",
@@ -363,6 +480,58 @@ mod atomic_tests {
             &root,
             &[("OBELISK_SANDBOX_LICENSES_FIXTURE", steam.as_os_str())],
         );
+
+        // A Windows game's client reads its settings where it starts.
+        let windows = self::launch(&runtime, &config.cache.join("launch-windows"));
+        fs::write(&windows.profile, &profile).unwrap();
+        windows.enable_windows().unwrap();
+        assert_eq!(windows.working_directory(true), windows.run_directory);
+        assert_eq!(windows.working_directory(false), runtime);
+        run_sandboxed(
+            "-f",
+            windows.profile.as_os_str(),
+            &root,
+            &[(
+                "OBELISK_SANDBOX_WINDOWS_FIXTURE",
+                windows.run_directory.as_os_str(),
+            )],
+        );
+
+        // The client reads the game in its library, writes nothing there,
+        // and cannot follow the library's folder into the installation.
+        let mut library = self::launch(&runtime, &config.cache.join("launch-library"));
+        let directory = config.home.join("games/steam-42-windows");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("game.exe"), b"game").unwrap();
+        let installed = Installed {
+            directory,
+            app: steam_kit::client::InstalledApp {
+                app_id: 42,
+                name: "Fixture".into(),
+                install_dir: Some("Fixture".into()),
+                build_id: Some(7),
+                branch: None,
+                size_bytes: 4,
+                depots: vec![steam_kit::client::AppDepot {
+                    depot_id: 43,
+                    manifest_id: 44,
+                    size_bytes: 4,
+                    dlc_app_id: None,
+                }],
+            },
+        };
+        fs::write(&library.profile, &profile).unwrap();
+        library.enable_library(42, Some(&installed), id).unwrap();
+        let steam = library.steam_directory();
+        run_sandboxed(
+            "-f",
+            library.profile.as_os_str(),
+            &root,
+            &[("OBELISK_SANDBOX_LIBRARY_FIXTURE", steam.as_os_str())],
+        );
+        drop(library);
+        assert!(!steam.join("steamapps/appmanifest_42.acf").exists());
+        assert!(installed.directory.join("game.exe").is_file());
     }
 
     #[test]
@@ -375,9 +544,11 @@ mod atomic_tests {
             diagnostics: root.path().join("logs"),
             steam_api: None,
             wine: None,
+            workshop: None,
             home: root.path().join("home"),
             app_id: 42,
             cloud_save_roots: vec![],
+            installed: None,
         };
         // A cancelled launch stops at the runtime package, after the library.
         let cancelled = std::sync::atomic::AtomicBool::new(true);

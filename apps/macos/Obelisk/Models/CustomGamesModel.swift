@@ -260,7 +260,25 @@ final class CustomGamesModel {
     private(set) var games: [CustomGame] = []
     var selectedGame: CustomGame?
     var searchText: String = ""
-    var sortOption: CustomGameSortOption = .lastPlayed
+    var filter: StorefrontLibraryFilter = .all
+    var sort: StorefrontLibrarySort = .lastPlayed
+    var sortOption: CustomGameSortOption {
+        get {
+            switch sort {
+            case .name: .name
+            case .playtime: .playtime
+            default: .lastPlayed
+            }
+        }
+        set {
+            switch newValue {
+            case .lastPlayed: sort = .lastPlayed
+            case .name: sort = .name
+            case .playtime: sort = .playtime
+            }
+        }
+    }
+    static let sorts: [StorefrontLibrarySort] = [.name, .playtime, .lastPlayed, .dateAdded]
     var isAddingGame = false
     var editingGame: CustomGame?
     var settingsGame: CustomGame?
@@ -322,6 +340,7 @@ final class CustomGamesModel {
         self.directory = directory
         self.locations = locations
         loadGames()
+        backfillWindowsIcons()
         startProcessMonitor()
     }
 
@@ -358,23 +377,25 @@ final class CustomGamesModel {
                  documentPath: String? = nil,
                  customCoverPath: String? = nil,
                  customBannerPath: String? = nil,
+                 isInstaller: Bool = false,
                  winePrefixPath: String? = nil,
                  runnerPath: String? = nil,
-                 engine: LaunchEngine = .rosetta,
-                 graphics: LaunchGraphics = .d3dMetal,
+                 engine: LaunchEngine = .linux,
+                 graphics: LaunchGraphics = .dxmt,
                  rayTracing: Bool = true,
                  performanceHud: Bool = false,
                  renderPercent: UInt32 = 100,
                  metalfxSpatial: Bool = false,
                  metalfxFramegen: Bool = false,
                  environmentVariables: [String: String] = [:]) -> CustomGame {
-        let game = CustomGame(
+        var game = CustomGame(
             title: title,
             executablePath: executablePath,
             launchArguments: launchArguments,
             documentPath: documentPath,
             customCoverPath: customCoverPath,
             customBannerPath: customBannerPath,
+            isInstaller: isInstaller,
             winePrefixPath: winePrefixPath,
             runnerPath: runnerPath,
             engine: engine,
@@ -386,9 +407,101 @@ final class CustomGamesModel {
             metalfxFramegen: metalfxFramegen,
             environmentVariables: environmentVariables
         ).forgettingProgramSettings()
+        if !game.isApp {
+            game.iconPath = extractAndCacheIcon(from: game.executablePath, gameId: game.id)
+        }
         games.append(game)
         saveGames()
         return game
+    }
+
+    /// Extracts and caches an `.ico` from a Windows PE executable into `CustomArtwork/<id>/icon.ico`.
+    func extractAndCacheIcon(from executablePath: String, gameId: String) -> String? {
+        guard !CustomGame.isApp(path: executablePath),
+              FileManager.default.fileExists(atPath: executablePath) else { return nil }
+        let metadata = inspectCustomProgram(path: executablePath)
+        guard let bytes = metadata.iconBytes, !bytes.isEmpty else { return nil }
+        let folder = artworkDirectory.appendingPathComponent(gameId)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let destination = folder.appendingPathComponent("icon.ico")
+        do {
+            try bytes.write(to: destination, options: [.atomic])
+            return destination.path
+        } catch {
+            customLog.error("Failed to cache executable icon: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// Backfills extracted PE icons for existing Windows custom games that don't have one cached yet.
+    private func backfillWindowsIcons() {
+        var changed = false
+        for index in games.indices {
+            let game = games[index]
+            guard !game.isApp,
+                  game.iconPath == nil || !FileManager.default.fileExists(atPath: game.iconPath ?? "") else { continue }
+            if let cached = extractAndCacheIcon(from: game.executablePath, gameId: game.id) {
+                games[index].iconPath = cached
+                changed = true
+            }
+        }
+        if changed { saveGames() }
+    }
+
+    func rename(_ game: CustomGame, to title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var current = games.first(where: { $0.id == game.id }) else { return }
+        current.title = trimmed
+        updateGame(current)
+    }
+
+    func setArtwork(from url: URL?, isCover: Bool, for game: CustomGame) -> String? {
+        guard var current = games.first(where: { $0.id == game.id }) else { return nil }
+        let savedPath: String? = url.flatMap { copyArtwork(from: $0, for: game.id, kind: isCover ? "cover" : "banner") ?? $0.path }
+        if isCover {
+            current.customCoverPath = savedPath
+        } else {
+            current.customBannerPath = savedPath
+        }
+        updateGame(current)
+        return savedPath
+    }
+
+    /// Scans the custom game's Wine prefix for Start Menu & Desktop `.lnk` shortcuts.
+    func prefixShortcuts(for game: CustomGame) -> [CustomPrefixShortcut] {
+        guard !game.isApp else { return [] }
+        let prefix = resolvedPrefixPath(for: game)
+        return findCustomPrefixShortcuts(prefix: prefix, engine: game.engine)
+    }
+
+    /// The `drive_c` folder of `game`'s Wine prefix, for browsing installed executables.
+    func prefixDriveFolder(for game: CustomGame) -> URL? {
+        guard !game.isApp else { return nil }
+        let base = URL(fileURLWithPath: resolvedPrefixPath(for: game), isDirectory: true)
+        let candidate: URL = switch game.engine {
+        case .linux: base.appendingPathComponent("linux/prefix/drive_c", isDirectory: true)
+        case .protonExperimental: base.appendingPathComponent("proton-experimental/prefix/drive_c", isDirectory: true)
+        case .protonGe: base.appendingPathComponent("proton-ge/prefix/drive_c", isDirectory: true)
+        case .rosetta, .arm64: base.appendingPathComponent("drive_c", isDirectory: true)
+        }
+        if FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+        return FileManager.default.fileExists(atPath: base.path) ? base : nil
+    }
+
+    /// Switches `game` to launch `programURL` (e.g. after running an installer),
+    /// clearing its installer flag and refreshing its cached `.exe` icon.
+    func chooseProgram(_ programURL: URL, arguments: [String] = [], for game: CustomGame) {
+        guard var current = games.first(where: { $0.id == game.id }) else { return }
+        current.executablePath = programURL.path
+        if !arguments.isEmpty {
+            current.launchArguments = arguments.joined(separator: " ")
+        }
+        current.isInstaller = false
+        if !current.isApp {
+            current.iconPath = extractAndCacheIcon(from: programURL.path, gameId: current.id)
+            current.graphics = recommendedGraphicsBackend(executablePath: programURL.path)
+        }
+        updateGame(current)
     }
 
     func updateGame(_ updated: CustomGame) {
@@ -409,6 +522,9 @@ final class CustomGamesModel {
         var game = edited
         game.playtimeSeconds = current.playtimeSeconds
         game.lastPlayed = current.lastPlayed
+        if !game.isApp && (game.executablePath != current.executablePath || game.iconPath == nil) {
+            game.iconPath = extractAndCacheIcon(from: game.executablePath, gameId: game.id)
+        }
         updateGame(game)
     }
 
@@ -917,18 +1033,50 @@ final class CustomGamesModel {
     // MARK: - Library & Search
 
     var sortedGames: [CustomGame] {
-        let filtered = searchText.isEmpty
-            ? games
-            : games.filter { $0.title.localizedCaseInsensitiveContains(searchText) }
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = games.filter { game in
+            let matchesQuery = query.isEmpty || game.title.localizedStandardContains(query)
+            let matchesFilter = switch filter {
+            case .all: true
+            case .installed: canLaunch(game) && !game.isInstaller
+            case .played: game.lastPlayed != nil || game.playtimeSeconds > 0
+            }
+            return matchesQuery && matchesFilter
+        }
 
-        switch sortOption {
+        switch sort {
         case .lastPlayed:
-            return filtered.sorted { ($0.lastPlayed ?? .distantPast) > ($1.lastPlayed ?? .distantPast) }
-        case .name:
+            return filtered.sorted {
+                let a = $0.lastPlayed ?? .distantPast
+                let b = $1.lastPlayed ?? .distantPast
+                if a != b { return a > b }
+                return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+            }
+        case .name, .achievements, .size:
             return filtered.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         case .playtime:
-            return filtered.sorted { $0.playtimeSeconds > $1.playtimeSeconds }
+            return filtered.sorted {
+                if $0.playtimeSeconds != $1.playtimeSeconds { return $0.playtimeSeconds > $1.playtimeSeconds }
+                return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+            }
+        case .dateAdded:
+            return filtered.sorted {
+                if $0.dateAdded != $1.dateAdded { return $0.dateAdded > $1.dateAdded }
+                return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+            }
         }
+    }
+
+    /// The featured custom game for the library hero: most recently played,
+    /// else most played, ties broken by name.
+    var featured: CustomGame? {
+        LibraryOrder.featured(games, title: \.title, id: \.id, lastPlayed: \.lastPlayed,
+                              playtime: \.playtimeDuration)
+    }
+
+    /// Featured game shown wide at the top of Custom when no search/filter is active.
+    var hero: CustomGame? {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && filter == .all ? featured : nil
     }
 
     func homeGame(_ game: CustomGame) -> HomeGame {
@@ -976,6 +1124,64 @@ final class CustomGamesModel {
 
 // MARK: - Artwork Views
 
+/// Deterministic per-title color gradient (FNV-1a hash so colors stay identical across launches).
+struct CustomGameBackdrop: View {
+    let title: String
+
+    var body: some View {
+        let hash = title.unicodeScalars.reduce(UInt32(2_166_136_261)) { ($0 ^ $1.value) &* 16_777_619 }
+        let hue = Double(hash % 360) / 360
+        LinearGradient(
+            colors: [Color(hue: hue, saturation: 0.55, brightness: 0.55),
+                     Color(hue: (hue + 0.12).truncatingRemainder(dividingBy: 1), saturation: 0.65, brightness: 0.28)],
+            startPoint: .topLeading, endPoint: .bottomTrailing
+        )
+    }
+}
+
+/// Cached macOS application icons looked up once per bundle path.
+@MainActor
+private enum CustomApplicationIcons {
+    private static let icons = NSCache<NSString, NSImage>()
+
+    static func icon(of path: String) -> NSImage {
+        if let icon = icons.object(forKey: path as NSString) { return icon }
+        let icon = NSWorkspace.shared.icon(forFile: path)
+        icons.setObject(icon, forKey: path as NSString)
+        return icon
+    }
+}
+
+/// A custom game's icon: extracted Windows `.exe` icon, Finder `.app` icon, or SF symbol.
+struct CustomGameIconView: View {
+    let game: CustomGame
+
+    var body: some View {
+        if let icon = game.iconPath, FileManager.default.fileExists(atPath: icon) {
+            CachedArtwork(url: URL(fileURLWithPath: icon), maxPixelSize: 512) { image in
+                image.resizable().interpolation(.high).scaledToFit()
+            } placeholder: {
+                symbol
+            }
+        } else if game.isApp && FileManager.default.fileExists(atPath: game.executablePath) {
+            Image(nsImage: CustomApplicationIcons.icon(of: game.executablePath))
+                .resizable()
+                .scaledToFit()
+        } else {
+            symbol
+        }
+    }
+
+    private var symbol: some View {
+        Image(systemName: game.isInstaller ? "shippingbox" : "gamecontroller.fill")
+            .resizable()
+            .scaledToFit()
+            .fontWeight(.light)
+            .foregroundStyle(.white.opacity(0.85))
+            .padding(10)
+    }
+}
+
 struct CustomGameCoverView: View {
     let game: CustomGame
 
@@ -1010,23 +1216,22 @@ struct CustomGameCoverView: View {
             }
         } else {
             ZStack {
-                LinearGradient(
-                    colors: [TileColors.violet[0], TileColors.violet[1]],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                VStack(spacing: 8) {
-                    Image(systemName: "gamecontroller.fill")
-                        .font(.system(size: 28))
-                        .foregroundStyle(.white.opacity(0.85))
+                CustomGameBackdrop(title: game.title)
+                VStack(spacing: 14) {
+                    CustomGameIconView(game: game)
+                        .frame(width: 84, height: 84)
+                        .shadow(color: .black.opacity(0.35), radius: 10, y: 5)
                     Text(verbatim: game.title)
-                        .font(.system(size: 13, weight: .bold))
+                        .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
-                        .padding(.horizontal, 10)
                         .lineLimit(3)
+                        .minimumScaleFactor(0.8)
+                        .shadow(color: .black.opacity(0.4), radius: 4)
+                        .padding(.horizontal, 14)
                 }
             }
+            .accessibilityHidden(true)
         }
     }
 }
@@ -1048,11 +1253,15 @@ struct CustomGameBannerView: View {
                 .blur(radius: 20)
                 .overlay(Color.black.opacity(0.3))
         } else {
-            LinearGradient(
-                colors: [TileColors.violet[0].opacity(0.8), TileColors.violet[1].opacity(0.9)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
+            ZStack {
+                CustomGameBackdrop(title: game.title)
+                CustomGameIconView(game: game)
+                    .frame(width: 420, height: 420)
+                    .blur(radius: 60)
+                    .opacity(0.7)
+            }
+            .clipped()
+            .accessibilityHidden(true)
         }
     }
 }
@@ -1061,9 +1270,14 @@ struct CustomGameLogoView: View {
     let game: CustomGame
 
     var body: some View {
-        Text(verbatim: game.title)
-            .font(.system(size: 32, weight: .black))
-            .foregroundStyle(.white)
-            .shadow(color: .black.opacity(0.6), radius: 8, x: 0, y: 4)
+        HStack(spacing: 14) {
+            CustomGameIconView(game: game)
+                .frame(width: 56, height: 56)
+            Text(verbatim: game.title)
+                .font(.system(size: 34, weight: .heavy))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+                .shadow(color: .black.opacity(0.45), radius: 6, y: 3)
+        }
     }
 }

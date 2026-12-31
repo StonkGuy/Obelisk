@@ -175,6 +175,16 @@ enum Feature : uint32_t
 	feature_hevc = 0x40000,
 };
 
+// Virtual Desktop keeps device model number for phones, tablets and TVs smaller than
+// the first headset, and only those non-VR devices who set feature_hevc indicate
+// they decode HEVC. Such feature flag is not honoured by all VR devices.
+// Every headset VD supports has a hardware HEVC decoder even without the
+// feature_hevc flag, so we should not use the flag as the decider for VRs.
+constexpr bool client_decodes_hevc(int32_t hmd_type, uint32_t features)
+{
+	return hmd_type >= int32_t(HmdType::quest) or (features & feature_hevc) != 0;
+}
+
 inline constexpr uint8_t tag_frame = 0, tag_slice = 1, tag_video_format_old = 2, tag_subtitle = 3, tag_video_format = 4;
 inline constexpr std::size_t video_format_size = 112, video_format_old_size = 88;
 

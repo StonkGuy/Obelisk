@@ -128,6 +128,34 @@ struct InstallDestinationSheet: View {
         .tint(ObeliskStyle.accent)
         .accessibilityIdentifier("install-destination-sheet")
         .onAppear { reloadDestinations(selecting: nil) }
+        .onGamepadCommand(priority: 100, hints: .sheet(canSelect: true)) { command in
+            switch command {
+            case .move(.up):
+                guard let idx = destinations.firstIndex(where: { $0.path == selectedPath }), idx > 0 else {
+                    if let first = destinations.first { selectedPath = first.path }
+                    return true
+                }
+                selectedPath = destinations[idx - 1].path
+                return true
+            case .move(.down):
+                guard let idx = destinations.firstIndex(where: { $0.path == selectedPath }) else {
+                    if let first = destinations.first { selectedPath = first.path }
+                    return true
+                }
+                if idx + 1 < destinations.count {
+                    selectedPath = destinations[idx + 1].path
+                }
+                return true
+            case .confirm:
+                if !selectedPath.isEmpty { confirm(selectedPath) }
+                return true
+            case .cancel:
+                cancel()
+                return true
+            default:
+                return false
+            }
+        }
     }
 
     private func destinationRow(_ target: InstallDestination) -> some View {

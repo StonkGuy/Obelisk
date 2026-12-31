@@ -11,6 +11,16 @@ pub struct LaunchTarget {
     pub is_application_bundle: bool,
 }
 
+/// A publisher-provided launch option (such as a game's main executable,
+/// configuration tool, or alternate renderer) that the player may pick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreLaunchOption {
+    pub index: u32,
+    pub title: String,
+    pub executable: String,
+    pub is_default: bool,
+}
+
 /// Storefront-neutral error suffix; callers supply their localization namespace.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]

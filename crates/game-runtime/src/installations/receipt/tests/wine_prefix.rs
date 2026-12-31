@@ -51,6 +51,7 @@ fn prefix_on(engine: Engine, locations: &Locations, install: &Path) -> PathBuf {
             .wine_prefixes
             .join(format!("{name}-proton-ge"))
             .join("prefix"),
+        Engine::Arm64 => locations.wine_prefixes.join(format!("arm64-{name}")),
     }
 }
 
@@ -94,9 +95,8 @@ async fn a_receipt_without_a_choice_follows_its_game_s_profile_then_its_installa
     let games = root.join("Games");
 
     for (name, app_id, protected, engine) in [
-        // Easy Anti-Cheat alone puts a game no profile names on the Linux
-        // engine.
-        ("unknown-plain", UNKNOWN, false, Engine::Rosetta),
+        // Games no profile names default to the Linux engine.
+        ("unknown-plain", UNKNOWN, false, Engine::Linux),
         ("unknown-protected", UNKNOWN, true, Engine::Linux),
         // A profile that names the game decides, whatever the installation
         // holds.
@@ -147,7 +147,7 @@ async fn a_missing_installation_folder_still_names_its_prefix_by_its_game_and_it
     let missing = |name: &str| root.join("Games").join(name);
 
     for (name, app_id, engine) in [
-        ("missing-unknown", UNKNOWN, Engine::Rosetta),
+        ("missing-unknown", UNKNOWN, Engine::Linux),
         ("missing-grounded", GROUNDED, Engine::Rosetta),
         ("missing-elden-ring", ELDEN_RING, Engine::Linux),
     ] {
@@ -217,11 +217,11 @@ async fn a_receipt_reads_its_installation_each_time_it_names_its_prefix() {
     let receipt = steam_in(UNKNOWN, &install);
     let on = |engine| Some(prefix_on(engine, &locations, &install));
 
-    assert_eq!(prefix_of(&receipt, &locations).await, on(Engine::Rosetta));
+    assert_eq!(prefix_of(&receipt, &locations).await, on(Engine::Linux));
     protect(&install, "Game", "start_protected_game.exe", "Game.exe");
     assert_eq!(prefix_of(&receipt, &locations).await, on(Engine::Linux));
     std::fs::remove_dir_all(install.join("Game")).unwrap();
-    assert_eq!(prefix_of(&receipt, &locations).await, on(Engine::Rosetta));
+    assert_eq!(prefix_of(&receipt, &locations).await, on(Engine::Linux));
 }
 
 /// The receipt of each storefront's game in `install`.
@@ -247,7 +247,7 @@ async fn every_storefront_s_receipt_names_its_prefix_the_same_way() {
     let games = root.join("Games");
 
     for (name, protected, engine) in [
-        ("shared-plain", false, Engine::Rosetta),
+        ("shared-plain", false, Engine::Linux),
         ("shared-protected", true, Engine::Linux),
     ] {
         let install = installed(&games, name, protected);
@@ -317,7 +317,7 @@ async fn a_wine_prefix_is_worked_out_off_the_async_runtime_while_the_disk_waits(
     let released = std::thread::spawn(move || release(&pipe));
     assert_eq!(
         asked.await.unwrap(),
-        Some(prefix_on(Engine::Rosetta, &locations, &install)),
+        Some(prefix_on(Engine::Linux, &locations, &install)),
         "the pipe is no settings file, so the walk finds no anti-cheat"
     );
     released.join().unwrap();

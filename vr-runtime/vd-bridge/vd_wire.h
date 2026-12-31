@@ -151,9 +151,16 @@ struct TrackingSample
 	float latency_s = 0, floor_height = 0;
 	DesktopInputState desktop;
 	ControllerState input;
+	int16_t gamepad_y[2]{};
 	uint8_t lock_states = 0;
 	HeadPose head;
 	ControllerPose controller[2];
+	struct HandPose { Quat orientation; Vec3 position; };
+	static constexpr size_t joint_count = 26;
+	std::array<HandPose, joint_count> joints[2];
+	// Only complete arrays may be published to XR_EXT_hand_tracking.
+	uint8_t valid_joints[2]{};
+	std::optional<HandPose> hand_aim[2];
 	size_t size = frame_data_base;
 };
 
@@ -243,7 +250,14 @@ VideoFormat make_desktop_video_format(VideoCodec codec, int32_t fps, std::span<c
 std::vector<uint8_t> video_format_message(const VideoFormat &);
 std::vector<uint8_t> frame_message(const FrameMetadata &, std::span<const uint8_t> data);
 std::vector<uint8_t> slice_message(const SliceHeader &, std::span<const uint8_t> data);
-bool build_desktop_input_json(const DesktopInputState & cur, const DesktopInputState & prev, std::string & scratch);
+struct DesktopStickScroll
+{
+	int64_t last_ns = 0;
+	double remainder = 0;
+	int pixels(const TrackingSample & sample, int64_t now);
+};
+bool build_desktop_input_json(const DesktopInputState & cur, const DesktopInputState & prev,
+                              std::string & scratch, int scroll_pixels = 0);
 struct FovRad
 {
 	float left = -0.85f, right = 0.85f, up = 0.85f, down = -0.85f;
@@ -268,7 +282,16 @@ bool valid_pose(Quat q, Vec3 p);
 Vec3 rotate_vec(Quat q, Vec3 v);
 void build_view_matrix(Quat orient, Vec3 pos, float out[16]);
 void build_proj_matrix(FovRad fov, float out[16]);
+// Keep the floor reference stable across crouching and desktop switches.
+struct StageOrigin {
+	bool resolved = false;
+	float lift = 0;
+	void observe(const TrackingSample & sample);
+};
+// VRmin 0x0C payload, including the tag. Returns false for missing/invalid data.
+bool build_face_packet(std::span<const uint8_t> frame, std::vector<uint8_t> & packet);
 void build_pose_json(uint32_t seq, const TrackingSample & t, float ipd, const std::array<FovRad, 2> & fov,
-                     std::array<EyePose, 2> & eyes_out, std::string & scratch, FovJsonCache * fov_cache = nullptr);
+					 std::array<EyePose, 2> & eyes_out, std::string & scratch, FovJsonCache * fov_cache = nullptr, float stage_lift = 0,
+                     bool use_touch = false);
 void annexb_to_avcc(std::span<const uint8_t> annexb, std::vector<uint8_t> & out);
 } // namespace obelisk::vd

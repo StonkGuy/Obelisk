@@ -184,11 +184,11 @@ async fn only_the_first_refresh_reads_the_kept_table() {
 fn the_tables_are_where_they_were_on_main_and_in_the_library() {
     assert_eq!(
         url(crate::profile::NAME),
-        "https://raw.githubusercontent.com/Zagrios/Obelisk/main/crates/game-runtime/profiles.json"
+        "https://raw.githubusercontent.com/SpecialOperations/Obelisk/main/crates/game-runtime/profiles.json"
     );
     assert_eq!(
         url(crate::notes::NAME),
-        "https://raw.githubusercontent.com/Zagrios/Obelisk/main/crates/game-runtime/notes.json"
+        "https://raw.githubusercontent.com/SpecialOperations/Obelisk/main/crates/game-runtime/notes.json"
     );
 }
 

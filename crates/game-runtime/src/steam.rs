@@ -16,6 +16,7 @@ pub mod content;
 pub mod host;
 pub(crate) mod launch;
 mod windows;
+pub mod workshop;
 pub use launch::serve;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +80,9 @@ pub enum Error {
     Launch(crate::launch::Error),
 }
 impl From<std::io::Error> for Error {
-    fn from(_: std::io::Error) -> Self {
+    #[track_caller]
+    fn from(error: std::io::Error) -> Self {
+        crate::diagnostics::storage_failed(&error);
         Self::Storage
     }
 }
@@ -206,9 +209,18 @@ pub fn prepare(
     let home = &locations.home;
     let install = Path::new(&receipt.directory);
     let app_id = receipt.product.app_id;
+    let workshop_root = workshop::workshop_root(&locations.library);
     let (wine, target, steam_api) = match windows {
         Some(windows) => {
-            let wine = windows.ready(locations, target, &windows::Prefix { install })?;
+            let wine = windows.ready(
+                locations,
+                target,
+                &windows::Prefix {
+                    install,
+                    workshop: &workshop_root,
+                    language: &receipt.product.language,
+                },
+            )?;
             let launched = windows::target(&wine, &receipt.wine_game(), target, home)?;
             (Some(wine), launched, None)
         }
@@ -230,6 +242,7 @@ pub fn prepare(
         config: Config {
             app_id,
             cloud_save_roots: vec![install.to_owned()],
+            installed: None,
             helpers: locations.helpers.clone(),
             package: locations.steam_runtime_package.clone(),
             cache: locations.steam_runtime_cache.clone(),
@@ -240,6 +253,7 @@ pub fn prepare(
             steam_api,
             home: home.clone(),
             wine,
+            workshop: Some(workshop_root),
         },
         cloud: Some(cloud),
         target,
@@ -343,6 +357,29 @@ impl crate::installations::Storefront for Steam {
     }
     fn transfer_name(app_id: &u32) -> String {
         app_id.to_string()
+    }
+    fn recover(directory: &Path) -> Option<crate::installations::Receipt<Self>> {
+        let installed =
+            obelisk_core::installation::read_receipt::<steam_kit::client::Installation>(directory)
+                .ok()??;
+        if installed.app_id == 0 || installed.manifests.is_empty() {
+            return None;
+        }
+        let mut receipt = crate::installations::Receipt::<Self>::recovered(
+            directory,
+            Product {
+                app_id: installed.app_id,
+                language: installed.language,
+            },
+            installed.platform,
+            installed.total_bytes,
+            installed
+                .branch
+                .map(obelisk_core::Version::branch)
+                .unwrap_or_default(),
+        )?;
+        receipt.name = installed.name;
+        Some(receipt)
     }
     /// Steam serves each branch's newest build alone, never a past one.
     fn serves(version: &obelisk_core::Version) -> bool {

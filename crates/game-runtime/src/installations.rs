@@ -12,6 +12,7 @@
 mod neighbours;
 mod receipt;
 mod receipt_book;
+mod recovery;
 mod reservation;
 mod update_watch;
 
@@ -84,6 +85,9 @@ pub trait Storefront: sessions::Storefront {
     fn receipt_id(game: &Self::Game, platform: Platform) -> String;
     /// The name a Transfer's progress gives the game.
     fn transfer_name(game: &Self::Game) -> String;
+    /// Reconstructs an account receipt from a completed Transfer in its own
+    /// folder. The account and the folder name are checked by recovery.
+    fn recover(directory: &Path) -> Option<Receipt<Self>>;
     /// Whether the storefront serves `version` of a game: its current one
     /// alone, unless it says otherwise. A Transfer of another one fails
     /// before it begins.
@@ -140,6 +144,24 @@ pub trait Content<S: Storefront>: Send + Sync {
         admission: Admission<S>,
         join: Option<&'a S::Join>,
     ) -> BoxFuture<'a, Result<(), Failure>>;
+    /// Launches a specific publisher-provided launch option (such as a config
+    /// tool or alternate renderer) for `receipt`.
+    fn launch_option<'a>(
+        &'a self,
+        receipt: &'a Receipt<S>,
+        admission: Admission<S>,
+        join: Option<&'a S::Join>,
+        _option: u32,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        self.launch(receipt, admission, join)
+    }
+    /// Publisher-provided launch options available for `receipt`.
+    fn launch_options<'a>(
+        &'a self,
+        _receipt: &'a Receipt<S>,
+    ) -> BoxFuture<'a, Vec<obelisk_core::launch::StoreLaunchOption>> {
+        Box::pin(std::future::ready(Vec::new()))
+    }
     /// The account's Cloud saves between Game sessions. None for a
     /// storefront that keeps no Cloud saves for Obelisk yet.
     fn cloud(&self) -> Option<Box<dyn cloud::saves::Saves<S> + '_>> {
@@ -381,6 +403,8 @@ struct Shared<S: Storefront> {
     /// Obelisk's library directory and the user's home: never removed.
     protected: Vec<PathBuf>,
     queueing: Queueing<S>,
+    /// A new library or a disk change may reveal unindexed installations.
+    recover: watch::Sender<()>,
     /// The tasks that follow the Game sessions, the state, the storefront
     /// session's connections and the neighbours' claims.
     watchers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -474,7 +498,7 @@ impl<S: Storefront> Drop for Shared<S> {
 }
 
 /// The runtime every installation action runs on.
-fn runtime() -> &'static tokio::runtime::Runtime {
+pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -1382,6 +1406,7 @@ impl<S: Storefront> Installations<S> {
             Reservation::of(&inner, &seen, &own, &neighbours.claims(&account)).gate();
         inner.state.cloud_sync = cloud_sync(&inner, &seen, &account);
         let (published, _) = watch::channel(inner.state.clone());
+        let (recover, recovery) = watch::channel(());
         let shared = Arc::new_cyclic(|installations| Shared {
             inner: Mutex::new(inner),
             published,
@@ -1393,6 +1418,7 @@ impl<S: Storefront> Installations<S> {
             protected: vec![library, home],
             folder,
             queueing,
+            recover,
             watchers: Mutex::new(Vec::new()),
         });
         let resident: Arc<dyn Resident> = shared.clone();
@@ -1453,6 +1479,7 @@ impl<S: Storefront> Installations<S> {
             }
         });
         shared.watchers.lock().unwrap().extend([
+            runtime().spawn(recovery::watch(Arc::downgrade(&shared), recovery)),
             sessions_watcher,
             updater,
             reconnections,
@@ -1473,6 +1500,7 @@ impl<S: Storefront> Installations<S> {
         });
         if changed {
             self.shared.catch_up();
+            self.shared.recover.send_replace(());
         }
     }
 
@@ -1696,16 +1724,37 @@ impl<S: Storefront> Installations<S> {
     /// started, or when the storefront offers a newer build; a storefront
     /// that cannot tell in time leaves the installed build to start.
     pub fn launch(&self, receipt: &str) {
-        self.start(receipt, None);
+        self.start(receipt, None, None);
+    }
+
+    /// Launches a specific publisher-provided launch option (such as a
+    /// configuration tool or alternate renderer) for `receipt`.
+    pub fn launch_with_option(&self, receipt: &str, option_index: u32) {
+        self.start(receipt, None, Some(option_index));
+    }
+
+    /// Publisher-provided launch options available for `receipt`.
+    pub async fn launch_options(
+        &self,
+        receipt: &str,
+    ) -> Vec<obelisk_core::launch::StoreLaunchOption> {
+        let found = {
+            let inner = self.shared.inner.lock().unwrap();
+            inner.book.receipt(receipt).cloned()
+        };
+        let Some(receipt) = found else {
+            return Vec::new();
+        };
+        self.shared.content.launch_options(&receipt).await
     }
 
     /// Launches the installation `receipt` names as `launch` does, its game
     /// joining `join`, such as the lobby a friend invited the account into.
     pub fn join(&self, receipt: &str, join: S::Join) {
-        self.start(receipt, Some(join));
+        self.start(receipt, Some(join), None);
     }
 
-    fn start(&self, receipt: &str, join: Option<S::Join>) {
+    fn start(&self, receipt: &str, join: Option<S::Join>, option: Option<u32>) {
         let shared = &self.shared;
         let admission = shared.update(|inner| {
             let receipt = inner.book.receipt(receipt)?.clone();
@@ -1783,10 +1832,20 @@ impl<S: Storefront> Installations<S> {
                     return Err(Failure::Cancelled);
                 }
                 shared.update(|inner| inner.state.verifying_before_launch = false);
-                shared
-                    .content
-                    .launch(&ready, admission, join.as_ref())
-                    .await
+                match option {
+                    Some(index) => {
+                        shared
+                            .content
+                            .launch_option(&ready, admission, join.as_ref(), index)
+                            .await
+                    }
+                    None => {
+                        shared
+                            .content
+                            .launch(&ready, admission, join.as_ref())
+                            .await
+                    }
+                }
             }
             .await;
             let was_running = running.is_finished();
@@ -2199,6 +2258,7 @@ impl<S: Storefront> Resident for Shared<S> {
     /// game is. The new installations still waiting go there instead, as do
     /// the moves, which go to the games folder of their turn.
     fn gather(self: Arc<Self>, folder: &Path) {
+        self.recover.send_replace(());
         let destination = folder.join(S::GAMES_DIRECTORY);
         let queued = self.update(|inner| {
             let moves = self.reservation(inner).moves();
@@ -2264,6 +2324,7 @@ impl<S: Storefront> Resident for Shared<S> {
     fn refresh(&self) {
         self.update(Inner::refresh_receipts);
         self.meet();
+        self.recover.send_replace(());
     }
 }
 

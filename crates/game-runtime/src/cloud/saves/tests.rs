@@ -339,10 +339,12 @@ pub(crate) async fn an_uninstall_goes_on_when_the_storefront_keeps_no_saves_of_t
 }
 
 /// The Wine prefix a Windows build of the game runs in without a choice of
-/// engine: the one named after its folder.
+/// engine: the Linux engine's prefix named after its folder.
 fn wine_prefix<H: Harness>(game: &H) -> PathBuf {
     let prefixes = game.root().with_file_name("Prefixes");
-    prefixes.join(game.install().file_name().unwrap())
+    let install = game.install();
+    let folder = install.file_name().unwrap().to_string_lossy();
+    prefixes.join(format!("{folder}-linux/prefix"))
 }
 
 pub(crate) async fn an_uninstall_archives_the_saves_where_its_receipts_build_keeps_them<

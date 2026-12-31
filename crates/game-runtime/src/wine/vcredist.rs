@@ -48,6 +48,7 @@ const VCPP_OVERRIDES: [&str; 6] = [
 pub fn effective_prefix(prefix: &Path, engine: Engine) -> PathBuf {
     match engine {
         Engine::Rosetta => prefix.to_path_buf(),
+        Engine::Arm64 => prefix.join("arm64"),
         Engine::Linux => prefix.join("linux/prefix"),
         Engine::ProtonExperimental => prefix.join("proton-experimental/prefix"),
         Engine::ProtonGe => prefix.join("proton-ge/prefix"),

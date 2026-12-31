@@ -82,89 +82,127 @@ struct GameManagementButton: View {
     }
 }
 
-/// The builds of a game its storefront offers both of, beside its launch
-/// button: the page plays, installs and manages the one chosen, and a check
-/// marks each installed one. The switch holds still while a Transfer of the
-/// game runs.
-struct GameBuildSwitch: View {
+/// The trailing part of the page's split button. Choosing a build only
+/// changes what the page shows. The main button starts the action.
+struct GameBuildMenu: View {
     let choice: GameBuildChoice
-    let choose: (GamePlatform) -> Void
-    @Namespace private var selection
-    @Environment(\.colorScheme) private var colorScheme
+    let choose: @MainActor (GamePlatform) -> Void
+    let versionName: (GamePlatform) -> String?
+    @State private var isHovered = false
 
-    var body: some View {
-        HStack(spacing: 2) {
-            segment(.windows, title: GamePlatform.windows.name)
-            segment(.mac, title: GamePlatform.mac.name)
+    private var title: String { L10n.string("ui.game.build") }
+
+    var options: [StorefrontMenuOption] {
+        [GamePlatform.mac, .windows].map { platform in
+            StorefrontMenuOption(id: platform == .mac ? "mac" : "windows", title: label(for: platform),
+                                 isSelected: choice.chosen == platform) {
+                choose(platform)
+            }
         }
-        .padding(3)
-        .frame(height: 36)
-        .modifier(StorefrontControlGlass(interactive: false))
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(L10n.string("ui.game.build"))
-        .accessibilityIdentifier("game-build-switch")
     }
 
-    private func segment(_ build: GamePlatform, title: String) -> some View {
-        let isChosen = choice.chosen == build
-        let isInstalled = choice.installed.contains(build)
-        return Button {
-            withAnimation(.snappy(duration: 0.2)) { choose(build) }
-        } label: {
-            HStack(spacing: 5) {
-                if isInstalled {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 12, weight: .bold))
-                        // The gradient's deeper green where the chosen build's pill is light.
-                        .foregroundStyle(ObeliskStyle.launchGradient[isChosen && colorScheme == .dark ? 1 : 0])
-                        .accessibilityHidden(true)
+    var body: some View {
+        StorefrontMenuButton(identifier: "game-build", options: options, popoverSpacing: 8) {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(.white)
+                .padding(.trailing, 4)
+                .frame(width: 42, height: GameActionButton.buttonHeight)
+                .background(.white.opacity(isHovered ? 0.14 : 0))
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(.white.opacity(0.35)).frame(width: 1, height: 24)
                 }
-                Text(title).font(.system(size: 12, weight: .semibold))
-            }
-            // The chosen build reads as a solid pill, its text in the page's color.
-            .foregroundStyle(isChosen ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor))
-                : AnyShapeStyle(.secondary))
-            .padding(.horizontal, 12)
-            .frame(maxHeight: .infinity)
-            .background {
-                if isChosen {
-                    // Not `.primary`, which here follows the label's own text color.
-                    Capsule().fill(Color(nsColor: .labelColor).opacity(0.92))
-                        .matchedGeometryEffect(id: "chosen", in: selection)
-                }
-            }
-            .contentShape(.capsule)
+                .contentShape(.rect)
         }
-        .obeliskButtonStyle(.plain)
-        .disabled(choice.isLocked)
-        .opacity(choice.isLocked && !isChosen ? 0.45 : 1)
-        .accessibilityAddTraits(isChosen ? .isSelected : [])
-        .accessibilityValue(isInstalled ? L10n.string("ui.game.build_installed") : "")
-        .help(isInstalled ? L10n.string("ui.game.build_installed") : title)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel(title)
+        .accessibilityValue(label(for: choice.chosen))
+        .help(title)
+    }
+
+    private func label(for platform: GamePlatform) -> String {
+        platform.label(detail: choice.installed.contains(platform)
+            ? L10n.string("ui.game.build_installed") : versionName(platform))
+    }
+}
+
+/// The trailing split-button menu on Play when a game ships multiple publisher
+/// launch options (such as a configuration tool or alternate renderer).
+struct GameLaunchOptionsMenu: View {
+    let options: [StoreLaunchOption]
+    let isAvailable: Bool
+    let launch: @MainActor (UInt32) -> Void
+    @State private var isHovered = false
+
+    private var title: String { L10n.string("ui.game.launch_options") }
+
+    private var menuOptions: [StorefrontMenuOption] {
+        options.map { option in
+            StorefrontMenuOption(
+                id: String(option.index),
+                title: option.title,
+                isSelected: option.isDefault
+            ) {
+                launch(option.index)
+            }
+        }
+    }
+
+    var body: some View {
+        StorefrontMenuButton(identifier: "game-launch-options", options: menuOptions, popoverSpacing: 8) {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(.white.opacity(isAvailable ? 1 : 0.6))
+                .padding(.trailing, 4)
+                .frame(width: 42, height: GameActionButton.buttonHeight)
+                .background(.white.opacity(isHovered && isAvailable ? 0.14 : 0))
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(.white.opacity(0.35)).frame(width: 1, height: 24)
+                }
+                .contentShape(.rect)
+        }
+        .disabled(!isAvailable)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel(title)
+        .help(title)
     }
 }
 
 /// Switches a game's lower section between Launch Settings (default for
-/// installed Windows builds) and the storefront's News / About view.
+/// installed Windows builds), Steam Workshop (when supported), and the
+/// storefront's News / About view.
 enum GameDetailTab: Hashable {
     case launchSettings
+    case workshop
     case storefront
 }
 
 struct GameDetailSectionSwitch: View {
     @Binding var selection: GameDetailTab
+    var showsLaunchSettings = true
+    var showsWorkshop = false
     let secondaryTitle: String
     let secondarySymbol: String
     @Namespace private var highlight
 
     var body: some View {
         HStack(spacing: 2) {
-            segment(
-                tab: .launchSettings,
-                icon: "slider.horizontal.3",
-                title: L10n.string("ui.launch_settings.title"),
-                identifier: "game-detail-tab-launch-settings"
-            )
+            if showsLaunchSettings {
+                segment(
+                    tab: .launchSettings,
+                    icon: "slider.horizontal.3",
+                    title: L10n.string("ui.launch_settings.title"),
+                    identifier: "game-detail-tab-launch-settings"
+                )
+            }
+            if showsWorkshop {
+                segment(
+                    tab: .workshop,
+                    icon: "puzzlepiece.extension.fill",
+                    title: L10n.string("ui.game.workshop"),
+                    identifier: "game-detail-tab-workshop"
+                )
+            }
             segment(
                 tab: .storefront,
                 icon: secondarySymbol,
@@ -340,15 +378,15 @@ struct GameVRminUpdatePill: View {
     private func titleText(release: VRminReleaseInfo) -> String {
         switch vr.vrminUpdatePhase {
         case .downloading(let progress):
-            return "VRmin \(Int((progress * 100).rounded()))%"
+            return "Obelisk VR \(Int((progress * 100).rounded()))%"
         case .installing:
             return L10n.string("ui.vr.companion.installing")
         case .awaitingHeadsetConfirm:
             return "Confirm in Headset"
         case .succeeded:
-            return "VRmin Updated"
+            return "Obelisk VR Updated"
         default:
-            return "VRmin \(release.versionName)"
+            return "Obelisk VR \(release.versionName)"
         }
     }
 
@@ -467,8 +505,7 @@ struct GameMetrics {
     var playtime: String?
     var cloud: CloudIndicatorButton?
     var achievements: GameAchievementsModel
-    /// How the game runs on this Mac's chip, as other players measured it.
-    var estimate: PerformanceEstimates.Estimate?
+    var compatibility: GameCompatibilityButton?
 }
 
 /// A game page's metrics, under its launch button.
@@ -486,8 +523,8 @@ struct GameMetricsRow: View {
 
     /// Each level drops one more metric: an installed game's size, then the
     /// last played date, the playtime and the space a game needs, which matters
-    /// most before it is installed. The Cloud and achievement metrics are
-    /// controls and never leave.
+    /// most before it is installed. Cloud, ratings and achievements are
+    /// controls and stay visible.
     private func metricRow(dropping level: Int) -> some View {
         HStack(spacing: 2) {
             if let cloud = metrics.cloud { cloud }
@@ -512,9 +549,7 @@ struct GameMetricsRow: View {
                     Text(playtime)
                 }
             }
-            if level < 3, let estimate = metrics.estimate, let fps = estimate.fpsMedian {
-                GameExpectedFPSButton(estimate: estimate, fps: fps)
-            }
+            if let compatibility = metrics.compatibility { compatibility }
             GameAchievementsButton(model: metrics.achievements)
             // An installed game's size moves last, where it leaves first.
             if metrics.isInstalled, level < 1, let size = metrics.size {
@@ -530,29 +565,22 @@ struct GameMetricsRow: View {
     }
 }
 
-/// The frame rate other players measured on this Mac's chip, or on the
-/// nearest weaker one. It opens the game's page on getobelisk.app, with
-/// every chip's numbers.
-struct GameExpectedFPSButton: View {
-    let estimate: PerformanceEstimates.Estimate
-    let fps: Double
+/// The list is available even before the first vote or the player's first run.
+struct GameCompatibilityButton: View {
+    let game: RatedGame
+    let name: String
+    let ratings: CompatibilityRatings
+    var installation: RatingInstallation?
     @State private var isHovered = false
-    @Environment(\.openURL) private var openURL
-
-    private var value: String {
-        let rate = String(Int(fps.rounded()))
-        guard estimate.measuredOn != MacHardware.current.chip else {
-            return L10n.string("ui.game.metric.expected_fps_value", rate)
-        }
-        let name = estimate.measuredOn
-        let chip = name.hasPrefix("Apple ") ? String(name.dropFirst("Apple ".count)) : name
-        return L10n.string("ui.game.metric.expected_fps_value_other_chip", rate, chip)
-    }
 
     var body: some View {
-        Button { estimate.page.map { openURL($0) } } label: {
-            GameMetricLabel(caption: L10n.string("ui.game.metric.expected_fps"), isHighlighted: isHovered) {
-                GameMetricSymbol(name: "gauge.with.needle")
+        let score = ratings.scores[game]
+        let value = score?.value ?? (ratings.tableState == .available ? L10n.string("ui.rating.empty") : "—")
+        Button {
+            ratings.showReviews(game, name: name, installation: installation)
+        } label: {
+            GameMetricLabel(caption: L10n.string("ui.rating.compatibility"), isHighlighted: isHovered) {
+                GameMetricSymbol(name: "star.fill", fillFraction: score.map { $0.rating / 5 } ?? 1)
             } value: {
                 Text(value).monospacedDigit()
             }
@@ -560,10 +588,10 @@ struct GameExpectedFPSButton: View {
         .obeliskButtonStyle(.plain)
         .onHover { isHovered = $0 }
         .fixedSize()
-        .accessibilityLabel(L10n.string("ui.game.metric.expected_fps"))
+        .accessibilityLabel(L10n.string("ui.rating.compatibility"))
         .accessibilityValue(value)
-        .accessibilityIdentifier("game-expected-fps")
-        .help(L10n.string("ui.game.metric.expected_fps_help", String(estimate.sessions), estimate.measuredOn))
+        .accessibilityIdentifier("game-compatibility")
+        .help(score.map { L10n.string("ui.rating.count", $0.count) } ?? L10n.string("ui.rating.list"))
     }
 }
 
@@ -624,16 +652,35 @@ extension GameMetricLabel where Icon == EmptyView {
 struct GameMetricSymbol: View {
     let name: String
     var isWarning = false
+    var fillFraction: Double = 1
 
     var body: some View {
-        Image(systemName: name)
+        symbol
             .font(.system(size: 18, weight: .regular))
             .foregroundStyle(isWarning ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
             .frame(width: 26, height: 26)
+    }
+
+    @ViewBuilder private var symbol: some View {
+        let image = Image(systemName: name)
+        if fillFraction < 1 {
+            // Mask the glyph before adding the fixed space around it.
+            image.mask {
+                Rectangle().opacity(0.24)
+                    .overlay { Rectangle().scaleEffect(x: fillFraction, y: 1, anchor: .leading) }
+            }
+        } else {
+            image
+        }
     }
 }
 
 extension GamePlatform {
     /// How a game's page and its cards name the build.
     var name: String { L10n.string(self == .mac ? "ui.game.build_mac" : "ui.game.build_windows") }
+
+    func label(detail: String?) -> String {
+        guard let detail, !detail.isEmpty else { return name }
+        return "\(name) · \(detail)"
+    }
 }

@@ -30,12 +30,18 @@ impl Service {
     /// not start, the game runs without gamepads.
     pub(crate) fn start(config: &Config) -> Option<(Self, PathBuf)> {
         let program = config.input_service()?;
+        Self::start_for(&program, &config.prefix, &config.log)
+    }
+
+    /// Starts `program` (`obelisk-input`) for `prefix`, logging stderr beside
+    /// `log`, and returns the live service handle alongside its Unix socket.
+    pub(crate) fn start_for(program: &Path, prefix: &Path, log: &Path) -> Option<(Self, PathBuf)> {
         if !program.is_file() {
             return None;
         }
-        let directory = directory(&config.prefix);
+        let directory = directory(prefix);
         let socket = directory.join("input.sock");
-        let log = File::create(crate::diagnostics::input_log(&config.log)).ok()?;
+        let log = File::create(crate::diagnostics::input_log(log)).ok()?;
         let child = Command::new(program)
             .arg("--dir")
             .arg(&directory)
